@@ -1,0 +1,44 @@
+node_modules/
+dist/
+target/
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
+.vscode/
+.idea/
+
+arxship/
+├── docs/
+│   └── ARXSHIP_MASTER_BLUEPRINT.md
+├── src/
+├── src-tauri/
+├── backend/
+├── app/
+├── package.json
+└── ...
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime / user-generated storage
+backend/storage/uploads/*
+backend/storage/extracted/*
+backend/storage/trash/*
+
+# Local test artifacts
+backend/test_upload.txt
+
+# Backup files
+*.backup
+*.backup-*
+*.backup-filesystem
+index-finder-v*.backup.html
+styles-finder-v2.backup.css
+
+# Finder legacy backups
+index-finder-v1-backup.html
+src/styles-finder-v1-backup.css
