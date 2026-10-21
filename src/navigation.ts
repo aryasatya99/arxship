@@ -19,6 +19,13 @@ export type HistoryStacks = {
 
 export type NavigationSession = {
   generation: number;
+  refresh: number;
+};
+
+export type ListingRefresh = {
+  navigationId: number;
+  refreshId: number;
+  entry: HistoryEntry;
 };
 
 export function initialHistory(): HistoryStacks {
@@ -30,7 +37,7 @@ export function initialHistory(): HistoryStacks {
 }
 
 export function createNavigationSession(): NavigationSession {
-  return { generation: 0 };
+  return { generation: 0, refresh: 0 };
 }
 
 export function beginNavigation(session: NavigationSession): number {
@@ -45,6 +52,36 @@ export function isCurrentNavigation(
   return session.generation === requestId;
 }
 
+/** Refresh the current listing without starting a navigation. */
+export function beginListingRefresh(
+  session: NavigationSession,
+  entry: HistoryEntry,
+): ListingRefresh {
+  session.refresh += 1;
+
+  return {
+    navigationId: session.generation,
+    refreshId: session.refresh,
+    entry,
+  };
+}
+
+/**
+ * A listing refresh applies only when no newer navigation or refresh
+ * has started and the user is still in the captured place.
+ */
+export function canApplyListingRefresh(
+  session: NavigationSession,
+  refresh: ListingRefresh,
+  history: HistoryStacks,
+): boolean {
+  return (
+    session.generation === refresh.navigationId &&
+    session.refresh === refresh.refreshId &&
+    entriesEqual(history.current, refresh.entry)
+  );
+}
+
 /** A history path is a logical relative path. Host absolute paths never qualify. */
 export function isLogicalRelativePath(path: string): boolean {
   if (path.includes("\0")) return false;
@@ -52,6 +89,35 @@ export function isLogicalRelativePath(path: string): boolean {
   if (/^[A-Za-z]:/.test(path)) return false;
 
   return path.split(/[/\\]/).every((part) => part !== "..");
+}
+
+/** This Mac shows ARXSHIP Vault as an alias of ARXSHIP Drive. */
+export const VAULT_ALIAS = "ARXSHIP-Vault";
+
+/**
+ * The one identity of a place. This Mac → ARXSHIP Vault paths are Drive
+ * paths, so they navigate, open, search, and Ask as ARXSHIP Drive.
+ */
+export function driveIdentity(entry: HistoryEntry): HistoryEntry {
+  if (entry.location !== "this-mac") return entry;
+
+  if (entry.relativePath === VAULT_ALIAS) {
+    return { location: "drive", relativePath: "" };
+  }
+
+  if (entry.relativePath.startsWith(`${VAULT_ALIAS}/`)) {
+    return {
+      location: "drive",
+      relativePath: entry.relativePath.slice(VAULT_ALIAS.length + 1),
+    };
+  }
+
+  return entry;
+}
+
+/** The ARXSHIP Vault entry in the This Mac root listing. */
+export function isVaultAliasEntry(location: LocationId, relativePath: string): boolean {
+  return location === "this-mac" && relativePath === VAULT_ALIAS;
 }
 
 export function entriesEqual(a: HistoryEntry, b: HistoryEntry): boolean {

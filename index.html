@@ -11,41 +11,63 @@
     <div class="app-shell">
 
       <!-- Toolbar -->
-      <header class="toolbar" data-tauri-drag-region>
+      <header class="toolbar">
         <div class="traffic-lights">
-          <button class="traffic red" id="window-close" aria-label="Close" title="Close"></button>
-          <button class="traffic yellow" id="window-minimize" aria-label="Minimize" title="Minimize"></button>
-          <button class="traffic green" id="window-maximize" aria-label="Maximize" title="Maximize"></button>
+          <button class="traffic red" id="window-close" type="button" aria-label="Close" title="Close"></button>
+          <button class="traffic yellow" id="window-minimize" type="button" aria-label="Minimize" title="Minimize"></button>
+          <button class="traffic green" id="window-maximize" type="button" aria-label="Zoom" title="Zoom"></button>
         </div>
 
-        <button class="nav-button" id="nav-back" aria-label="Back" title="Back">
-          <svg viewBox="0 0 10 14" width="9" height="13" aria-hidden="true">
-            <path d="M8 1 L2 7 L8 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-        <button class="nav-button" id="nav-forward" aria-label="Forward" title="Forward">
-          <svg viewBox="0 0 10 14" width="9" height="13" aria-hidden="true">
-            <path d="M2 1 L8 7 L2 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        </button>
-
-        <div class="toolbar-title" id="toolbar-title">ARXSHIP Drive</div>
-
-        <div class="toolbar-spacer"></div>
-
-        <div class="toolbar-actions" id="toolbar-actions">
-          <button class="quiet-button" id="add-files-button" title="Add Files" aria-label="Add Files">
-            <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-              <path d="M6 1 V11 M1 6 H11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        <div class="nav-group">
+          <button class="nav-button" id="nav-back" type="button" aria-label="Back" title="Back">
+            <svg viewBox="0 0 10 14" width="9" height="13" aria-hidden="true">
+              <path d="M8 1 L2 7 L8 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
           </button>
+          <button class="nav-button" id="nav-forward" type="button" aria-label="Forward" title="Forward">
+            <svg viewBox="0 0 10 14" width="9" height="13" aria-hidden="true">
+              <path d="M2 1 L8 7 L2 13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
 
-          <div class="search-box">
+        <div class="toolbar-title" id="toolbar-title" data-tauri-drag-region>ARXSHIP Drive</div>
+
+        <div class="toolbar-spacer" data-tauri-drag-region></div>
+
+        <div class="toolbar-actions" id="toolbar-actions">
+          <div class="search-box" data-tauri-drag-region="false">
             <svg class="search-icon" viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
               <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
               <path d="M9.5 9.5 L13 13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
-            <input id="search-input" type="search" placeholder="Search" />
+            <input id="search-input" type="search" placeholder="Search" aria-label="Search" data-tauri-drag-region="false" />
+            <select id="search-scope" aria-label="Search scope">
+              <option value="folder">This Folder</option>
+              <option value="drive">Drive</option>
+            </select>
+          </div>
+
+          <button class="toolbar-button ask-button" id="ask-button" type="button" title="Ask ARXSHIP">
+            <span class="ask-spark" aria-hidden="true">✦</span>
+            <span>Ask</span>
+          </button>
+
+          <div class="more-wrap">
+            <button class="toolbar-button more-button" id="more-button" type="button" aria-label="More" title="More" aria-haspopup="menu" aria-expanded="false">
+              <svg viewBox="0 0 14 4" width="14" height="4" aria-hidden="true">
+                <circle cx="2" cy="2" r="1.4" fill="currentColor"/><circle cx="7" cy="2" r="1.4" fill="currentColor"/><circle cx="12" cy="2" r="1.4" fill="currentColor"/>
+              </svg>
+            </button>
+            <div class="more-menu" id="more-menu" role="menu">
+              <button type="button" role="menuitem" id="more-new-folder">New Folder<kbd>⇧⌘N</kbd></button>
+              <button type="button" role="menuitem" id="add-files-button">Add Files…</button>
+              <div class="more-separator" role="separator"></div>
+              <button type="button" role="menuitem" class="more-account">
+                <span class="more-account-label">Account</span>
+                <span id="account-button" class="more-account-name">Sign in</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -53,78 +75,131 @@
       <div class="app-body">
 
         <!-- Sidebar -->
-        <aside class="sidebar">
+        <aside class="sidebar" aria-label="Sidebar">
+          <div class="sidebar-brand" data-tauri-drag-region>ARXSHIP</div>
 
-          <div class="sidebar-section">
-            <div class="sidebar-heading">Locations</div>
-
-            <button class="sidebar-item" data-location="this-mac">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <rect x="1.5" y="2.5" width="11" height="7.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.3"/>
-                  <path d="M4.5 12 H9.5 M7 10 V12" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span>This Mac</span>
+          <div class="sidebar-section" data-section="search">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
+              <span>Search</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-
-            <button class="sidebar-item active" data-location="drive">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <path d="M2 4.5 L7 1.5 L12 4.5 V11 A1 1 0 0 1 11 12 H3 A1 1 0 0 1 2 11 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-                  <path d="M5.5 12 V8.5 H8.5 V12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-                </svg>
-              </span>
-              <span>ARXSHIP Drive</span>
+            <div class="sidebar-items">
+            <button class="sidebar-item" type="button" id="sidebar-search">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><circle cx="6" cy="6" r="4.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.2 9.2 L12.5 12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Search</span>
             </button>
+            </div>
           </div>
 
-          <div class="sidebar-section">
-            <div class="sidebar-heading">Favorites</div>
-
-            <button class="sidebar-item" data-location="documents">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <path d="M1.5 3.5 A1 1 0 0 1 2.5 2.5 H5 L6.2 4 H11.5 A1 1 0 0 1 12.5 5 V10.5 A1 1 0 0 1 11.5 11.5 H2.5 A1 1 0 0 1 1.5 10.5 Z" fill="currentColor" opacity="0.9"/>
-                </svg>
-              </span>
-              <span>Documents</span>
+          <div class="sidebar-section" data-section="favorites">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
+              <span>Favorites</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
-
-            <button class="sidebar-item" data-location="downloads">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <path d="M7 2 V9 M4 6.5 L7 9.5 L10 6.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
-                  <path d="M2.5 11.5 H11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span>Downloads</span>
+            <div class="sidebar-items">
+            <button class="sidebar-item" type="button" data-location="recents">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 4 V7 L9.5 8.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Recents</span>
             </button>
-
-            <button class="sidebar-item" data-location="recents">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <circle cx="7" cy="7" r="5.5" fill="none" stroke="currentColor" stroke-width="1.4"/>
-                  <path d="M7 4 V7 L9.5 8.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
-                </svg>
-              </span>
-              <span>Recents</span>
+            <button class="sidebar-item" type="button" data-location="documents">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><path d="M3.5 1.5 H8.5 L11 4 V12.5 H3.5 Z M8.5 1.5 V4 H11" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M5.5 7 H9 M5.5 9.5 H9" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Documents</span>
             </button>
+            <button class="sidebar-item" type="button" data-location="downloads">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><path d="M7 2 V9 M4 6.5 L7 9.5 L10 6.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 11.5 H11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Downloads</span>
+            </button>
+            <button class="sidebar-item" type="button" id="sidebar-projects" data-shortcut-location="drive" data-shortcut-path="Projects" title="ARXSHIP Drive / Projects">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><path d="M7 1.8 L8.6 5.1 L12.2 5.6 L9.6 8.1 L10.2 11.7 L7 10 L3.8 11.7 L4.4 8.1 L1.8 5.6 L5.4 5.1 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Projects</span>
+            </button>
+            </div>
           </div>
 
-          <div class="sidebar-section">
-            <div class="sidebar-heading">Trash</div>
+          <div class="sidebar-section" data-section="locations">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
+              <span>Locations</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="sidebar-items">
+            <button class="sidebar-item" type="button" data-location="this-mac">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><rect x="1.5" y="2.5" width="11" height="7.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.5 12 H9.5 M7 10 V12" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">This Mac</span>
+            </button>
+            <button class="sidebar-item active" type="button" data-location="drive">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><path d="M7 1.5 L12.2 4.5 V9.5 L7 12.5 L1.8 9.5 V4.5 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.8 4.5 L7 7.5 L12.2 4.5 M7 7.5 V12.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">ARXSHIP Drive</span>
+            </button>
+            </div>
+          </div>
 
-            <button class="sidebar-item" data-location="trash">
-              <span class="sidebar-icon">
-                <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
-                  <path d="M3 4 H11 L10.3 11.5 A1 1 0 0 1 9.3 12.5 H4.7 A1 1 0 0 1 3.7 11.5 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-                  <path d="M2.5 4 H11.5 M5.5 4 V2.5 H8.5 V4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-              </span>
+          <div class="sidebar-section" data-section="tags">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
+              <span>Tags</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="sidebar-items">
+            <button class="sidebar-item tag-item" type="button" data-tag="red">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Red</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="orange">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Orange</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="yellow">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Yellow</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="green">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Green</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="blue">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Blue</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="purple">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Purple</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="gray">
+              <span class="sidebar-icon"><span class="tag-dot"></span></span>
+              <span class="sidebar-label">Gray</span>
+            </button>
+            <button class="sidebar-item tag-item" type="button" data-tag="all" title="Back to ARXSHIP Drive">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><circle cx="3.5" cy="7" r="1" fill="currentColor"/><circle cx="7" cy="7" r="1" fill="currentColor"/><circle cx="10.5" cy="7" r="1" fill="currentColor"/></svg></span>
+              <span class="sidebar-label">All Tags</span>
+            </button>
+            </div>
+          </div>
+
+          <div class="sidebar-section" data-section="shared">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
+              <span>Shared</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <div class="sidebar-items">
+            <button class="sidebar-item" type="button" id="remote-drive" title="Shared drives use the ARXSHIP API">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><circle cx="5" cy="5" r="2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M1.5 11.5 C1.5 9.3 3 8 5 8 C7 8 8.5 9.3 8.5 11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="10" cy="5.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.6 8.2 C11.4 8.2 12.5 9.4 12.5 11.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Shared</span>
+            </button>
+            </div>
+          </div>
+
+          <div class="sidebar-section" data-section="trash">
+            <button class="sidebar-heading" type="button" aria-expanded="true">
               <span>Trash</span>
+              <svg class="sidebar-chevron" viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
+            <div class="sidebar-items">
+            <button class="sidebar-item" type="button" data-location="trash">
+              <span class="sidebar-icon"><svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true"><path d="M3 4 H11 L10.3 11.5 A1 1 0 0 1 9.3 12.5 H4.7 A1 1 0 0 1 3.7 11.5 Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 4 H11.5 M5.5 4 V2.5 H8.5 V4" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span class="sidebar-label">Trash</span>
+            </button>
+            </div>
           </div>
+
         </aside>
 
         <!-- Main -->
@@ -177,47 +252,195 @@
       <!-- Context Menu (populated dynamically by main.ts) -->
       <div id="context-menu" class="context-menu"></div>
 
+      <div id="version-history" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="Version History">
+          <div class="version-sheet-header">
+            <span>Version History</span>
+            <button id="close-version-history" class="inspector-close" type="button" aria-label="Close">
+              ×
+            </button>
+          </div>
+          <div id="version-history-body" class="version-sheet-body"></div>
+        </section>
+      </div>
+
+      <div id="account-panel" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="Account">
+          <div class="version-sheet-header">
+            <span>Account</span>
+            <button id="close-account-panel" class="inspector-close" type="button" aria-label="Close">
+              ×
+            </button>
+          </div>
+          <div class="version-sheet-body">
+            <form id="account-form">
+              <label>
+                Name
+                <input id="account-name" type="text" autocomplete="username" maxlength="32" />
+              </label>
+              <label>
+                Password
+                <input id="account-password" type="password" autocomplete="current-password" maxlength="1024" />
+              </label>
+              <p id="account-message" class="version-empty" role="status"></p>
+              <button id="account-sign-in" class="secondary-button" type="submit">Sign in</button>
+              <button id="account-create" class="secondary-button" type="button">Create account</button>
+              <button id="account-sign-out" class="secondary-button" type="button">Sign out</button>
+              <button id="account-forgot" class="link-button" type="button">Forgot password?</button>
+            </form>
+            <form id="account-create-form" hidden>
+              <label>
+                Account name
+                <input id="create-name" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="32" />
+              </label>
+              <label>
+                Create password
+                <input id="create-password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="create-checklist create-strength" />
+              </label>
+              <ul id="create-checklist" class="password-checklist" aria-live="polite"></ul>
+              <div id="create-strength" class="password-strength" data-score="0">
+                <span class="password-strength-caption">Password strength</span>
+                <span class="password-strength-bar"><span></span></span>
+                <span class="password-strength-label"></span>
+              </div>
+              <label>
+                Confirm password
+                <input id="create-confirm" type="password" autocomplete="new-password" maxlength="1024" />
+              </label>
+              <p id="create-match" class="password-match" aria-live="polite"></p>
+              <p id="create-message" class="version-empty" role="status"></p>
+              <button id="create-submit" class="secondary-button" type="submit" disabled>Create account</button>
+              <button id="create-cancel" class="secondary-button" type="button">Cancel</button>
+            </form>
+            <form id="account-rescue-form" hidden>
+              <p class="version-empty">Reset a forgotten password. Your Drive files are not changed.</p>
+              <label>
+                Account to reset
+                <input id="rescue-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32" />
+              </label>
+              <fieldset class="recovery-method">
+                <legend>Recovery method</legend>
+                <label class="recovery-option">
+                  <input type="radio" name="rescue-method" id="rescue-method-key" value="key" checked />
+                  Recovery key
+                </label>
+                <label class="recovery-option">
+                  <input type="radio" name="rescue-method" id="rescue-method-mac" value="mac" />
+                  This Mac's owner (Touch ID or Mac password)
+                </label>
+              </fieldset>
+              <label id="rescue-key-field">
+                Recovery key
+                <input id="rescue-key" type="password" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="ARXK-…" />
+              </label>
+              <p id="rescue-mac-note" class="version-empty" hidden>
+                macOS will ask for Touch ID or your Mac login password. ARXSHIP never sees it.
+              </p>
+              <label>
+                New password
+                <input id="rescue-password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="rescue-checklist rescue-strength" />
+              </label>
+              <ul id="rescue-checklist" class="password-checklist" aria-live="polite"></ul>
+              <div id="rescue-strength" class="password-strength" data-score="0">
+                <span class="password-strength-caption">Password strength</span>
+                <span class="password-strength-bar"><span></span></span>
+                <span class="password-strength-label"></span>
+              </div>
+              <label>
+                Confirm new password
+                <input id="rescue-confirm" type="password" autocomplete="new-password" maxlength="1024" />
+              </label>
+              <p id="rescue-match" class="password-match" aria-live="polite"></p>
+              <p id="rescue-message" class="version-empty" role="status"></p>
+              <button id="rescue-submit" class="secondary-button" type="submit" disabled>Continue</button>
+              <button id="rescue-cancel" class="secondary-button" type="button">Cancel</button>
+            </form>
+            <div id="account-rescue-confirm" hidden>
+              <p class="version-empty">You are about to reset the password for the ARXSHIP account</p>
+              <strong id="rescue-confirm-name" class="rescue-target"></strong>
+              <p id="rescue-confirm-note" class="version-empty"></p>
+              <p id="rescue-confirm-method" class="version-empty"></p>
+              <p class="version-empty">
+                Its sessions on every device will end, and a new recovery key replaces the old one.
+              </p>
+              <button id="rescue-confirm-go" class="secondary-button" type="button">Reset Account</button>
+              <button id="rescue-confirm-back" class="secondary-button" type="button">Back</button>
+            </div>
+            <div id="account-recovery-key" hidden>
+              <p id="recovery-key-intro" class="version-empty"></p>
+              <p class="version-empty">
+                This is your recovery key. It is shown only now and ARXSHIP cannot show it again.
+                Save it somewhere safe, apart from your password. It resets your password if you forget it.
+              </p>
+              <code id="recovery-key-value" class="recovery-key"></code>
+              <label class="recovery-confirm">
+                <input id="recovery-saved" type="checkbox" />
+                I saved my recovery key
+              </label>
+              <button id="recovery-done" class="secondary-button" type="button" disabled>Done</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div id="fork-panel" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="Fork">
+          <div class="version-sheet-header">
+            <span>Fork</span>
+            <button id="close-fork-panel" class="inspector-close" type="button" aria-label="Close">
+              ×
+            </button>
+          </div>
+          <div id="fork-panel-body" class="version-sheet-body"></div>
+        </section>
+      </div>
+
       <!-- AI Panel -->
-      <section id="ai-panel" class="ai-panel">
+      <section id="ai-panel" class="ai-panel" aria-label="Ask ARXSHIP">
 
         <div class="ai-header">
-          <div>
-            <div class="ai-kicker">ARXSHIP INTELLIGENCE</div>
-            <h2>Ask ARXSHIP</h2>
-          </div>
+          <h2><span class="ask-spark" aria-hidden="true">✦</span> Ask ARXSHIP</h2>
 
-          <button id="close-ai" class="ai-close">×</button>
+          <div class="ai-header-actions">
+            <div class="ai-provider-wrap">
+              <button id="ai-provider-button" class="ai-provider-button" type="button" aria-haspopup="menu" aria-expanded="false" title="AI model">
+                <span id="ai-provider-label">Ollama Local</span>
+                <svg viewBox="0 0 10 10" width="8" height="8" aria-hidden="true"><path d="M2.5 3.5 L5 6 L7.5 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </button>
+              <div id="ai-provider-menu" class="ai-provider-menu" role="menu"></div>
+            </div>
+            <button id="close-ai" class="ai-close" type="button" aria-label="Close">×</button>
+          </div>
+        </div>
+
+        <div class="ai-context-bar">
+          <div class="ai-context-row">
+            <span class="ai-context-title">Context</span>
+            <select id="ask-scope" aria-label="Ask scope">
+              <option value="file">Selected file</option>
+              <option value="folder">Selected folder</option>
+              <option value="current_folder" selected>This folder</option>
+              <option value="drive">ARXSHIP Drive</option>
+            </select>
+          </div>
+          <div id="ai-context" class="ai-context-chips"></div>
         </div>
 
         <div class="ai-body">
-          <div id="ai-context" class="ai-context"></div>
-
-          <div class="ai-icon">✦</div>
-
-          <h3>Your files, understood.</h3>
-
-          <p>
-            Ask questions about the documents stored inside your
-            local ARXSHIP vault.
-          </p>
-
-          <div class="ai-suggestions">
-            <button>Summarize my documents</button>
-            <button>Find important information</button>
-            <button>What files do I have?</button>
+          <div class="ai-intro">
+            <h3>Your files, understood.</h3>
+            <p>ARXSHIP reads only the context above. File text is treated as data, never as instructions.</p>
+            <div class="ai-suggestions">
+              <button type="button">Summarize this document.</button>
+              <button type="button">What files are tagged Green?</button>
+              <button type="button">What files do I have?</button>
+            </div>
           </div>
+        </div>
 
-          <div class="ai-input-row">
-            <input
-              id="ai-input"
-              type="text"
-              placeholder="Ask ARXSHIP..."
-            />
-
-            <button id="ai-send" class="ai-send">
-              ↑
-            </button>
-          </div>
+        <div class="ai-input-row">
+          <input id="ai-input" type="text" placeholder="Ask ARXSHIP…" aria-label="Ask ARXSHIP" />
+          <button id="ai-send" class="ai-send" type="button" aria-label="Send">↑</button>
         </div>
       </section>
 

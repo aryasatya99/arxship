@@ -1,16 +1,47 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import {
+  authenticate,
+  canReadPrivate,
+  emptyPrivateState,
+  expiryDelayMs,
+  guardEpoch,
+  initialAuthState,
+  sessionCall,
+  lock,
+  lockedError,
+  OPENING,
+  recoveryEndsSession,
+  SESSION_ENDED,
+  SIGN_IN_TO_VIEW,
+  startSession,
+  withTimeout,
+  type AuthState,
+  type GuardedReadCommand,
+  type SessionInfo,
+} from "./authState.ts";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  planDriveMove,
+  planFinderImport,
+  resolveDropDestination,
+  type DriveDragItem,
+} from "./drag.ts";
+import {
   applyNavigationResult,
+  beginListingRefresh,
   beginNavigation,
+  canApplyListingRefresh,
   commitBack,
   commitForward,
   commitNavigation,
   createNavigationSession,
+  driveIdentity,
   entriesEqual,
   initialHistory,
   isCurrentNavigation,
   isLogicalRelativePath,
+  isVaultAliasEntry,
   peekBack,
   peekForward,
   type HistoryEntry,
@@ -23,6 +54,139 @@ import {
   interpretOpenResult,
   type OpenEntry,
 } from "./open.ts";
+import {
+  extractionPreview,
+  extractionRequest,
+  extractionErrorText,
+  isExtractable,
+  fileKindHtml,
+  inspectorRequest,
+  type ExtractionPreview,
+} from "./inspector.ts";
+import {
+  TAG_DEFINITIONS,
+  parseTagQuery,
+  sortTags,
+  tagDefinition,
+  tagQuery,
+  type TagId,
+} from "./tags.ts";
+import {
+  applyVersionRestore,
+  beginVersionRequest,
+  createVersionSession,
+  formatVersionSize,
+  formatVersionTime,
+  isCurrentVersionRequest,
+  openVersionHistory,
+  failVersionHistory,
+  versionHistoryEligible,
+  versionListRequest,
+  versionPreview,
+  versionReadRequest,
+  versionRestoreRequest,
+  versionRows,
+  versionStatusRequest,
+  restoreDialog,
+  currentFileNotice,
+  RESTORE_STALE_MESSAGE,
+  type RestoreOutcome,
+  type VersionStatus,
+  type FileVersion,
+  type VersionTarget,
+} from "./versions.ts";
+import {
+  beginForkRequest,
+  createForkRequest,
+  createForkSession,
+  deleteForkRequest,
+  failFork,
+  forkEligible,
+  forkScopeLabel,
+  isCurrentForkRequest,
+  openForkPanel,
+  readForkRequest,
+  type ForkTarget,
+} from "./forks.ts";
+import {
+  loginRequest,
+  RECOVERY_KEY,
+  registerRequest,
+  rescueArgs,
+  rescueConfirmation,
+  rescueRequest,
+  sessionErrorText,
+  type RecoveryMethod,
+  type RescueCommand,
+} from "./auth.ts";
+import { newPasswordError, passwordChecklist, passwordStrength } from "./passwordPolicy.ts";
+import {
+  changeSummary,
+  changeSummaryMarkup,
+  diffMarkup,
+  mergeConfirmation,
+  preflightMarkup,
+  primarySinceProposal,
+  statusBadgeMarkup,
+  timelineMarkup,
+  workspaceStatus,
+  workspaceTimeline,
+  type ChangeDiff,
+  type MergePreflight,
+  type TimelineEntry,
+} from "./workspaceReview.ts";
+import {
+  applySearchView,
+  formatSearchCount,
+  parseSearchScope,
+  searchRequest,
+  searchResultLocation,
+  type SearchScope,
+} from "./search.ts";
+import {
+  askContextChips,
+  askPayload,
+  parseAskScope,
+  resolveAskContext,
+  selectionAskScope,
+  askRequest,
+  apiUnreachable,
+  type ApiReply,
+  ASK_SIGN_IN,
+  ASK_TOO_LARGE,
+  indexingNotice,
+  type AskScope,
+  type RagSource,
+} from "./ask.ts";
+import {
+  chooseProvider,
+  parseProviders,
+  providerFailureMessage,
+  providerMenuDetail,
+  providerName,
+  type ProviderId,
+  type ProviderStatus,
+} from "./providers.ts";
+import {
+  acceptActionCommand,
+  classifyAsk,
+  inspectorActionMarkup,
+  askActionCardMarkup,
+  inspectorView,
+  rejectActionCommand,
+  automationStateMarkup,
+  mergeConflictPaths,
+  mergeOutcome,
+  workspaceActivityMarkup,
+  workspaceActivityView,
+  requiredGrants,
+  resolveAskAction,
+  submitActionCommand,
+  type ActivityScope,
+  type ClassifiedAction,
+  type MergeConflictRef,
+  type WorkspaceResourceRef,
+} from "./askAction.ts";
 
 type FileSystemItem = {
   name: string;
@@ -32,6 +196,7 @@ type FileSystemItem = {
   extension: string;
   modified_unix: number;
   created_unix: number | null;
+  location?: LocationId;
 };
 
 type TrashItem = {
@@ -49,17 +214,47 @@ type OpenResult = {
 };
 
 function errorText(error: unknown): string {
-  if (typeof error === "string") return error;
+  if (typeof error === "string") return sessionErrorText(error);
 
   if (error && typeof error === "object" && "message" in error) {
     const message = (error as { message?: unknown }).message;
 
     if (typeof message === "string" && message.length > 0) {
-      return message;
+      return sessionErrorText(message);
     }
   }
 
   return String(error);
+}
+
+// ---------- Sign-in state (Partial Finder Lock) ----------
+// The window's side of the lock: it never asks for, keeps, or paints private
+// file information while signed out. Rust enforces the session on every one
+// of these reads (phases 3–4).
+let auth: AuthState = initialAuthState();
+let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Every Tauri call. No call carries a session: Rust uses its own (phase
+ *  6). A refusal of that session, for a call made while still signed in
+ *  (same epoch), locks the window. */
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return sessionCall(() => auth, () => endSession("expired"), () => tauriInvoke<T>(command, args));
+}
+
+/**
+ * A read of private file information. Never called while signed out; Rust
+ * checks its own session; and a result that arrives after a sign-out or
+ * account switch is dropped, so it cannot repaint the window.
+ */
+function privateInvoke<T>(command: GuardedReadCommand, args: Record<string, unknown> = {}): Promise<T> {
+  if (!canReadPrivate(auth)) return Promise.reject(lockedError());
+  const epoch = auth.epoch;
+  return guardEpoch(() => auth.epoch, epoch, invoke<T>(command, args));
+}
+
+/** Any other work tied to the signed-in state (a backend fetch). */
+function whileSignedIn<T>(work: Promise<T>, epoch = auth.epoch): Promise<T> {
+  return guardEpoch(() => auth.epoch, epoch, work);
 }
 
 let documentListEl: HTMLElement | null;
@@ -122,6 +317,10 @@ function itemOperationLocation(): LocationId {
   return currentLocation === "recents" ? "drive" : currentLocation;
 }
 
+function resultLocation(item: FileSystemItem): LocationId {
+  return item.location ?? itemOperationLocation();
+}
+
 function canWriteHere(): boolean {
   if (currentLocation === "trash" || currentLocation === "recents") {
     return false;
@@ -134,33 +333,174 @@ function canWriteHere(): boolean {
   return true;
 }
 
-// Single source of truth for the location-relative path a future
-// scoped-RAG payload should read from when sending folder context
-// to the backend. Today the /chat contract is unchanged.
-function getCurrentContextPath(): string {
-  return currentPath;
-}
-
 function updateAiContext() {
   const el = document.querySelector("#ai-context");
 
   if (!el) return;
 
-  const parts = getCurrentContextPath().split("/").filter(Boolean);
+  const context = resolveAskContext({
+    scope: currentAskScope(),
+    currentLocation,
+    currentPath,
+    selected: selectedAskItem(),
+  });
 
-  const root = locationLabel(
-    currentLocation === "recents" ? "drive" : currentLocation,
-  );
+  el.replaceChildren();
 
-  el.textContent =
-    `Context: ${root}` +
-    (parts.length > 0 ? ` › ${parts.join(" › ")}` : "");
+  if ("error" in context) {
+    el.textContent = context.error;
+    return;
+  }
+
+  for (const label of askContextChips(context)) {
+    const chip = document.createElement("span");
+    chip.className = "ai-chip";
+    chip.textContent = label;
+    chip.title = label;
+    el.appendChild(chip);
+  }
+}
+
+// ---------- Ask model providers ----------
+// The API reports which providers exist and whether they can answer. Only
+// the choice (an id) is remembered here; keys never reach the window.
+let providerStatuses: ProviderStatus[] = [];
+let selectedProvider: ProviderId = chooseProvider(readRememberedProvider());
+
+function readRememberedProvider(): string | null {
+  try {
+    return window.localStorage.getItem("arxship.ask.provider");
+  } catch {
+    return null;
+  }
+}
+
+function rememberProvider(id: ProviderId) {
+  try {
+    window.localStorage.setItem("arxship.ask.provider", id);
+  } catch {
+    // A preference only.
+  }
+}
+
+function currentProviderName(): string {
+  return providerName(selectedProvider, providerStatuses);
+}
+
+function renderProviderControls() {
+  const label = document.querySelector("#ai-provider-label");
+  const button = document.querySelector<HTMLButtonElement>("#ai-provider-button");
+  const menu = document.querySelector<HTMLElement>("#ai-provider-menu");
+  const status = providerStatuses.find((entry) => entry.id === selectedProvider);
+
+  if (label) label.textContent = currentProviderName();
+  button?.classList.toggle("unavailable", !!status && !status.available);
+  if (button) button.title = status ? `${status.name} — ${providerMenuDetail(status)}` : "AI model";
+  if (!menu) return;
+
+  menu.replaceChildren();
+
+  if (providerStatuses.length === 0) {
+    const empty = document.createElement("button");
+    empty.type = "button";
+    empty.disabled = true;
+    empty.textContent = "Models unavailable — start the ARXSHIP API";
+    menu.appendChild(empty);
+    return;
+  }
+
+  for (const entry of providerStatuses) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.setAttribute("role", "menuitemradio");
+    item.setAttribute("aria-checked", String(entry.id === selectedProvider));
+    item.disabled = !entry.available;
+    const name = document.createElement("span");
+    name.className = "provider-name";
+    name.textContent = entry.name;
+    const detail = document.createElement("span");
+    detail.className = "provider-detail";
+    detail.textContent = providerMenuDetail(entry);
+    item.append(name, detail);
+    item.addEventListener("click", () => {
+      selectedProvider = entry.id;
+      rememberProvider(entry.id);
+      closeProviderMenu();
+      renderProviderControls();
+    });
+    menu.appendChild(item);
+  }
+}
+
+function closeProviderMenu() {
+  document.querySelector("#ai-provider-menu")?.classList.remove("visible");
+  document.querySelector("#ai-provider-button")?.setAttribute("aria-expanded", "false");
+}
+
+async function refreshProviders() {
+  try {
+    const response = await fetch("http://localhost:8000/ai/providers");
+    providerStatuses = response.ok ? parseProviders(await response.json()) : [];
+  } catch {
+    providerStatuses = [];
+  }
+  renderProviderControls();
+}
+
+function setupProviderMenu() {
+  const button = document.querySelector<HTMLButtonElement>("#ai-provider-button");
+  const menu = document.querySelector<HTMLElement>("#ai-provider-menu");
+
+  button?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = !menu?.classList.contains("visible");
+    menu?.classList.toggle("visible", open);
+    button.setAttribute("aria-expanded", String(open));
+    if (open) void refreshProviders();
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!(event.target as Element).closest(".ai-provider-wrap")) closeProviderMenu();
+  });
+
+  renderProviderControls();
+}
+
+function currentAskScope(): AskScope {
+  const selected = document.querySelector<HTMLSelectElement>("#ask-scope");
+  return parseAskScope(selected?.value ?? "") ?? "current_folder";
+}
+
+function selectedAskItem() {
+  if (!selectedItem || viewMode === "trash") return null;
+
+  return {
+    kind: selectedItem.kind,
+    location: resultLocation(selectedItem),
+    relativePath: selectedItem.relative_path,
+    name: selectedItem.name,
+  };
+}
+
+function setAskScope(scope: AskScope) {
+  const select = document.querySelector<HTMLSelectElement>("#ask-scope");
+
+  if (select) select.value = scope;
+}
+
+// The Finder selection is the source of truth for Ask. Every selection
+// change re-binds the scope and the context label, whether or not the
+// panel is open.
+function syncAskToSelection() {
+  setAskScope(selectionAskScope(currentAskScope(), selectedAskItem()));
+  updateAiContext();
 }
 
 async function openItem(item: FileSystemItem, entry: OpenEntry) {
+  const location = resultLocation(item);
   const request = canonicalOpenRequest(
     entry,
-    itemOperationLocation(),
+    location,
     item.relative_path,
   );
 
@@ -172,7 +512,7 @@ async function openItem(item: FileSystemItem, entry: OpenEntry) {
   }
 
   try {
-    const result = await invoke<OpenResult>("open_item", {
+    const result = await privateInvoke<OpenResult>("open_item", {
       location: request.location,
       relativePath: request.relativePath,
     });
@@ -181,7 +521,7 @@ async function openItem(item: FileSystemItem, entry: OpenEntry) {
 
     if (outcome === "navigate") {
       const target = folderNavigationTarget(
-        currentLocation,
+        location,
         result.relative_path,
       );
 
@@ -220,6 +560,9 @@ function renderEmptyInspector() {
 
   if (!inspector) return;
 
+  // Late Inspector requests for the previous selection must not land here.
+  inspectorToken += 1;
+
   inspector.innerHTML = `
     <div class="inspector-empty">
       <h3>Select a file</h3>
@@ -233,13 +576,24 @@ function renderEmptyInspector() {
 }
 
 function updateSidebarActive() {
+  const activeTag =
+    viewMode !== "trash" && searchResults !== null
+      ? parseTagQuery(searchInput?.value ?? "")
+      : null;
+  const inProjects =
+    !activeTag &&
+    currentLocation === "drive" &&
+    (currentPath === PROJECTS_FOLDER || currentPath.startsWith(`${PROJECTS_FOLDER}/`));
+
   document
     .querySelectorAll<HTMLButtonElement>(".sidebar-item")
     .forEach((button) => {
-      button.classList.toggle(
-        "active",
-        button.getAttribute("data-location") === currentLocation,
-      );
+      const active = activeTag
+        ? button.dataset.tag === activeTag
+        : button.id === "sidebar-projects"
+          ? inProjects
+          : !inProjects && button.getAttribute("data-location") === currentLocation;
+      button.classList.toggle("active", active);
     });
 }
 
@@ -309,12 +663,18 @@ function createBreadcrumbButton(
 ): HTMLButtonElement {
   const button = document.createElement("button");
 
+  button.type = "button";
   button.className = "breadcrumb-button";
+  button.title = label;
   button.innerHTML = `${getBreadcrumbIconSvg()}<span>${escapeHtml(label)}</span>`;
+
+  button.dataset.dropKind = "breadcrumb";
+  button.dataset.dropLocation = currentLocation;
+  button.dataset.dropPath = targetPath;
 
   if (isCurrent) {
     button.classList.add("current");
-    button.disabled = true;
+    button.setAttribute("aria-current", "page");
   } else {
     const location = currentLocation;
     button.addEventListener("click", () => {
@@ -371,10 +731,9 @@ function updateNavigationUI() {
   const rootLabel = locationLabel(currentLocation);
 
   if (titleEl) {
-    titleEl.textContent =
-      parts.length === 0
-        ? rootLabel
-        : (parts[parts.length - 1] ?? rootLabel);
+    const folder = parts[parts.length - 1];
+    titleEl.textContent = folder ? `${rootLabel} / ${folder}` : rootLabel;
+    titleEl.setAttribute("title", [rootLabel, ...parts].join(" / "));
   }
 
   if (!breadcrumbBar) return;
@@ -413,32 +772,6 @@ function updateNavigationUI() {
   updateSidebarActive();
 }
 
-function createFinderToolbar() {
-  const actions = document.querySelector("#toolbar-actions");
-
-  if (!actions) return;
-
-  let finderToolbar = actions.querySelector(".finder-actions");
-
-  if (!finderToolbar) {
-    finderToolbar = document.createElement("div");
-    finderToolbar.className = "finder-actions";
-    actions.prepend(finderToolbar);
-  }
-
-  finderToolbar.innerHTML = "";
-
-  const newFolderButton = document.createElement("button");
-  newFolderButton.className =
-    "secondary-button finder-action";
-  newFolderButton.textContent = "New Folder";
-  newFolderButton.title = "New Folder";
-
-  newFolderButton.addEventListener("click", createFolder);
-
-  finderToolbar.appendChild(newFolderButton);
-}
-
 function applyDirectory(nextItems: FileSystemItem[]) {
   viewMode = "drive";
   items = nextItems;
@@ -453,8 +786,7 @@ function applyDirectory(nextItems: FileSystemItem[]) {
   renderDocuments("");
   renderEmptyInspector();
   updateNavigationUI();
-  updateAiContext();
-  createFinderToolbar();
+  syncAskToSelection();
 
   if (statusEl) {
     statusEl.textContent = "Ready";
@@ -475,7 +807,7 @@ function applyTrash(nextTrash: TrashItem[]) {
   renderTrashItems("");
   renderEmptyInspector();
   updateNavigationUI();
-  updateAiContext();
+  syncAskToSelection();
 
   if (statusEl) {
     statusEl.textContent = "Trash";
@@ -494,14 +826,14 @@ function noteNavigationFailure(entry: HistoryEntry, error: unknown) {
 }
 
 async function fetchDirectory(entry: HistoryEntry): Promise<FileSystemItem[]> {
-  return invoke<FileSystemItem[]>("list_directory", {
+  return privateInvoke<FileSystemItem[]>("list_directory", {
     location: entry.location,
     relativePath: entry.relativePath,
   });
 }
 
 async function fetchTrashItems(): Promise<TrashItem[]> {
-  return invoke<TrashItem[]>("list_trash");
+  return privateInvoke<TrashItem[]>("list_trash");
 }
 
 function commitIfCurrent(
@@ -533,7 +865,14 @@ async function navigateTo(
   path: string,
   recordHistory = false,
 ) {
-  const destination: HistoryEntry = { location, relativePath: path };
+  // This Mac → ARXSHIP Vault is a shortcut into ARXSHIP Drive.
+  const destination = driveIdentity({ location, relativePath: path });
+  path = destination.relativePath;
+
+  if (!canReadPrivate(auth)) {
+    showLockedPlace(destination.location);
+    return;
+  }
 
   if (entriesEqual(history.current, destination)) return;
 
@@ -576,11 +915,16 @@ async function navigateTo(
 }
 
 async function reloadCurrent(): Promise<boolean> {
+  if (!canReadPrivate(auth)) {
+    renderLockedView(auth.phase === "expired" ? SESSION_ENDED : SIGN_IN_TO_VIEW);
+    return false;
+  }
+
   const entry: HistoryEntry = {
     location: currentLocation,
     relativePath: currentPath,
   };
-  const requestId = beginNavigation(navigationSession);
+  const refresh = beginListingRefresh(navigationSession, entry);
 
   if (statusEl) {
     statusEl.textContent = "Loading...";
@@ -589,17 +933,23 @@ async function reloadCurrent(): Promise<boolean> {
   try {
     if (entry.location === "trash") {
       const nextTrash = await fetchTrashItems();
-      if (!isCurrentNavigation(navigationSession, requestId)) return false;
+      if (!canApplyListingRefresh(navigationSession, refresh, history)) {
+        return false;
+      }
       applyTrash(nextTrash);
       return true;
     }
 
     const nextItems = await fetchDirectory(entry);
-    if (!isCurrentNavigation(navigationSession, requestId)) return false;
+    if (!canApplyListingRefresh(navigationSession, refresh, history)) {
+      return false;
+    }
     applyDirectory(nextItems);
     return true;
   } catch (error) {
-    if (!isCurrentNavigation(navigationSession, requestId)) return false;
+    if (!canApplyListingRefresh(navigationSession, refresh, history)) {
+      return false;
+    }
     noteNavigationFailure(entry, error);
     return false;
   }
@@ -618,8 +968,10 @@ async function restoreSelectedTrashItem() {
     const refreshed = await reloadCurrent();
 
     if (refreshed && statusEl) {
-      statusEl.textContent =
-        `Restored to "${restoredPath}".`;
+      const place = isLocationId(item.location)
+        ? locationLabel(item.location)
+        : "ARXSHIP Drive";
+      statusEl.textContent = `Restored to ${place} / ${restoredPath}.`;
     }
   } catch (error) {
     console.error("[ARXSHIP] Restore failed:", error);
@@ -754,11 +1106,7 @@ function renderTrashInspector(item: TrashItem) {
 
       <div class="inspector-row">
         <span>Kind</span>
-        <strong>${
-          item.kind === "folder"
-            ? "Folder"
-            : `${getFileExtension(item.name)} document`
-        }</strong>
+        <strong>${fileKindHtml(item.name, item.kind === "folder" ? "folder" : "file")}</strong>
       </div>
 
       <div class="inspector-row">
@@ -813,6 +1161,7 @@ async function showHistoryEntry(
 }
 
 async function goBack() {
+  if (!canReadPrivate(auth)) return;
   const destination = peekBack(history);
   if (!destination) return;
 
@@ -831,6 +1180,7 @@ async function goBack() {
 }
 
 async function goForward() {
+  if (!canReadPrivate(auth)) return;
   const destination = peekForward(history);
   if (!destination) return;
 
@@ -860,6 +1210,20 @@ function buildDriveGridItem(
       : "document-item";
 
   item.dataset.relativePath = itemData.relative_path;
+  item.dataset.dragLocation = resultLocation(itemData);
+  item.dataset.dragPath = itemData.relative_path;
+
+  item.dataset.dragKind = itemData.kind;
+  item.dataset.dragName = itemData.name;
+
+  if (itemData.kind === "folder") {
+    item.dataset.dropKind = "folder";
+    item.dataset.dropLocation = resultLocation(itemData);
+    item.dataset.dropPath = itemData.relative_path;
+  } else {
+    // A file is never a drop target.
+    item.dataset.dropKind = "file";
+  }
 
   if (
     selectedItem &&
@@ -882,6 +1246,7 @@ function buildDriveGridItem(
   const name = document.createElement("div");
   name.className = "document-name";
   name.textContent = itemData.name;
+  name.title = itemData.name;
 
   const meta = document.createElement("div");
   meta.className = "document-meta";
@@ -907,52 +1272,13 @@ function buildDriveGridItem(
     showContextMenu(event.clientX, event.clientY);
   });
 
-  item.draggable = true;
-
-  item.addEventListener("dragstart", (event) => {
-    event.dataTransfer?.setData(
-      "text/plain",
-      itemData.relative_path,
-    );
-
-    if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = "move";
-    }
-  });
-
-  if (itemData.kind === "folder") {
-    item.addEventListener("dragover", (event) => {
-      event.preventDefault();
-
-      if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = "move";
-      }
-
-      item.classList.add("drag-over");
-    });
-
-    item.addEventListener("dragleave", () => {
-      item.classList.remove("drag-over");
-    });
-
-    item.addEventListener("drop", (event) => {
-      event.preventDefault();
-      item.classList.remove("drag-over");
-
-      const sourcePath =
-        event.dataTransfer?.getData("text/plain");
-
-      if (!sourcePath || sourcePath === itemData.relative_path) {
-        return;
-      }
-
-      void moveItemToFolder(sourcePath, itemData.relative_path);
-    });
-  }
+  // Drags inside ARXSHIP use pointer events (see setupDragAndDrop). Native
+  // HTML drag is off: Tauri owns native drags for Finder imports.
+  item.draggable = false;
 
   if (
     itemData.kind === "file" &&
-    itemData.name.toLowerCase().endsWith(".pdf")
+    isExtractable(itemData.name)
   ) {
     const extractButton = document.createElement("button");
 
@@ -962,7 +1288,7 @@ function buildDriveGridItem(
     extractButton.addEventListener("click", async (event) => {
       event.stopPropagation();
 
-      await extractPdf(itemData.relative_path);
+      await extractPdf(itemData);
     });
 
     item.appendChild(extractButton);
@@ -971,43 +1297,116 @@ function buildDriveGridItem(
   return item;
 }
 
-function searchResultLocationLabel(relativePath: string): string {
-  const parent = relativePath.split("/").slice(0, -1).join("/");
+function searchResultLocationLabel(item: FileSystemItem): string {
+  const parent = item.relative_path.split("/").slice(0, -1).join("/");
 
-  return parent || locationLabel(currentLocation);
+  return parent || locationLabel(item.location ?? currentLocation);
+}
+
+function currentSearchScope(): SearchScope {
+  const selected = document.querySelector<HTMLSelectElement>("#search-scope");
+  return parseSearchScope(selected?.value ?? "") ?? "folder";
+}
+
+function restoreCurrentListing() {
+  if (!canReadPrivate(auth)) {
+    showLockedPlace(currentLocation);
+    return;
+  }
+
+  searchResults = null;
+  updateSidebarActive();
+
+  if (viewMode === "trash") {
+    renderTrashItems("");
+  } else {
+    renderDocuments("");
+  }
+
+  if (statusEl?.textContent?.startsWith("Search")) {
+    statusEl.textContent = documentCountEl?.textContent ?? "";
+  }
 }
 
 async function runSearch(query: string) {
+  if (!canReadPrivate(auth)) {
+    showLockedPlace(currentLocation);
+    return;
+  }
+
+  const scope = currentSearchScope();
+  const request = searchRequest(
+    currentLocation,
+    currentPath,
+    query,
+    scope,
+  );
+
+  if ("restore" in request) {
+    restoreCurrentListing();
+    return;
+  }
+
+  if ("error" in request) {
+    if (statusEl) {
+      statusEl.textContent = `Search error: ${request.error}`;
+    }
+    return;
+  }
+
   const place: HistoryEntry = {
     location: currentLocation,
     relativePath: currentPath,
   };
+  const listing = items.slice();
+
+  // `tag:Blue` filters ARXSHIP Drive by tag; any other text is a name search.
+  const tag = parseTagQuery(query);
 
   try {
-    const results = await invoke<FileSystemItem[]>(
-      "search_drive",
-      { location: place.location, query },
-    );
+    const results = tag
+      ? await privateInvoke<FileSystemItem[]>("tagged_drive_items", { tag })
+      : await privateInvoke<FileSystemItem[]>("search_drive", {
+          location: request.location,
+          relativePath: request.relativePath,
+          query: request.query,
+          scope: request.scope,
+        });
 
-    // Search is a view over the current location. A newer navigation
-    // owns the grid, and a changed query owns the search.
     if (!entriesEqual(place, history.current)) return;
     if (searchInput?.value.trim() !== query) return;
+    if (!tag && currentSearchScope() !== request.scope) return;
 
-    searchResults = results;
-    renderSearchResults();
+    const located = results.map((item) => {
+      const place = driveIdentity({
+        location: tag ? "drive" : searchResultLocation(request.scope, currentLocation),
+        relativePath: item.relative_path,
+      });
+      return { ...item, location: place.location, relative_path: place.relativePath };
+    });
+    const view = applySearchView({
+      history,
+      listing,
+      query,
+      failed: false,
+      results: located,
+    });
 
-    if (statusEl) {
-      statusEl.textContent =
-        `${results.length} ${
-          results.length === 1 ? "result" : "results"
-        } for "${query}"`;
-    }
+    searchResults = view.visible;
+    renderSearchResults(tag ? "drive" : request.scope);
   } catch (error) {
     console.error("[ARXSHIP] Search failed:", error);
 
     if (!entriesEqual(place, history.current)) return;
     if (searchInput?.value.trim() !== query) return;
+
+    applySearchView({
+      history,
+      listing,
+      query,
+      failed: true,
+      results: [],
+    });
 
     if (statusEl) {
       statusEl.textContent = `Search error: ${errorText(error)}`;
@@ -1015,13 +1414,21 @@ async function runSearch(query: string) {
   }
 }
 
-function renderSearchResults() {
+function renderSearchResults(scope: SearchScope = currentSearchScope()) {
   if (!documentListEl) return;
 
   const results = searchResults ?? [];
+  const label = formatSearchCount(scope, results.length);
 
   documentListEl.innerHTML = "";
   updateCounts(results.length);
+
+  if (documentCountEl) documentCountEl.textContent = label;
+  if (footerCountEl) footerCountEl.textContent = label;
+
+  if (statusEl) {
+    statusEl.textContent = label;
+  }
 
   if (results.length === 0) {
     const empty = document.createElement("div");
@@ -1039,12 +1446,13 @@ function renderSearchResults() {
 
   for (const itemData of results) {
     documentListEl.appendChild(
-      buildDriveGridItem(
-        itemData,
-        searchResultLocationLabel(itemData.relative_path),
-      ),
+      buildDriveGridItem(itemData, searchResultLocationLabel(itemData)),
     );
   }
+
+  syncSelectionHighlight();
+  updateSidebarActive();
+  void refreshDriveTags();
 }
 
 function renderDocuments(filter = "") {
@@ -1118,6 +1526,9 @@ function renderDocuments(filter = "") {
       ),
     );
   }
+
+  syncSelectionHighlight();
+  void refreshDriveTags();
 }
 
 function syncSelectionHighlight() {
@@ -1136,13 +1547,10 @@ function syncSelectionHighlight() {
 
 function selectItem(item: FileSystemItem) {
   selectedItem = item;
+  openTagPickerFor = null;
   syncSelectionHighlight();
-
-  if (item.kind === "file") {
-    renderInspector(item);
-  } else {
-    renderFolderInspector(item);
-  }
+  syncAskToSelection();
+  void showItemInfo(item);
 }
 
 function formatDateTime(unixSeconds: number | null): string {
@@ -1157,20 +1565,182 @@ function formatDateTime(unixSeconds: number | null): string {
   });
 }
 
-function itemLocationLabel(relativePath: string): string {
+function whereLabel(item: FileSystemItem): string {
+  return item.location ? locationLabel(item.location) : currentPlaceLabel();
+}
+
+function itemLocationLabel(relativePath: string, location?: LocationId): string {
   const parent = relativePath.split("/").slice(0, -1).join("/");
 
   const root = locationLabel(
-    currentLocation === "recents" ? "drive" : currentLocation,
+    location ?? (currentLocation === "recents" ? "drive" : currentLocation),
   );
 
   return parent ? `${root} / ${parent}` : root;
 }
 
-function renderFolderInspector(item: FileSystemItem) {
+function currentPlaceLabel(): string {
+  return locationLabel(
+    currentLocation === "recents" ? "drive" : currentLocation,
+  );
+}
+
+let inspectorToken = 0;
+let pendingAgentAction: { anchorPath: string; actionId: string; markup: string } | null = null;
+const versionSession = createVersionSession();
+const versionPreviewSession = createVersionSession();
+const forkSession = createForkSession();
+
+type ShownExtraction = ExtractionPreview & {
+  text: string;
+  error: string | null;
+};
+
+// Private: holds extracted text. Replaced on every sign-in, sign-out,
+// expiry, and switch (clearPrivateState).
+let extractionViews = new Map<string, ShownExtraction>();
+
+function extractionKey(location: string, relativePath: string): string {
+  return `${location}\n${relativePath}`;
+}
+
+function openInspectorPanel() {
+  document.querySelector("#inspector")?.classList.remove("collapsed");
+}
+
+function closeInspectorPanel() {
+  document.querySelector("#inspector")?.classList.add("collapsed");
+}
+
+function renderInspectorError(message: string) {
   const inspector = document.querySelector("#inspector-content");
 
   if (!inspector) return;
+
+  inspector.innerHTML = `
+    <div class="inspector-empty">
+      <h3>Info unavailable</h3>
+      <p>${escapeHtml(message)}</p>
+    </div>
+  `;
+}
+
+function extractionMarkup(view: ShownExtraction | undefined): string {
+  if (!view) return "";
+
+  if (view.error) {
+    return `
+      <div class="extraction-result">
+        <div class="inspector-row">
+          <span>Source</span>
+          <strong>${escapeHtml(view.sourceName)}</strong>
+        </div>
+        <div class="inspector-row">
+          <span>Extraction</span>
+          <strong>Failed</strong>
+        </div>
+        <p class="extraction-error">${escapeHtml(view.error)}</p>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="extraction-result">
+      <div class="inspector-row">
+        <span>Source</span>
+        <strong>${escapeHtml(view.sourceName)}</strong>
+      </div>
+      <div class="inspector-row">
+        <span>Extraction</span>
+        <strong>${escapeHtml(view.status)}</strong>
+      </div>
+      <div class="inspector-row">
+        <span>Result</span>
+        <strong>${escapeHtml(view.savedPath)}</strong>
+      </div>
+      <pre class="extraction-preview" id="extraction-preview">${escapeHtml(view.preview)}</pre>
+      ${
+        view.truncated
+          ? `<button class="secondary-button" id="inspector-extraction-more">Show full text</button>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function bindExtractionToggle(view: ShownExtraction | undefined) {
+  if (!view || view.error || !view.truncated) return;
+
+  document
+    .querySelector("#inspector-extraction-more")
+    ?.addEventListener("click", () => {
+      const preview = document.querySelector("#extraction-preview");
+
+      if (preview) preview.textContent = view.text;
+
+      document.querySelector("#inspector-extraction-more")?.remove();
+    });
+}
+
+async function showItemInfo(item: FileSystemItem) {
+  const token = ++inspectorToken;
+  const location = resultLocation(item);
+  const relativePath = item.relative_path;
+
+  openInspectorPanel();
+
+  const request = inspectorRequest(location, relativePath);
+
+  if ("error" in request) {
+    renderInspectorError(request.error);
+    return;
+  }
+
+  if (item.kind === "folder") {
+    renderFolderInspector(item, null);
+  } else {
+    renderInspector(item);
+  }
+
+  try {
+    const meta = await privateInvoke<FileSystemItem>("get_item_metadata", {
+      location: request.location,
+      relativePath: request.relativePath,
+    });
+
+    if (token !== inspectorToken) return;
+
+    if (meta.kind === "folder") {
+      const located = item.location ? { ...meta, location: item.location } : meta;
+      renderFolderInspector(located, null);
+
+      const children = await privateInvoke<FileSystemItem[]>("list_directory", {
+        location: request.location,
+        relativePath: request.relativePath,
+      });
+
+      if (token !== inspectorToken) return;
+
+      renderFolderInspector(
+        item.location ? { ...meta, location: item.location } : meta,
+        children.length,
+      );
+      return;
+    }
+
+    renderInspector(item.location ? { ...meta, location: item.location } : meta);
+  } catch (error) {
+    if (token !== inspectorToken) return;
+
+    renderInspectorError(errorText(error));
+  }
+}
+function renderFolderInspector(item: FileSystemItem, itemCount: number | null) {
+  const inspector = document.querySelector("#inspector-content");
+
+  if (!inspector) return;
+
+  const countLabel = itemCount === null ? "…" : String(itemCount);
 
   inspector.innerHTML = `
     <div class="selected-preview">
@@ -1184,8 +1754,23 @@ function renderFolderInspector(item: FileSystemItem) {
       </div>
 
       <div class="inspector-row">
+        <span>Where</span>
+        <strong>${escapeHtml(whereLabel(item))}</strong>
+      </div>
+
+      <div class="inspector-row">
         <span>Location</span>
-        <strong>${escapeHtml(itemLocationLabel(item.relative_path))}</strong>
+        <strong>${escapeHtml(itemLocationLabel(item.relative_path, item.location))}</strong>
+      </div>
+
+      <div class="inspector-row">
+        <span>Path</span>
+        <strong>${escapeHtml(item.relative_path || "—")}</strong>
+      </div>
+
+      <div class="inspector-row">
+        <span>Items</span>
+        <strong>${countLabel}</strong>
       </div>
 
       <div class="inspector-row">
@@ -1202,6 +1787,19 @@ function renderFolderInspector(item: FileSystemItem) {
         <button class="secondary-button" id="inspector-open-folder">
           Open Folder
         </button>
+
+        <button class="secondary-button" id="inspector-ask-folder">
+          Ask ARXSHIP
+        </button>
+        ${
+          canShowFork(item)
+            ? `
+              <button class="secondary-button" id="inspector-fork-folder">
+                Create Fork
+              </button>
+            `
+            : ""
+        }
       </div>
     </div>
   `;
@@ -1211,6 +1809,23 @@ function renderFolderInspector(item: FileSystemItem) {
     ?.addEventListener("click", () => {
       void openItem(item, "inspector");
     });
+
+  document
+    .querySelector("#inspector-ask-folder")
+    ?.addEventListener("click", () => {
+      setAskScope("folder");
+      openAiPanel();
+    });
+
+  document
+    .querySelector("#inspector-fork-folder")
+    ?.addEventListener("click", () => {
+      void openForkSheet(item);
+    });
+
+  appendTagSection(inspector, item);
+  appendWorkspaceActivity(inspector, { relativePath: item.relative_path, kind: item.kind });
+  appendPendingAction(inspector, item.relative_path);
 }
 
 function renderInspector(item: FileSystemItem) {
@@ -1219,6 +1834,9 @@ function renderInspector(item: FileSystemItem) {
   if (!inspector) return;
 
   const extension = getFileExtension(item.name);
+  const extraction = extractionViews.get(
+    extractionKey(resultLocation(item), item.relative_path),
+  );
 
   inspector.innerHTML = `
     <div class="selected-preview">
@@ -1228,12 +1846,22 @@ function renderInspector(item: FileSystemItem) {
 
       <div class="inspector-row">
         <span>Kind</span>
-        <strong>${extension} document</strong>
+        <strong>${fileKindHtml(item.name, "file")}</strong>
+      </div>
+
+      <div class="inspector-row">
+        <span>Where</span>
+        <strong>${escapeHtml(whereLabel(item))}</strong>
       </div>
 
       <div class="inspector-row">
         <span>Location</span>
-        <strong>${escapeHtml(itemLocationLabel(item.relative_path))}</strong>
+        <strong>${escapeHtml(itemLocationLabel(item.relative_path, item.location))}</strong>
+      </div>
+
+      <div class="inspector-row">
+        <span>Path</span>
+        <strong>${escapeHtml(item.relative_path || "—")}</strong>
       </div>
 
       <div class="inspector-row">
@@ -1251,6 +1879,8 @@ function renderInspector(item: FileSystemItem) {
         <strong>${formatDateTime(item.created_unix)}</strong>
       </div>
 
+      ${extractionMarkup(extraction)}
+
       <div class="inspector-actions">
         <button class="secondary-button" id="inspector-open">
           Open
@@ -1261,7 +1891,7 @@ function renderInspector(item: FileSystemItem) {
         </button>
 
         ${
-          extension === "PDF"
+          extension === "PDF" || extension === "DOCX"
             ? `
               <button
                 class="secondary-button"
@@ -1272,9 +1902,29 @@ function renderInspector(item: FileSystemItem) {
             `
             : ""
         }
+        ${
+          canShowVersionHistory(item)
+            ? `
+              <button class="secondary-button" id="inspector-versions">
+                Version History
+              </button>
+            `
+            : ""
+        }
+        ${
+          canShowFork(item)
+            ? `
+              <button class="secondary-button" id="inspector-fork">
+                Create Fork
+              </button>
+            `
+            : ""
+        }
       </div>
     </div>
   `;
+
+  bindExtractionToggle(extraction);
 
   document
     .querySelector("#inspector-open")
@@ -1284,13 +1934,589 @@ function renderInspector(item: FileSystemItem) {
 
   document
     .querySelector("#inspector-ask")
-    ?.addEventListener("click", openAiPanel);
+    ?.addEventListener("click", () => {
+      setAskScope(item.kind === "folder" ? "folder" : "file");
+      openAiPanel();
+    });
 
   document
     .querySelector("#inspector-extract")
     ?.addEventListener("click", () => {
-      void extractPdf(item.relative_path);
+      void extractPdf(item);
     });
+
+  document
+    .querySelector("#inspector-versions")
+    ?.addEventListener("click", () => {
+      void openVersionHistoryPanel(item);
+    });
+
+  document
+    .querySelector("#inspector-fork")
+    ?.addEventListener("click", () => {
+      void openForkSheet(item);
+    });
+
+  appendTagSection(inspector, item);
+  appendWorkspaceActivity(inspector, { relativePath: item.relative_path, kind: item.kind });
+  appendPendingAction(inspector, item.relative_path);
+}
+
+function versionTargetFor(item: FileSystemItem): VersionTarget {
+  return {
+    viewLocation: currentLocation,
+    itemLocation: resultLocation(item),
+    kind: item.kind,
+    relativePath: item.relative_path,
+  };
+}
+
+function canShowVersionHistory(item: FileSystemItem): boolean {
+  return versionHistoryEligible(versionTargetFor(item));
+}
+
+function forkTargetFor(item: FileSystemItem): ForkTarget {
+  return {
+    viewLocation: currentLocation,
+    itemLocation: resultLocation(item),
+    kind: item.kind,
+    relativePath: item.relative_path,
+  };
+}
+
+function canShowFork(item: FileSystemItem): boolean {
+  return forkEligible(forkTargetFor(item));
+}
+
+function closeVersionHistoryPanel() {
+  document.querySelector("#version-history")?.classList.remove("visible");
+}
+
+function versionHistoryBody(): HTMLElement | null {
+  return document.querySelector("#version-history-body");
+}
+
+function showVersionMessage(message: string, isError: boolean) {
+  const body = versionHistoryBody();
+
+  if (!body) return;
+
+  body.replaceChildren();
+  const paragraph = document.createElement("p");
+  paragraph.className = isError ? "version-error" : "version-empty";
+  paragraph.textContent = message;
+  body.appendChild(paragraph);
+}
+
+function renderVersionPanel(
+  item: FileSystemItem,
+  versions: FileVersion[],
+  selectedId: string,
+  preview: string,
+  previewIsText: boolean,
+  error: string,
+) {
+  const body = versionHistoryBody();
+
+  if (!body) return;
+
+  const status = versionStatusFor(item);
+  const rows = versionRows(versions, status?.state ?? "unrecorded");
+  const selected = rows.find((row) => row.id === selectedId) ?? rows[0];
+  body.replaceChildren();
+
+  const file = document.createElement("div");
+  file.className = "version-file";
+  const title = document.createElement("h3");
+  title.textContent = item.name;
+  const place = document.createElement("p");
+  place.textContent = itemLocationLabel(item.relative_path, "drive");
+  const path = document.createElement("p");
+  path.textContent = item.relative_path;
+  file.append(title, place, path);
+  body.appendChild(file);
+
+  if (rows.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "version-empty";
+    empty.textContent =
+      "ARXSHIP has no version history for this file. It was probably added outside ARXSHIP, so there is no earlier version to restore here.";
+    body.appendChild(empty);
+    return;
+  }
+
+  const notice = status ? currentFileNotice(status.state) : [];
+
+  if (notice.length > 0) {
+    const banner = document.createElement("div");
+    banner.className = "version-outside";
+    for (const line of notice) {
+      const text = document.createElement("p");
+      text.textContent = line;
+      banner.appendChild(text);
+    }
+    body.appendChild(banner);
+  } else if (!status) {
+    const unknown = document.createElement("p");
+    unknown.className = "version-error";
+    unknown.textContent = "ARXSHIP could not read the current file. Reload Version History before restoring.";
+    body.appendChild(unknown);
+  }
+
+  const list = document.createElement("div");
+  list.className = "version-list";
+
+  for (const row of rows) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "version-row";
+    if (row.id === selected?.id) button.classList.add("selected");
+
+    const id = document.createElement("span");
+    id.className = "version-row-id";
+    id.textContent = row.id;
+
+    if (row.current) {
+      const current = document.createElement("span");
+      current.className = "version-current";
+      current.textContent = "Current";
+      id.appendChild(current);
+    }
+
+    const meta = document.createElement("span");
+    meta.className = "version-row-meta";
+    meta.textContent = `${formatVersionSize(row.sizeBytes)} · ${formatVersionTime(row.createdUnix)}`;
+    button.append(id, meta);
+    button.addEventListener("click", () => {
+      void selectVersionPreview(item, versions, row.id);
+    });
+    list.appendChild(button);
+  }
+
+  body.appendChild(list);
+
+  const previewBox = document.createElement("div");
+  previewBox.className = "version-preview";
+
+  if (error) {
+    const message = document.createElement("p");
+    message.className = "version-error";
+    message.textContent = error;
+    previewBox.appendChild(message);
+  } else if (previewIsText) {
+    const pre = document.createElement("pre");
+    pre.textContent = preview;
+    previewBox.appendChild(pre);
+  } else {
+    const message = document.createElement("p");
+    message.textContent = "No text preview for this file. Restore keeps every older version.";
+    previewBox.appendChild(message);
+  }
+
+  body.appendChild(previewBox);
+
+  if (selected && !selected.current && status) {
+    const dialog = restoreDialog(status.state, selected.id);
+
+    if (dialog.kind === "blocked") {
+      const blocked = document.createElement("p");
+      blocked.className = "version-error";
+      blocked.textContent = dialog.message;
+      body.appendChild(blocked);
+      return;
+    }
+
+    const restore = document.createElement("button");
+    restore.type = "button";
+    restore.className = "secondary-button";
+    restore.textContent = `Restore ${selected.id}`;
+    restore.addEventListener("click", () => {
+      void restoreVersion(item, versions, selected.id);
+    });
+    body.appendChild(restore);
+  }
+}
+
+// Live-file state for the open Version History panel. Restore sends its
+// hash, so a panel opened before an external change cannot overwrite it.
+let versionStatusView: { relativePath: string; status: VersionStatus } | null = null;
+
+function versionStatusFor(item: FileSystemItem): VersionStatus | null {
+  return versionStatusView?.relativePath === item.relative_path
+    ? versionStatusView.status
+    : null;
+}
+
+async function openVersionHistoryPanel(item: FileSystemItem, selectId = "") {
+  const opened = openVersionHistory(items, history);
+
+  if (opened.history !== history || opened.navigations !== 0) return;
+  if (!canShowVersionHistory(item)) return;
+
+  const token = beginVersionRequest(versionSession);
+  beginVersionRequest(versionPreviewSession);
+  document.querySelector("#version-history")?.classList.add("visible");
+  showVersionMessage("Loading…", false);
+
+  const request = versionListRequest(versionTargetFor(item));
+
+  if ("error" in request) {
+    const failed = failVersionHistory(items, history, selectedItem);
+    if (failed.history !== history || failed.navigations !== 0) return;
+    showVersionMessage(request.error, true);
+    return;
+  }
+
+  try {
+    const versions = await privateInvoke<FileVersion[]>("list_file_versions", {
+      location: request.location,
+      relativePath: request.relativePath,
+    });
+
+    if (!isCurrentVersionRequest(versionSession, token)) return;
+
+    versionStatusView = null;
+    const statusRequest = versionStatusRequest(versionTargetFor(item));
+
+    if (!("error" in statusRequest)) {
+      try {
+        const status = await privateInvoke<VersionStatus>("file_version_status", {
+          location: statusRequest.location,
+          relativePath: statusRequest.relativePath,
+        });
+        if (!isCurrentVersionRequest(versionSession, token)) return;
+        versionStatusView = { relativePath: item.relative_path, status };
+      } catch (error) {
+        console.error("[ARXSHIP] Version status failed:", error);
+      }
+    }
+
+    const latest = versions[versions.length - 1];
+
+    if (!latest) {
+      renderVersionPanel(item, versions, "", "", false, "");
+      return;
+    }
+
+    const selected = versions.some((version) => version.id === selectId)
+      ? selectId
+      : latest.id;
+    await selectVersionPreview(item, versions, selected, token);
+  } catch (error) {
+    if (!isCurrentVersionRequest(versionSession, token)) return;
+    const failed = failVersionHistory(items, history, selectedItem);
+    if (failed.history !== history || failed.selected !== selectedItem) return;
+    showVersionMessage(errorText(error), true);
+  }
+}
+
+async function selectVersionPreview(
+  item: FileSystemItem,
+  versions: FileVersion[],
+  versionId: string,
+  listToken = versionSession.token,
+) {
+  if (!isCurrentVersionRequest(versionSession, listToken)) return;
+
+  const previewToken = beginVersionRequest(versionPreviewSession);
+  const request = versionReadRequest(versionTargetFor(item), versionId);
+
+  if ("error" in request) {
+    renderVersionPanel(item, versions, versionId, "", false, request.error);
+    return;
+  }
+
+  try {
+    const bytes = await privateInvoke<number[]>("read_file_version", {
+      location: request.location,
+      relativePath: request.relativePath,
+      versionId: request.versionId,
+    });
+
+    if (!isCurrentVersionRequest(versionSession, listToken)) return;
+    if (!isCurrentVersionRequest(versionPreviewSession, previewToken)) return;
+
+    const preview = versionPreview(item.name, Uint8Array.from(bytes));
+    renderVersionPanel(
+      item,
+      versions,
+      versionId,
+      preview.kind === "text" ? preview.text : "",
+      preview.kind === "text",
+      "",
+    );
+  } catch (error) {
+    if (!isCurrentVersionRequest(versionSession, listToken)) return;
+    if (!isCurrentVersionRequest(versionPreviewSession, previewToken)) return;
+    const failed = failVersionHistory(items, history, selectedItem);
+    if (failed.history !== history) return;
+    renderVersionPanel(item, versions, versionId, "", false, errorText(error));
+  }
+}
+
+async function restoreVersion(
+  item: FileSystemItem,
+  versions: FileVersion[],
+  versionId: string,
+) {
+  const listToken = versionSession.token;
+  const status = versionStatusFor(item);
+
+  if (!status) {
+    renderVersionPanel(item, versions, versionId, "", false, RESTORE_STALE_MESSAGE);
+    return;
+  }
+
+  const dialog = restoreDialog(status.state, versionId);
+
+  if (dialog.kind === "blocked") {
+    renderVersionPanel(item, versions, versionId, "", false, dialog.message);
+    return;
+  }
+
+  const confirmed = await buildDialog({
+    title: dialog.title,
+    message: dialog.message,
+    confirmLabel: dialog.confirmLabel,
+    showInput: false,
+    safeDefault: true,
+  });
+
+  if (confirmed === null) return;
+  if (!isCurrentVersionRequest(versionSession, listToken)) return;
+
+  const request = versionRestoreRequest(
+    versionTargetFor(item),
+    versionId,
+    status.current_sha256,
+    dialog.captureCurrent,
+  );
+
+  if ("error" in request) {
+    renderVersionPanel(item, versions, versionId, "", false, request.error);
+    return;
+  }
+
+  try {
+    const outcome = await invoke<RestoreOutcome>(request.command, {
+      location: request.location,
+      relativePath: request.relativePath,
+      versionId: request.versionId,
+      expectedCurrentSha256: request.expectedCurrentSha256,
+      captureCurrent: request.captureCurrent,
+    });
+
+    if (!isCurrentVersionRequest(versionSession, listToken)) return;
+
+    const planned = applyVersionRestore(history, navigationSession);
+    const nextItems = await fetchDirectory(planned.refresh.entry);
+
+    if (!isCurrentVersionRequest(versionSession, listToken)) return;
+
+    if (canApplyListingRefresh(navigationSession, planned.refresh, history)) {
+      applyDirectory(nextItems);
+    }
+
+    if (statusEl) {
+      statusEl.textContent =
+        outcome.status === "unchanged"
+          ? "The file already has this content."
+          : outcome.captured
+            ? `Saved the current file as ${outcome.captured.id}. Restored ${versionId} as ${outcome.version.id}.`
+            : `Restored ${versionId} as ${outcome.version.id}.`;
+    }
+
+    await openVersionHistoryPanel(item, outcome.version.id);
+  } catch (error) {
+    if (!isCurrentVersionRequest(versionSession, listToken)) return;
+    const failed = failVersionHistory(items, history, selectedItem);
+    if (failed.history !== history || failed.navigations !== 0) return;
+    renderVersionPanel(item, versions, versionId, "", false, errorText(error));
+  }
+}
+
+function closeForkSheet() {
+  document.querySelector("#fork-panel")?.classList.remove("visible");
+}
+
+function forkBody(): HTMLElement | null {
+  return document.querySelector("#fork-panel-body");
+}
+
+type CreatedFork = {
+  fork_id: string;
+  source_path: string;
+  kind: string;
+  source_version_id: string;
+  entries: { relative_path: string; kind: string }[];
+};
+
+async function openForkSheet(item: FileSystemItem) {
+  const opened = openForkPanel(items, history);
+
+  if (opened.history !== history || opened.navigations !== 0) return;
+  if (!canShowFork(item)) return;
+
+  const token = beginForkRequest(forkSession);
+  document.querySelector("#fork-panel")?.classList.add("visible");
+  const body = forkBody();
+
+  if (!body) return;
+
+  body.replaceChildren();
+  const loading = document.createElement("p");
+  loading.className = "version-empty";
+  loading.textContent = "Creating fork…";
+  body.appendChild(loading);
+
+  const request = createForkRequest(forkTargetFor(item), canReadPrivate(auth));
+
+  if ("error" in request) {
+    const failed = failFork(items, history, selectedItem);
+    if (failed.history !== history || failed.navigations !== 0) return;
+    loading.className = "version-error";
+    loading.textContent = request.error;
+    return;
+  }
+
+  try {
+    const fork = await invoke<CreatedFork>(request.command, {
+      location: request.location,
+      relativePath: request.relativePath,
+      versionId: request.versionId,
+    });
+
+    if (!isCurrentForkRequest(forkSession, token)) return;
+    renderCreatedFork(item, fork, token);
+  } catch (error) {
+    if (!isCurrentForkRequest(forkSession, token)) return;
+    const failed = failFork(items, history, selectedItem);
+    if (failed.history !== history || failed.selected !== selectedItem) return;
+    loading.className = "version-error";
+    loading.textContent = errorText(error);
+  }
+}
+
+function renderCreatedFork(item: FileSystemItem, fork: CreatedFork, token: number) {
+  const body = forkBody();
+
+  if (!body || !isCurrentForkRequest(forkSession, token)) return;
+
+  body.replaceChildren();
+  const heading = document.createElement("div");
+  heading.className = "version-file";
+  const title = document.createElement("h3");
+  title.textContent = item.name;
+  const scope = document.createElement("p");
+  scope.textContent = forkScopeLabel(fork.kind);
+  const source = document.createElement("p");
+  const place = fork.source_path ? `ARXSHIP Drive / ${fork.source_path}` : "ARXSHIP Drive";
+  source.textContent = fork.source_version_id ? `${place} · ${fork.source_version_id}` : place;
+  const identifier = document.createElement("p");
+  identifier.textContent = fork.fork_id;
+  heading.append(title, scope, source, identifier);
+  body.appendChild(heading);
+
+  if (fork.kind === "folder") {
+    const files = fork.entries.filter((entry) => entry.kind === "file");
+    const note = document.createElement("p");
+    note.className = "version-empty";
+    note.style.whiteSpace = "pre-wrap";
+    note.textContent = files.length === 0
+      ? "This folder snapshot has no files."
+      : files.map((entry) => entry.relative_path).join("\n");
+    body.appendChild(note);
+  } else {
+    void previewForkFile(item, fork.fork_id, token, body);
+  }
+
+  const discard = document.createElement("button");
+  discard.type = "button";
+  discard.className = "secondary-button";
+  discard.textContent = "Discard Fork";
+  discard.addEventListener("click", () => {
+    void discardFork(fork.fork_id, token);
+  });
+  body.appendChild(discard);
+}
+
+async function previewForkFile(
+  item: FileSystemItem,
+  forkId: string,
+  token: number,
+  body: HTMLElement,
+) {
+  const request = readForkRequest(forkId, "", canReadPrivate(auth));
+
+  if ("error" in request) return;
+
+  try {
+    const read = await privateInvoke<{ bytes: number[] }>("read_fork_item", {
+      forkId: request.forkId,
+      relativePath: request.relativePath,
+    });
+
+    if (!isCurrentForkRequest(forkSession, token)) return;
+
+    const preview = versionPreview(item.name, Uint8Array.from(read.bytes));
+    const box = document.createElement("div");
+    box.className = "version-preview";
+
+    if (preview.kind === "text") {
+      const pre = document.createElement("pre");
+      pre.textContent = preview.text;
+      box.appendChild(pre);
+    } else {
+      const message = document.createElement("p");
+      message.textContent = "No text preview for this fork.";
+      box.appendChild(message);
+    }
+
+    body.insertBefore(box, body.lastElementChild);
+  } catch (error) {
+    if (!isCurrentForkRequest(forkSession, token)) return;
+    const message = document.createElement("p");
+    message.className = "version-error";
+    message.textContent = errorText(error);
+    body.insertBefore(message, body.lastElementChild);
+  }
+}
+
+async function discardFork(forkId: string, token: number) {
+  const request = deleteForkRequest(forkId, canReadPrivate(auth));
+
+  if ("error" in request) return;
+
+  try {
+    await invoke(request.command, {
+      forkId: request.forkId,
+    });
+
+    if (!isCurrentForkRequest(forkSession, token)) return;
+
+    const failed = failFork(items, history, selectedItem);
+    if (failed.history !== history || failed.navigations !== 0) return;
+
+    const body = forkBody();
+
+    if (!body) return;
+
+    body.replaceChildren();
+    const message = document.createElement("p");
+    message.className = "version-empty";
+    message.textContent = "Fork discarded. Primary Drive was left unchanged.";
+    body.appendChild(message);
+  } catch (error) {
+    if (!isCurrentForkRequest(forkSession, token)) return;
+    const body = forkBody();
+
+    if (!body) return;
+
+    const message = document.createElement("p");
+    message.className = "version-error";
+    message.textContent = errorText(error);
+    body.appendChild(message);
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -1304,10 +2530,13 @@ function formatBytes(bytes: number): string {
 
 function buildDialog(options: {
   title: string;
+  message?: string;
   inputValue?: string;
   placeholder?: string;
   confirmLabel: string;
   showInput: boolean;
+  /** Focus Cancel and do not confirm on Enter. */
+  safeDefault?: boolean;
 }): Promise<string | null> {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
@@ -1320,6 +2549,13 @@ function buildDialog(options: {
     title.className = "modal-title";
     title.textContent = options.title;
     modal.appendChild(title);
+
+    if (options.message) {
+      const message = document.createElement("p");
+      message.className = "modal-message";
+      message.textContent = options.message;
+      modal.appendChild(message);
+    }
 
     let input: HTMLInputElement | null = null;
 
@@ -1359,7 +2595,7 @@ function buildDialog(options: {
       if (event.key === "Escape") {
         event.stopPropagation();
         close(null);
-      } else if (event.key === "Enter") {
+      } else if (event.key === "Enter" && !options.safeDefault) {
         event.stopPropagation();
 
         if (options.showInput) {
@@ -1392,6 +2628,8 @@ function buildDialog(options: {
     if (input) {
       input.focus();
       input.select();
+    } else if (options.safeDefault) {
+      cancelButton.focus();
     } else {
       confirmButton.focus();
     }
@@ -1476,7 +2714,7 @@ async function renameSelectedItem() {
 
   try {
     await invoke<string>("rename_item", {
-      location: itemOperationLocation(),
+      location: resultLocation(item),
       relativePath: item.relative_path,
       newName: newName.trim(),
     });
@@ -1510,7 +2748,7 @@ async function deleteSelectedItem() {
 
   try {
     await invoke<string>("delete_item", {
-      location: itemOperationLocation(),
+      location: resultLocation(item),
       relativePath: item.relative_path,
     });
 
@@ -1531,12 +2769,13 @@ async function deleteSelectedItem() {
 }
 
 async function moveItemToFolder(
+  location: LocationId,
   sourceRelativePath: string,
   destinationRelativePath: string,
 ) {
   try {
     await invoke<string>("move_item", {
-      location: itemOperationLocation(),
+      location,
       sourceRelativePath,
       destinationRelativePath,
     });
@@ -1547,7 +2786,7 @@ async function moveItemToFolder(
 
     if (refreshed && statusEl) {
       statusEl.textContent =
-        `Moved to "${destinationRelativePath || locationLabel(itemOperationLocation())}".`;
+        `Moved to "${destinationRelativePath || locationLabel(location)}".`;
     }
   } catch (error) {
     console.error("[ARXSHIP] Move failed:", error);
@@ -1572,6 +2811,7 @@ async function moveSelectedItem() {
   if (destination === null) return;
 
   await moveItemToFolder(
+    resultLocation(item),
     item.relative_path,
     destination.trim(),
   );
@@ -1617,29 +2857,78 @@ async function addFiles() {
   }
 }
 
-async function extractPdf(filePath: string) {
+async function extractPdf(item: FileSystemItem) {
+  const location = resultLocation(item);
+  const request = extractionRequest(location, item.relative_path);
+
+  openInspectorPanel();
+
+  if ("error" in request) {
+    if (statusEl) {
+      statusEl.textContent = `Extraction failed: ${request.error}`;
+    }
+    return;
+  }
+
+  // V0.6.2 M0: a result (or error) that arrives after a sign-out, expiry,
+  // or switch never settles, so it cannot repopulate the cleared state.
+  const epoch = auth.epoch;
+
   try {
-    const result = await invoke<string>("extract_pdf_text", {
-      location: itemOperationLocation(),
-      fileName: filePath,
+    // One Rust call reads, extracts, and stores the sidecar (V0.6.1). The
+    // text is shown here but never sent back to be saved.
+    const extraction = await whileSignedIn(
+      invoke<{
+        saved_path: string;
+        text: string;
+        truncated: boolean;
+        failed_units: number;
+      }>("extract_document_text", {
+        location: request.location,
+        relativePath: request.relativePath,
+      }),
+      epoch,
+    );
+    const text = extraction.text;
+    const savedPath = extraction.saved_path;
+
+    const preview = extractionPreview(item.name, text, savedPath);
+
+    extractionViews.set(extractionKey(location, item.relative_path), {
+      ...preview,
+      text,
+      error: null,
     });
 
-    const savedPath = await invoke<string>("save_extracted_text", {
-      location: itemOperationLocation(),
-      fileName: filePath,
-      text: result,
-    });
+    renderInspector(item);
 
     if (statusEl) {
-      statusEl.textContent =
-        `Extracted text saved to ${savedPath}`;
+      const notes = [
+        extraction.truncated ? "text was cut at the size limit" : "",
+        extraction.failed_units > 0 ? `${extraction.failed_units} page(s) could not be read` : "",
+      ].filter(Boolean);
+      statusEl.textContent = `Extracted text saved to ${savedPath}${notes.length ? ` (${notes.join("; ")})` : ""}`;
     }
   } catch (error) {
-    console.error("[ARXSHIP] PDF extraction failed:", error);
+    const code =
+      error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    const message = extractionErrorText(code, errorText(error));
+
+    extractionViews.set(extractionKey(location, item.relative_path), {
+      sourceName: item.name,
+      status: "Failed",
+      preview: "",
+      truncated: false,
+      savedPath: "",
+      text: "",
+      error: message,
+    });
+
+    renderInspector(item);
 
     if (statusEl) {
-      statusEl.textContent =
-        `Extraction failed: ${errorText(error)}`;
+      // An empty document is not a failure; say what was found.
+      statusEl.textContent = code === "no_text" ? message : `Extraction failed: ${message}`;
     }
   }
 }
@@ -1728,32 +3017,56 @@ function showContextMenu(x: number, y: number) {
     addMenuItem(
       menu,
       "Quick Look",
-      () => renderInspector(item),
+      () => {
+        void showItemInfo(item);
+      },
       "Space",
     );
 
-    if (item.name.toLowerCase().endsWith(".pdf")) {
+    if (isExtractable(item.name)) {
       addMenuItem(menu, "Extract Text", () => {
-        void extractPdf(item.relative_path);
+        void extractPdf(item);
+      });
+    }
+
+    if (canShowVersionHistory(item)) {
+      addMenuItem(menu, "Version History", () => {
+        void openVersionHistoryPanel(item);
       });
     }
 
     addMenuItem(menu, "Ask ARXSHIP", openAiPanel);
   }
 
-  addMenuSeparator(menu);
+  if (canShowFork(item)) {
+    addMenuItem(menu, "Create Fork", () => {
+      void openForkSheet(item);
+    });
+  }
 
-  addMenuItem(menu, "Rename", () => {
-    void renameSelectedItem();
-  });
+  if (resultLocation(item) === "drive") {
+    addMenuItem(menu, "Tags…", () => {
+      void showItemInfo(item);
+      openTagPickerFor = item.relative_path;
+    });
+  }
 
-  addMenuItem(menu, "Move to Folder…", () => {
-    void moveSelectedItem();
-  });
+  // The ARXSHIP Vault alias is a shortcut, not a folder of its own.
+  if (!isVaultAliasEntry(resultLocation(item), item.relative_path)) {
+    addMenuSeparator(menu);
 
-  addMenuItem(menu, "Move to Trash", () => {
-    void deleteSelectedItem();
-  });
+    addMenuItem(menu, "Rename", () => {
+      void renameSelectedItem();
+    });
+
+    addMenuItem(menu, "Move to Folder…", () => {
+      void moveSelectedItem();
+    });
+
+    addMenuItem(menu, "Move to Trash", () => {
+      void deleteSelectedItem();
+    });
+  }
 
   addMenuSeparator(menu);
 
@@ -1761,11 +3074,7 @@ function showContextMenu(x: number, y: number) {
     menu,
     "Get Info",
     () => {
-      if (item.kind === "folder") {
-        renderFolderInspector(item);
-      } else {
-        renderInspector(item);
-      }
+      void showItemInfo(item);
     },
     "⌘I",
   );
@@ -1784,6 +3093,621 @@ function hideContextMenu() {
     ?.classList.remove("visible");
 }
 
+function showAskMessage(loading: HTMLElement, message: string): void {
+  loading.innerHTML = `
+    <div class="ai-result-label">ARXSHIP</div>
+    <p>${escapeHtml(message)}</p>
+  `;
+}
+
+// Merge conflicts seen in this session, by workspace id. Primary was not
+// changed by any of them. Cleared by a later merge or a discard.
+const workspaceConflicts = new Map<string, string[]>();
+
+function rerenderSelectedInspector(): void {
+  if (!selectedItem) return;
+  if (selectedItem.kind === "folder") renderFolderInspector(selectedItem, null);
+  else renderInspector(selectedItem);
+}
+
+function appendWorkspaceActivity(inspector: Element, scope: ActivityScope | null): void {
+  if (!canReadPrivate(auth) || currentLocation !== "drive") return;
+
+  const token = inspectorToken;
+
+  void privateInvoke<{
+    workspace_id: string;
+    workspace_status: string;
+    review_state: string;
+    merge_state: string;
+    entries: Array<TimelineEntry>;
+  }>("drive_workspace_activity", {
+    driveScope: "drive",
+  })
+    .then(async (activity) => {
+      if (token !== inspectorToken || !inspector.isConnected) return;
+
+      // Read-only preflight: the same check Merge runs, without writing.
+      let preflight: MergePreflight | null = null;
+      if (activity.entries.length > 0 && /^ws_[0-9a-f]{16}$/.test(activity.workspace_id)) {
+        try {
+          preflight = await privateInvoke<MergePreflight>("workspace_merge_preflight", {
+            workspaceId: activity.workspace_id,
+          });
+        } catch {
+          preflight = null;
+        }
+      }
+      if (token !== inspectorToken || !inspector.isConnected) return;
+
+      const markup = workspaceActivityMarkup(
+        workspaceActivityView(
+          activity.entries.map((entry) => ({
+            actionType: entry.action_type,
+            relativePath: entry.relative_path,
+            newName: entry.new_name,
+            destination: entry.destination,
+            phase: entry.phase,
+            status: entry.status,
+          })),
+          activity.review_state,
+          activity.merge_state,
+          scope,
+          workspaceConflicts.get(activity.workspace_id) ?? [],
+        ),
+      );
+
+      if (!markup) return;
+
+      const state = workspaceStatus({
+        workspaceStatus: activity.workspace_status,
+        reviewState: activity.review_state,
+        mergeState: activity.merge_state,
+        pendingProposal: activity.entries.some((entry) => entry.phase === "pending"),
+        preflightStatus: preflight?.status,
+        knownConflict: (workspaceConflicts.get(activity.workspace_id) ?? []).length > 0 && !preflight,
+      });
+      const review = `
+        <section class="workspace-review">
+          <h4>Workspace Review</h4>
+          ${statusBadgeMarkup(state.status, state.explanation)}
+          ${preflight && activity.review_state === "pending" ? `<h5>Changes in the workspace</h5>${changeSummaryMarkup(changeSummary(preflight.changes))}` : ""}
+          ${preflight && activity.review_state === "pending" ? preflightMarkup(preflight) : ""}
+          ${timelineMarkup(workspaceTimeline(activity.entries, {
+            workspaceStatus: activity.workspace_status,
+            reviewState: activity.review_state,
+            mergeState: activity.merge_state,
+          }))}
+        </section>
+      `;
+
+      // One workspace block per inspector: concurrent renders replace it
+      // instead of stacking copies with duplicate buttons.
+      const block = document.createElement("div");
+      block.className = "workspace-block";
+      block.innerHTML = review + markup;
+      inspector.querySelectorAll(".workspace-block").forEach((old) => old.remove());
+
+      const pending = inspector.querySelector(".ai-action");
+
+      if (pending) pending.before(block);
+      else inspector.append(block);
+
+      bindDiffButtons(block, activity.workspace_id);
+
+      const merge = block.querySelector("#inspector-workspace-merge");
+
+      if (merge instanceof HTMLButtonElement && activity.review_state === "pending") {
+        if (preflight?.status === "conflicts") {
+          // Merge stays blocked while Primary has moved past the agent's base.
+          merge.disabled = true;
+          merge.title = "Merge is blocked by a conflict";
+        }
+        merge.addEventListener("click", () => {
+          void mergeAgentWorkspace(activity.workspace_id);
+        });
+      }
+
+      const discard = block.querySelector("#inspector-workspace-discard");
+
+      if (discard instanceof HTMLButtonElement && activity.review_state === "pending") {
+        discard.addEventListener("click", () => {
+          void discardAgentWorkspace(activity.workspace_id);
+        });
+      }
+    })
+    .catch(() => undefined);
+
+  void privateInvoke<{
+    present: boolean;
+    enabled: boolean;
+    capabilities: string[];
+    last_status: string;
+    trigger: string;
+    last_event_id: string;
+    last_root_event_id: string;
+    last_chain_depth: number;
+  }>("drive_automation_state", {
+    driveScope: "drive",
+  })
+    .then((state) => {
+      if (token !== inspectorToken || !inspector.isConnected) return;
+
+      const markup = automationStateMarkup({
+        present: state.present,
+        enabled: state.enabled,
+        capabilities: state.capabilities,
+        lastStatus: state.last_status,
+        trigger: state.trigger,
+        lastEventId: state.last_event_id,
+        chainDepth: state.last_chain_depth,
+      });
+
+      if (!markup) return;
+
+      const pending = inspector.querySelector(".ai-action");
+
+      if (pending) pending.insertAdjacentHTML("beforebegin", markup);
+      else inspector.insertAdjacentHTML("beforeend", markup);
+    })
+    .catch(() => undefined);
+}
+
+function appendPendingAction(inspector: Element, relativePath: string): void {
+  if (!pendingAgentAction || pendingAgentAction.anchorPath !== relativePath) return;
+
+  inspector.insertAdjacentHTML("beforeend", pendingAgentAction.markup);
+  bindPendingActionButtons();
+}
+
+function bindPendingActionButtons(): void {
+  document.querySelector("#inspector-action-accept")?.addEventListener("click", () => {
+    void settlePendingAction("accept");
+  });
+  document.querySelector("#inspector-action-reject")?.addEventListener("click", () => {
+    void settlePendingAction("reject");
+  });
+}
+
+/** "Show diff" buttons in the change summary: a bounded, read-only diff from Rust. */
+function bindDiffButtons(inspector: Element, workspaceId: string): void {
+  inspector.querySelectorAll<HTMLButtonElement>(".review-diff-toggle").forEach((button) => {
+    button.addEventListener("click", () => {
+      const slot = button.parentElement?.querySelector(".review-diff-slot");
+      if (!(slot instanceof HTMLElement)) return;
+      if (slot.innerHTML) {
+        slot.innerHTML = "";
+        button.textContent = "Show diff";
+        return;
+      }
+      const path = button.dataset.diffPath ?? "";
+      button.disabled = true;
+      void privateInvoke<ChangeDiff>("workspace_change_diff", {
+        workspaceId,
+        relativePath: path,
+      })
+        .then((diff) => {
+          slot.innerHTML = diffMarkup(diff);
+          button.textContent = "Hide diff";
+        })
+        .catch((error) => {
+          slot.textContent = `No diff: ${errorText(error)}`;
+        })
+        .finally(() => {
+          button.disabled = false;
+        });
+    });
+  });
+}
+
+async function mergeAgentWorkspace(workspaceId: string): Promise<void> {
+  if (!canReadPrivate(auth) || !/^ws_[0-9a-f]{16}$/.test(workspaceId)) {
+    if (statusEl) statusEl.textContent = "Sign in to merge the agent workspace.";
+    return;
+  }
+
+  // Preflight first: the same check Merge runs. A conflict never reaches
+  // Merge from here, and Merge re-checks everything in Rust regardless.
+  let preflight: MergePreflight;
+  try {
+    preflight = await privateInvoke<MergePreflight>("workspace_merge_preflight", {
+      workspaceId,
+    });
+  } catch (error) {
+    if (statusEl) statusEl.textContent = errorText(error);
+    return;
+  }
+
+  if (preflight.status === "conflicts") {
+    workspaceConflicts.set(workspaceId, mergeConflictPaths(preflight.conflicts));
+    rerenderSelectedInspector();
+    if (statusEl) statusEl.textContent = "Conflict: Merge is blocked. ARXSHIP Drive was not changed.";
+    return;
+  }
+
+  if (preflight.status !== "ready") {
+    if (statusEl) {
+      statusEl.textContent =
+        preflight.status === "no_changes"
+          ? "Nothing to merge: ARXSHIP Drive already has these changes."
+          : "This workspace cannot be merged right now.";
+    }
+    return;
+  }
+
+  const confirmed = await buildDialog({
+    title: "Merge agent workspace changes into ARXSHIP Drive?",
+    message: mergeConfirmation(preflight),
+    confirmLabel: "Merge",
+    showInput: false,
+    safeDefault: true,
+  });
+
+  if (confirmed === null) return;
+
+  try {
+    const result = await invoke<{ status: string; conflicts?: MergeConflictRef[] }>(
+      "merge_workspace",
+      {
+        workspaceId,
+      },
+    );
+
+    const outcome = mergeOutcome(result.status);
+
+    if (outcome === "merged") {
+      workspaceConflicts.delete(workspaceId);
+      await reloadCurrent();
+      if (statusEl) statusEl.textContent = "Merged into Primary.";
+      return;
+    }
+
+    if (outcome === "conflict") {
+      workspaceConflicts.set(workspaceId, mergeConflictPaths(result.conflicts ?? []));
+      rerenderSelectedInspector();
+    }
+
+    if (statusEl) {
+      statusEl.textContent =
+        outcome === "conflict"
+          ? "Merge conflict. Primary was not changed."
+          : "Merge did not complete.";
+    }
+  } catch (error) {
+    if (statusEl) statusEl.textContent = errorText(error);
+  }
+}
+
+// Discard is the existing workspace reject: it drops the Agent Workspace
+// working changes and never touches Primary.
+async function discardAgentWorkspace(workspaceId: string): Promise<void> {
+  if (!canReadPrivate(auth) || !/^ws_[0-9a-f]{16}$/.test(workspaceId)) {
+    if (statusEl) statusEl.textContent = "Sign in to discard the agent workspace.";
+    return;
+  }
+
+  const confirmed = await buildDialog({
+    title: "Discard the agent workspace changes? ARXSHIP Drive stays as it is.",
+    message:
+      "The workspace returns to its original snapshot. Nothing in ARXSHIP Drive is changed or deleted, and the action history stays in the activity log.",
+    confirmLabel: "Discard",
+    showInput: false,
+    safeDefault: true,
+  });
+
+  if (confirmed === null) return;
+
+  try {
+    const result = await invoke<{ status: string }>("reject_workspace", {
+      workspaceId,
+    });
+
+    if (result.status !== "rejected") {
+      if (statusEl) statusEl.textContent = "Discard did not complete.";
+      return;
+    }
+
+    workspaceConflicts.delete(workspaceId);
+    rerenderSelectedInspector();
+    if (statusEl) {
+      statusEl.textContent =
+        "Workspace changes discarded.";
+    }
+  } catch (error) {
+    if (statusEl) statusEl.textContent = errorText(error);
+  }
+}
+
+async function settlePendingAction(decision: "accept" | "reject"): Promise<void> {
+  const pending = pendingAgentAction;
+
+  if (!pending) return;
+
+  const request =
+    decision === "accept"
+      ? acceptActionCommand(canReadPrivate(auth), pending.actionId)
+      : rejectActionCommand(canReadPrivate(auth), pending.actionId);
+
+  if ("error" in request || !request.actionId) {
+    if (statusEl) statusEl.textContent = "error" in request ? request.error : "Action id is invalid";
+    return;
+  }
+
+  try {
+    await invoke(request.command, {
+      actionId: request.actionId,
+    });
+    pendingAgentAction = null;
+    if (statusEl) {
+      statusEl.textContent =
+        decision === "accept"
+          ? "Accepted in the agent workspace."
+          : "Rejected. No files were changed.";
+    }
+    if (selectedItem) void showItemInfo(selectedItem);
+  } catch (error) {
+    // Only an interrupted Accept can be retried; Rust has already closed a
+    // conflict, denial, or failure, so the card must not offer Accept again.
+    const code =
+      error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code !== "interrupted") pendingAgentAction = null;
+    if (statusEl) {
+      statusEl.textContent =
+        code === "conflict"
+          ? `Conflict — not applied, nothing was overwritten. ${errorText(error)}`
+          : errorText(error);
+    }
+  }
+}
+
+const ACTION_DRAFT_TIMEOUT_MS = 30_000;
+
+async function submitClassifiedAction(
+  loading: HTMLElement,
+  classified: ClassifiedAction,
+  sources: RagSource[],
+  resources: WorkspaceResourceRef[],
+): Promise<void> {
+  const actionEpoch = auth.epoch;
+
+  if (!canReadPrivate(auth)) {
+    showAskMessage(loading, "Sign in to propose an action.");
+    return;
+  }
+
+  if (currentLocation !== "drive") {
+    showAskMessage(loading, "Agent actions stay on ARXSHIP Drive.");
+    return;
+  }
+
+  const parentPath = classified.relativePath.split("/").slice(0, -1).join("/");
+  showAskMessage(loading, "Preparing the Agent Workspace…");
+  const bound = await invoke<{ agent_id: string; workspace_id: string }>(
+    "ensure_drive_workspace",
+    {
+      driveScope: "drive",
+      relativePath: classified.actionType.startsWith("create")
+        ? parentPath
+        : classified.relativePath,
+    },
+  );
+
+  for (const grant of requiredGrants(classified)) {
+    await invoke("grant_workspace_permission", {
+      workspaceId: bound.workspace_id,
+      scope: grant.scope,
+      operation: grant.operation,
+      location: "drive",
+      relativePath: grant.relativePath,
+    });
+  }
+
+  let expectedVersion = "";
+  let baseSha = "";
+
+  if (!classified.actionType.startsWith("create")) {
+    const item = await privateInvoke<{ source_version_id: string; bytes?: number[] }>("read_workspace_item", {
+      workspaceId: bound.workspace_id,
+      relativePath: classified.relativePath,
+    });
+    expectedVersion = item.source_version_id;
+    // A fingerprint of the base, so Review can tell if Primary moved since
+    // the proposal even for files without version history. Display only.
+    if (Array.isArray(item.bytes)) {
+      const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(item.bytes));
+      baseSha = [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+    }
+  }
+
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const operationId = `op_${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+  let modelOutput: string | null = null;
+  // The model draft is optional: it is validated against the typed request
+  // and replaced by that request on any mismatch. Waiting is bounded so a
+  // slow local model cannot hold the proposal; nothing is submitted until
+  // the draft settles.
+  const draftStarted = Date.now();
+  const draftProvider = selectedProvider;
+  const draftName = currentProviderName();
+  let draftNote = "";
+  const draftMessage = () =>
+    `Drafting the proposal with ${draftName}… ${Math.round((Date.now() - draftStarted) / 1000)}s`;
+  showAskMessage(loading, draftMessage());
+  const draftTicker = window.setInterval(() => showAskMessage(loading, draftMessage()), 1000);
+
+  try {
+    // Rust calls the API with its own session (phase 6); the window stops
+    // waiting after the draft timeout (Rust also gives up shortly after).
+    const draftRequest = askRequest("ask_action_draft", canReadPrivate(auth), {
+      prompt: loading.dataset.prompt ?? "",
+      action_type: classified.actionType,
+      resource_id: classified.relativePath,
+      expected_version: expectedVersion,
+      provider: draftProvider,
+      sources: sources.slice(0, 8).map((source) => source.text),
+    });
+    if ("error" in draftRequest) throw new Error(draftRequest.error);
+    const draft = await withTimeout(
+      invoke<ApiReply>(draftRequest.command, { payload: draftRequest.payload }),
+      ACTION_DRAFT_TIMEOUT_MS,
+    );
+
+    if (draft && draft.status >= 200 && draft.status < 300) {
+      const body = (draft.body ?? {}) as { model_output?: unknown };
+      modelOutput = typeof body.model_output === "string" ? body.model_output : null;
+    }
+  } catch {
+    modelOutput = null;
+  } finally {
+    // The draft never decides the action, so the proposal still comes from
+    // the request itself. Say so instead of implying the model wrote it.
+    if (modelOutput === null) {
+      draftNote = `${draftName} did not draft this. ARXSHIP built it from your request.`;
+    }
+    window.clearInterval(draftTicker);
+  }
+
+  // Signed out or switched account while drafting: propose nothing.
+  if (auth.epoch !== actionEpoch) return;
+
+  const context = {
+    scope: classified.actionType.startsWith("create") ? ("folder" as const) : ("file" as const),
+    relativePath: classified.relativePath,
+    name: classified.resourceName,
+  };
+  const prompt = loading.dataset.prompt ?? "";
+  const decided = resolveAskAction(
+    prompt,
+    classified.actionType.startsWith("create")
+      ? {
+          scope: parentPath ? "folder" : "drive",
+          relativePath: parentPath,
+          name: parentPath.split("/").pop() ?? "",
+        }
+      : context,
+    {
+      workspaceId: bound.workspace_id,
+      agentId: bound.agent_id,
+      expectedVersion,
+      operationId,
+    },
+    modelOutput,
+    resources,
+  );
+
+  if (decided.kind !== "proposal") {
+    showAskMessage(
+      loading,
+      decided.kind === "error"
+        ? decided.error
+        : decided.kind === "message"
+          ? decided.message
+          : "That request stays a question.",
+    );
+    return;
+  }
+
+  const command = submitActionCommand(canReadPrivate(auth), decided.submitJson);
+
+  if ("error" in command || !command.proposalJson) {
+    showAskMessage(loading, "error" in command ? command.error : "Action could not be submitted.");
+    return;
+  }
+
+  showAskMessage(loading, "Submitting the proposal for review…");
+  const submitted = await invoke<{ action_id: string; status: string; capability?: string }>(command.command, {
+    proposalJson: command.proposalJson,
+  });
+
+  // Phase 6.3: signed out or switched account while submitting: the card
+  // (prompt, path, action) belongs to the old session; paint nothing.
+  if (auth.epoch !== actionEpoch) return;
+
+  if (submitted.status !== "proposed") {
+    showAskMessage(loading, "The action was not left pending for review.");
+    return;
+  }
+
+  let primarySince: "unchanged" | "changed" | "unknown" | undefined;
+  if (!classified.actionType.startsWith("create")) {
+    try {
+      const status = await privateInvoke<{ state: string; latest_id: string; current_sha256: string }>("file_version_status", {
+        location: "drive",
+        relativePath: classified.relativePath,
+      });
+      primarySince = primarySinceProposal(expectedVersion, baseSha, status);
+    } catch {
+      primarySince = "unknown";
+    }
+  }
+  const view = {
+    ...inspectorView(decided.proposal, submitted.action_id, prompt),
+    permission: submitted.capability ?? "",
+    primarySince,
+  };
+  const anchorPath = classified.actionType.startsWith("create") ? parentPath : classified.relativePath;
+  if (auth.epoch !== actionEpoch) return;
+  pendingAgentAction = {
+    anchorPath,
+    actionId: submitted.action_id,
+    markup: inspectorActionMarkup(view),
+  };
+  showAskActionCard(loading, view, draftNote);
+  openInspectorPanel();
+
+  if (selectedItem && selectedItem.relative_path === anchorPath) {
+    if (selectedItem.kind === "folder") renderFolderInspector(selectedItem, null);
+    else renderInspector(selectedItem);
+    return;
+  }
+
+  const inspector = document.querySelector("#inspector-content");
+
+  if (!inspector) return;
+
+  inspector.innerHTML = pendingAgentAction.markup;
+  bindPendingActionButtons();
+  appendWorkspaceActivity(inspector, {
+    relativePath: anchorPath,
+    kind: classified.actionType.startsWith("create") ? "folder" : "file",
+  });
+}
+
+/** The proposal as a review card in Ask. Accept/Reject are the existing commands. */
+function showAskActionCard(loading: HTMLElement, view: ReturnType<typeof inspectorView>, note: string) {
+  loading.classList.add("ai-result-plain");
+  loading.innerHTML = askActionCardMarkup(view, note);
+  const card = loading.querySelector<HTMLElement>(".ask-action-card");
+  if (!card) return;
+
+  card.querySelectorAll<HTMLButtonElement>("button[data-ask-command]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const decision = button.dataset.askCommand === "accept_agent_action" ? "accept" : "reject";
+      if (pendingAgentAction?.actionId !== view.actionId) {
+        settleAskCard(card, "This proposal was already reviewed.");
+        return;
+      }
+      card.querySelectorAll<HTMLButtonElement>("button").forEach((each) => (each.disabled = true));
+      void settlePendingAction(decision).then(() => {
+        if (pendingAgentAction?.actionId === view.actionId) {
+          card.querySelectorAll<HTMLButtonElement>("button").forEach((each) => (each.disabled = false));
+          return;
+        }
+        settleAskCard(card, statusEl?.textContent ?? "");
+      });
+    });
+  });
+}
+
+function settleAskCard(card: HTMLElement, message: string) {
+  card.querySelector(".ask-action-buttons")?.remove();
+  const result = document.createElement("p");
+  result.className = "ask-action-result";
+  result.textContent = message;
+  card.appendChild(result);
+}
+
 async function askArxship(prompt: string) {
   const input = document.querySelector(
     "#ai-input",
@@ -1797,15 +3721,37 @@ async function askArxship(prompt: string) {
 
   if (!prompt.trim()) return;
 
+  const context = resolveAskContext({
+    scope: currentAskScope(),
+    currentLocation,
+    currentPath,
+    selected: selectedAskItem(),
+  });
+
+  if ("error" in context) {
+    if (statusEl) statusEl.textContent = context.error;
+    return;
+  }
+
   if (input) input.disabled = true;
   if (sendButton) sendButton.disabled = true;
 
   document.querySelector("#ai-result")?.remove();
+  document.querySelector("#ai-question")?.remove();
+
+  const question = document.createElement("div");
+  question.id = "ai-question";
+  question.className = "ai-question";
+  question.textContent = prompt.trim();
+  body?.appendChild(question);
+  document.querySelector("#ai-panel")?.classList.add("has-thread");
+  const askedProvider = selectedProvider;
 
   const loading = document.createElement("div");
 
   loading.id = "ai-result";
   loading.className = "ai-result";
+  loading.dataset.prompt = prompt.trim();
 
   loading.innerHTML = `
     <div class="ai-result-label">ARXSHIP</div>
@@ -1813,24 +3759,114 @@ async function askArxship(prompt: string) {
   `;
 
   body?.appendChild(loading);
+  updateAiContext();
 
   try {
-    const response = await fetch(
-      "http://localhost:8000/chat",
+    // A question needs readable sources. A file action does not: its text
+    // only feeds the optional model draft. So a source failure (such as a
+    // PDF that is not extracted yet) is raised only for a question.
+    let collected: RagSource[] = [];
+    let collectError: unknown = null;
+
+    // Signed out: nothing is read, not even the sources of a question.
+    if (!canReadPrivate(auth)) {
+      showAskMessage(loading, ASK_SIGN_IN);
+      return;
+    }
+    const askEpoch = auth.epoch;
+
+    try {
+      collected = await privateInvoke<RagSource[]>("collect_rag_sources", {
+        location: context.location,
+        relativePath: context.relativePath,
+        scope: context.scope,
+      });
+    } catch (error) {
+      collectError = error;
+    }
+
+    let resources: WorkspaceResourceRef[] = [];
+
+    if (canReadPrivate(auth) && currentLocation === "drive") {
+      try {
+        const workspace = await privateInvoke<{
+          resources?: Array<{ path?: unknown; kind?: unknown }>;
+        }>("drive_workspace_context", {
+          driveScope: "drive",
+        });
+        resources = (workspace.resources ?? []).flatMap((resource) => {
+          if (resource.kind !== "file" && resource.kind !== "folder") return [];
+          if (typeof resource.path !== "string" || !resource.path) return [];
+          return [{ path: resource.path, kind: resource.kind }];
+        });
+      } catch {
+        resources = [];
+      }
+    }
+
+    const classified = classifyAsk(
+      prompt,
       {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          email: "test@vfs.ai",
-          prompt: prompt.trim(),
-          use_rag: true,
-        }),
+        scope: context.scope,
+        relativePath: context.relativePath,
+        name: context.relativePath.split("/").pop() ?? "",
       },
+      resources,
     );
 
-    const data = await response.json();
+    if (classified.kind === "message") {
+      showAskMessage(loading, classified.message);
+      return;
+    }
+
+    if (classified.kind === "action") {
+      await submitClassifiedAction(loading, classified, collected, resources);
+      return;
+    }
+
+    if (collectError) throw collectError;
+
+    const payload = askPayload(context, prompt, collected, askedProvider);
+
+    if ("error" in payload) {
+      throw new Error(payload.error);
+    }
+
+    // Rust sends the question with its own session (phase 6).
+    const request = askRequest("ask_chat", canReadPrivate(auth), payload);
+
+    if ("error" in request) {
+      showAskMessage(loading, request.error);
+      return;
+    }
+
+    const reply = await whileSignedIn(
+      invoke<ApiReply>(request.command, { payload: request.payload }),
+      askEpoch,
+    );
+    const data = (reply.body && typeof reply.body === "object" ? reply.body : {}) as Record<string, any>;
+    const response = { status: reply.status, ok: reply.status >= 200 && reply.status < 300 };
+
+    if (response.status === 401) {
+      // The API refused the session; Rust has already forgotten it.
+      endSession("expired");
+      showAskMessage(loading, ASK_SIGN_IN);
+      return;
+    }
+
+    if (response.status === 503) {
+      showAskMessage(
+        loading,
+        providerFailureMessage(askedProvider, providerStatuses, String(data.detail ?? "")),
+      );
+      void refreshProviders();
+      return;
+    }
+
+    if (response.status === 413) {
+      showAskMessage(loading, ASK_TOO_LARGE);
+      return;
+    }
 
     if (!response.ok) {
       throw new Error(
@@ -1845,7 +3881,18 @@ async function askArxship(prompt: string) {
     loading.innerHTML = `
       <div class="ai-result-label">ARXSHIP</div>
       <p>${escapeHtml(answer).replace(/\n/g, "<br>")}</p>
+      <div class="ai-answered-by">Answered by ${escapeHtml(providerName(askedProvider, providerStatuses))}</div>
     `;
+
+    // V0.6.2 M1: say which documents the answer could not use yet.
+    const notice = indexingNotice(data.indexing);
+    if (notice) {
+      const note = document.createElement("p");
+      note.className = "ai-indexing-note";
+      note.textContent = notice;
+      loading.appendChild(note);
+    }
+    void refreshProviders();
 
     if (
       Array.isArray(data.sources) &&
@@ -1855,9 +3902,26 @@ async function askArxship(prompt: string) {
 
       sources.className = "ai-sources";
 
+      const lines = data.sources.slice(0, 8).map((source: {
+        filename?: string;
+        location?: string;
+        relative_path?: string;
+      }) => {
+        // Logical names only: a Drive path, or "Documents / …" for other places.
+        const path = source.relative_path || source.filename || "Document";
+        const places: Record<string, string> = {
+          documents: "Documents",
+          downloads: "Downloads",
+          "this-mac": "This Mac",
+        };
+        const prefix = source.location ? places[source.location] : undefined;
+        const place = prefix ? `${prefix} / ${path}` : path;
+        return `<p>${escapeHtml(place)}</p>`;
+      });
+
       sources.innerHTML = `
         <div class="ai-result-label">Sources</div>
-        <p>${data.sources.length} document chunks used</p>
+        ${lines.join("")}
       `;
 
       loading.appendChild(sources);
@@ -1865,10 +3929,7 @@ async function askArxship(prompt: string) {
   } catch (error) {
     console.error("[ARXSHIP] RAG error:", error);
 
-    // A failed fetch() rejects with a TypeError: the FastAPI server
-    // is almost certainly not running. HTTP errors that came back
-    // with a response carry a real message already.
-    const backendDown = error instanceof TypeError;
+    const backendDown = error instanceof TypeError || apiUnreachable(error);
 
     loading.innerHTML = `
       <div class="ai-result-label">ARXSHIP</div>
@@ -1887,6 +3948,7 @@ async function askArxship(prompt: string) {
 
 function openAiPanel() {
   updateAiContext();
+  void refreshProviders();
 
   document
     .querySelector("#ai-panel")
@@ -1897,6 +3959,326 @@ function closeAiPanel() {
   document
     .querySelector("#ai-panel")
     ?.classList.remove("visible");
+}
+
+let dropHighlight: HTMLElement | null = null;
+
+function currentDropPlace() {
+  return { location: currentLocation, relativePath: currentPath };
+}
+
+function datasetDestination(element: Element | null) {
+  const hit = element?.closest<HTMLElement>("[data-drop-kind]");
+  const resolved = resolveDropDestination(
+    hit
+      ? {
+          kind: hit.dataset.dropKind,
+          location: hit.dataset.dropLocation,
+          relativePath: hit.dataset.dropPath,
+        }
+      : null,
+    currentDropPlace(),
+  );
+
+  // A drop on the ARXSHIP Vault alias lands in ARXSHIP Drive.
+  return "error" in resolved ? resolved : driveIdentity(resolved);
+}
+
+function highlightDrop(element: HTMLElement | null) {
+  if (dropHighlight === element) return;
+
+  dropHighlight?.classList.remove("drag-over");
+  dropHighlight = element;
+  dropHighlight?.classList.add("drag-over");
+}
+
+function clearDropHighlight() {
+  dropHighlight?.classList.remove("drag-over");
+  dropHighlight = null;
+}
+
+function elementFromPhysical(position: { x: number; y: number }) {
+  const scale = window.devicePixelRatio || 1;
+
+  return document.elementFromPoint(position.x / scale, position.y / scale);
+}
+
+async function completeNativeDrop(position: { x: number; y: number }) {
+  const destination = datasetDestination(elementFromPhysical(position));
+  const plan = planFinderImport(destination);
+
+  clearDropHighlight();
+
+  const location = plan.action === "import" ? plan.location : "recents";
+  const destinationRelativePath =
+    plan.action === "import" ? plan.destinationRelativePath : "";
+
+  try {
+    const imported = await invoke<string[]>("import_native_drop", {
+      location,
+      destinationRelativePath,
+    });
+
+    if (plan.action !== "import") {
+      if (statusEl) {
+        statusEl.textContent = `Import error: ${plan.message}`;
+      }
+      return;
+    }
+
+    const sameLocation = plan.location === currentLocation;
+    const refreshed = sameLocation ? await reloadCurrent() : true;
+
+    if (statusEl && (refreshed || !sameLocation)) {
+      const place =
+        plan.destinationRelativePath || locationLabel(plan.location);
+      statusEl.textContent =
+        `Imported ${imported.length} file(s) into ${place}.`;
+    }
+  } catch (error) {
+    console.error("[ARXSHIP] Import failed:", error);
+
+    if (statusEl) {
+      statusEl.textContent =
+        plan.action === "reject"
+          ? `Import error: ${plan.message}`
+          : `Import error: ${errorText(error)}`;
+    }
+  }
+}
+
+// ---------- Drag to move (ARXSHIP Drive) ----------
+// One item at a time. The drop resolves logical Drive paths and calls the
+// existing move_item command, which locks, moves version history and tags,
+// and records the change. Rust validates every move again.
+type PointerDrag = {
+  item: DriveDragItem;
+  startX: number;
+  startY: number;
+  pointerId: number;
+  source: HTMLElement;
+  ghost: HTMLElement | null;
+  target: HTMLElement | null;
+};
+
+let pointerDrag: PointerDrag | null = null;
+let suppressNextClick = false;
+const DRAG_THRESHOLD = 5;
+
+function clearDropTargets() {
+  clearDropHighlight();
+  document.querySelectorAll(".drop-invalid").forEach((element) => element.classList.remove("drop-invalid"));
+}
+
+function endPointerDrag() {
+  if (!pointerDrag) return;
+  pointerDrag.ghost?.remove();
+  pointerDrag.source.classList.remove("drag-source");
+  document.body.classList.remove("dragging");
+  clearDropTargets();
+  pointerDrag = null;
+}
+
+function dropTargetAt(x: number, y: number): HTMLElement | null {
+  const hit = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-kind]") ?? null;
+  // The grid background is the current folder, which is only meaningful outside search results.
+  if (hit === documentListEl && searchResults !== null) return null;
+  return hit;
+}
+
+function planForTarget(drag: PointerDrag, target: HTMLElement | null) {
+  return planDriveMove(drag.item, target ? datasetDestination(target) : { error: "Drop on a folder" });
+}
+
+function showDropTarget(drag: PointerDrag, target: HTMLElement | null) {
+  if (drag.target === target) return;
+  clearDropTargets();
+  drag.target = target;
+  if (!target || target === drag.source) return;
+
+  const plan = planForTarget(drag, target);
+  if (plan.action === "move") highlightDrop(target);
+  else if (plan.action === "reject") target.classList.add("drop-invalid");
+}
+
+async function finishPointerDrag(drag: PointerDrag) {
+  const target = drag.target;
+  const plan = target && target !== drag.source ? planForTarget(drag, target) : null;
+
+  if (!plan) return;
+
+  if (plan.action === "noop") {
+    if (statusEl) statusEl.textContent = plan.message;
+    return;
+  }
+
+  if (plan.action === "reject") {
+    if (statusEl) statusEl.textContent = `Move error: ${plan.message}`;
+    return;
+  }
+
+  const place = plan.destinationRelativePath
+    ? (plan.destinationRelativePath.split("/").pop() ?? plan.destinationRelativePath)
+    : locationLabel("drive");
+
+  try {
+    await invoke<string>("move_item", {
+      location: "drive",
+      sourceRelativePath: plan.sourceRelativePath,
+      destinationRelativePath: plan.destinationRelativePath,
+    });
+  } catch (error) {
+    console.error("[ARXSHIP] Move failed:", error);
+    if (statusEl) statusEl.textContent = `Move error: ${errorText(error)}`;
+    return;
+  }
+
+  if (selectedItem?.relative_path === plan.sourceRelativePath) selectedItem = null;
+
+  const query = searchInput?.value.trim() ?? "";
+  if (searchResults !== null && query) await runSearch(query);
+  else await reloadCurrent();
+
+  if (statusEl) statusEl.textContent = `Moved ${drag.item.name} to ${place}`;
+}
+
+function setupPointerDrag() {
+  documentListEl?.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || viewMode === "trash" || pointerDrag) return;
+    if ((event.target as Element).closest("button, input, select")) return;
+
+    const row = (event.target as Element).closest<HTMLElement>(".document-item[data-drag-path]");
+    if (!row || row.dataset.dragLocation !== "drive") return;
+
+    const relativePath = row.dataset.dragPath ?? "";
+    const kind = row.dataset.dragKind === "folder" ? "folder" : "file";
+    if (!relativePath) return;
+
+    pointerDrag = {
+      item: { relativePath, kind, name: row.dataset.dragName ?? relativePath },
+      startX: event.clientX,
+      startY: event.clientY,
+      pointerId: event.pointerId,
+      source: row,
+      ghost: null,
+      target: null,
+    };
+  });
+
+  document.addEventListener("pointermove", (event) => {
+    const drag = pointerDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+
+    if (!drag.ghost) {
+      if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) return;
+      const ghost = document.createElement("div");
+      ghost.className = "drag-ghost";
+      ghost.textContent = drag.item.name;
+      document.body.appendChild(ghost);
+      drag.ghost = ghost;
+      drag.source.classList.add("drag-source");
+      document.body.classList.add("dragging");
+      hideContextMenu();
+    }
+
+    drag.ghost.style.left = `${event.clientX + 12}px`;
+    drag.ghost.style.top = `${event.clientY + 10}px`;
+    showDropTarget(drag, dropTargetAt(event.clientX, event.clientY));
+  });
+
+  document.addEventListener("pointerup", (event) => {
+    const drag = pointerDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const dragged = drag.ghost !== null;
+    if (dragged) showDropTarget(drag, dropTargetAt(event.clientX, event.clientY));
+    endPointerDrag();
+    if (!dragged) return;
+    suppressNextClick = true;
+    // Only the click that belongs to this drag is swallowed.
+    window.setTimeout(() => {
+      suppressNextClick = false;
+    }, 0);
+    void finishPointerDrag(drag);
+  });
+
+  document.addEventListener("pointercancel", endPointerDrag);
+  window.addEventListener("blur", endPointerDrag);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && pointerDrag) endPointerDrag();
+  });
+
+  // A finished drag must not also select or open the item under the pointer.
+  document.addEventListener(
+    "click",
+    (event) => {
+      if (!suppressNextClick) return;
+      suppressNextClick = false;
+      event.stopPropagation();
+      event.preventDefault();
+    },
+    true,
+  );
+}
+
+function setupDragAndDrop() {
+  if (documentListEl) {
+    documentListEl.dataset.dropKind = "current";
+  }
+
+  document
+    .querySelectorAll<HTMLElement>(".sidebar-item")
+    .forEach((button) => {
+      const location = button.dataset.location;
+
+      if (!location) return;
+
+      button.dataset.dropKind = "sidebar";
+      button.dataset.dropLocation = location;
+      button.dataset.dropPath = "";
+    });
+
+  // Projects in the sidebar is a Drive folder shortcut, so it is a Drive drop target.
+  const projects = document.querySelector<HTMLElement>("#sidebar-projects");
+  if (projects) {
+    projects.dataset.dropKind = "folder";
+    projects.dataset.dropLocation = "drive";
+    projects.dataset.dropPath = PROJECTS_FOLDER;
+  }
+
+  setupPointerDrag();
+
+  try {
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "leave") {
+          clearDropHighlight();
+          return;
+        }
+
+        if (
+          event.payload.type === "enter" ||
+          event.payload.type === "over"
+        ) {
+          const element = elementFromPhysical(event.payload.position);
+          highlightDrop(
+            element?.closest<HTMLElement>("[data-drop-kind]") ?? null,
+          );
+          return;
+        }
+
+        if (event.payload.paths.length === 0) {
+          clearDropHighlight();
+          return;
+        }
+
+        void completeNativeDrop(event.payload.position);
+      })
+      .catch((error: unknown) => {
+        console.error("[ARXSHIP] Native file drop unavailable:", error);
+      });
+  } catch (error) {
+    console.error("[ARXSHIP] Native file drop unavailable:", error);
+  }
 }
 
 function setupWindowControls() {
@@ -1924,11 +4306,332 @@ function setupWindowControls() {
   document
     .querySelector("#window-maximize")
     ?.addEventListener("click", () => {
-      void appWindow.toggleMaximize();
+      // The capability allows maximize, unmaximize, and isMaximized only.
+      void appWindow
+        .isMaximized()
+        .then((maximized) => (maximized ? appWindow.unmaximize() : appWindow.maximize()))
+        .catch((error: unknown) => {
+          console.error("[ARXSHIP] Zoom failed:", error);
+        });
     });
 }
 
+const PROJECTS_FOLDER = "Projects";
+
+// ---------- Tags ----------
+// Assignments live in Rust (vault/tags). This map is a display cache of
+// existing Drive items only, refreshed after every listing.
+let driveTags = new Map<string, TagId[]>();
+let openTagPickerFor: string | null = null;
+
+function tagDot(id: TagId): HTMLSpanElement {
+  const dot = document.createElement("span");
+  dot.className = "tag-dot";
+  dot.dataset.tag = id;
+  return dot;
+}
+
+function paintGridTags() {
+  if (!documentListEl || viewMode === "trash") return;
+
+  documentListEl.querySelectorAll<HTMLElement>(".document-item").forEach((row) => {
+    row.querySelector(".grid-tags")?.remove();
+    if (row.dataset.dragLocation !== "drive") return;
+
+    const tags = driveTags.get(row.dataset.relativePath ?? "") ?? [];
+    if (tags.length === 0) return;
+
+    const strip = document.createElement("span");
+    strip.className = "grid-tags";
+    strip.title = tags.map((id) => tagDefinition(id)?.name ?? id).join(", ");
+    for (const id of tags) strip.appendChild(tagDot(id));
+    row.appendChild(strip);
+  });
+}
+
+async function refreshDriveTags() {
+  if (!canReadPrivate(auth)) return;
+  try {
+    const map = await privateInvoke<Record<string, string[]>>("drive_tag_map");
+    driveTags = new Map(Object.entries(map).map(([path, tags]) => [path, sortTags(tags)]));
+  } catch (error) {
+    console.error("[ARXSHIP] Tags unavailable:", error);
+    driveTags = new Map();
+  }
+  paintGridTags();
+}
+
+/** Sidebar tag: a Drive-wide tag filter. All Tags returns to ARXSHIP Drive. */
+async function showTagFilter(id: string) {
+  if (currentLocation !== "drive" || viewMode === "trash") {
+    await navigateTo("drive", "", true);
+  }
+
+  const definition = tagDefinition(id);
+
+  // A filter (or leaving one) is a new view: the previous selection may not be in it.
+  selectedItem = null;
+  syncSelectionHighlight();
+  syncAskToSelection();
+  renderEmptyInspector();
+
+  if (!definition) {
+    if (searchInput) searchInput.value = "";
+    if (currentPath !== "") await navigateTo("drive", "", true);
+    restoreCurrentListing();
+    return;
+  }
+
+  if (searchInput) searchInput.value = tagQuery(definition.id);
+  await runSearch(tagQuery(definition.id));
+}
+
+function renderTagChips(container: HTMLElement, item: FileSystemItem, tags: TagId[]) {
+  const chips = container.querySelector<HTMLElement>(".tag-chips");
+  const picker = container.querySelector<HTMLElement>(".tag-picker");
+  if (!chips || !picker) return;
+
+  chips.replaceChildren();
+
+  if (tags.length === 0) {
+    const none = document.createElement("span");
+    none.className = "tag-none";
+    none.textContent = "No tags";
+    chips.appendChild(none);
+  }
+
+  for (const id of tags) {
+    const chip = document.createElement("span");
+    chip.className = "tag-chip";
+    const label = document.createElement("span");
+    label.textContent = tagDefinition(id)?.name ?? id;
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "tag-chip-remove";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Remove ${label.textContent} tag`);
+    remove.addEventListener("click", () => void changeItemTag(container, item, id, false));
+    chip.append(tagDot(id), label, remove);
+    chips.appendChild(chip);
+  }
+
+  picker.querySelectorAll<HTMLButtonElement>("button[data-tag]").forEach((button) => {
+    const on = tags.includes(button.dataset.tag as TagId);
+    button.setAttribute("aria-pressed", String(on));
+  });
+}
+
+async function changeItemTag(container: HTMLElement, item: FileSystemItem, id: TagId, enabled: boolean) {
+  try {
+    const tags = sortTags(
+      await invoke<string[]>("set_item_tag", {
+        location: "drive",
+        relativePath: item.relative_path,
+        tag: id,
+        enabled,
+      }),
+    );
+
+    if (container.isConnected) renderTagChips(container, item, tags);
+
+    if (tags.length === 0) driveTags.delete(item.relative_path);
+    else driveTags.set(item.relative_path, tags);
+    paintGridTags();
+
+    const filter = searchResults !== null ? parseTagQuery(searchInput?.value ?? "") : null;
+    if (filter && !enabled && filter === id) void runSearch(searchInput?.value.trim() ?? "");
+  } catch (error) {
+    if (statusEl) statusEl.textContent = `Tag error: ${errorText(error)}`;
+  }
+}
+
+/** Inspector Tags: chips with remove, and a compact Add Tag picker. Drive only. */
+function appendTagSection(inspector: Element, item: FileSystemItem) {
+  if (resultLocation(item) !== "drive") return;
+
+  const token = inspectorToken;
+  const section = document.createElement("div");
+  section.className = "inspector-tags";
+
+  const header = document.createElement("div");
+  header.className = "inspector-tags-header";
+  const title = document.createElement("span");
+  title.textContent = "Tags";
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "tag-add";
+  add.textContent = "Add Tag";
+  add.setAttribute("aria-expanded", "false");
+  header.append(title, add);
+
+  const chips = document.createElement("div");
+  chips.className = "tag-chips";
+
+  const picker = document.createElement("div");
+  picker.className = "tag-picker";
+  picker.hidden = true;
+  for (const definition of TAG_DEFINITIONS) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.dataset.tag = definition.id;
+    option.setAttribute("aria-pressed", "false");
+    option.title = definition.name;
+    const name = document.createElement("span");
+    name.textContent = definition.name;
+    option.append(tagDot(definition.id), name);
+    option.addEventListener("click", () => {
+      const on = option.getAttribute("aria-pressed") === "true";
+      void changeItemTag(section, item, definition.id, !on);
+    });
+    picker.appendChild(option);
+  }
+
+  add.addEventListener("click", () => {
+    picker.hidden = !picker.hidden;
+    add.setAttribute("aria-expanded", String(!picker.hidden));
+  });
+
+  section.append(header, chips, picker);
+  const actions = inspector.querySelector(".selected-preview .inspector-actions");
+  if (actions) actions.before(section);
+  else inspector.querySelector(".selected-preview")?.appendChild(section);
+
+  void privateInvoke<string[]>("item_tags", { location: "drive", relativePath: item.relative_path })
+    .then((tags) => {
+      if (token !== inspectorToken || !section.isConnected) return;
+      renderTagChips(section, item, sortTags(tags));
+      if (openTagPickerFor === item.relative_path) {
+        picker.hidden = false;
+        add.setAttribute("aria-expanded", "true");
+      }
+    })
+    .catch((error: unknown) => {
+      if (token !== inspectorToken) return;
+      chips.textContent = `Tags unavailable: ${errorText(error)}`;
+    });
+}
+
+function closeMoreMenu() {
+  document.querySelector("#more-menu")?.classList.remove("visible");
+  document.querySelector("#more-button")?.setAttribute("aria-expanded", "false");
+}
+
+function readCollapsedSections(): string[] {
+  try {
+    const raw = window.localStorage.getItem("arxship.sidebar.collapsed");
+    // Tags start collapsed: they are placeholders until tagging ships.
+    const parsed: unknown = raw ? JSON.parse(raw) : ["tags"];
+    return Array.isArray(parsed) ? parsed.filter((value) => typeof value === "string") : [];
+  } catch {
+    return ["tags"];
+  }
+}
+
+function writeCollapsedSections(sections: string[]) {
+  try {
+    window.localStorage.setItem("arxship.sidebar.collapsed", JSON.stringify(sections));
+  } catch {
+    // A preference only. The sidebar works without it.
+  }
+}
+
+async function openProjectsShortcut() {
+  if (!canReadPrivate(auth)) {
+    showLockedPlace("drive");
+    return;
+  }
+
+  try {
+    const meta = await privateInvoke<FileSystemItem>("get_item_metadata", {
+      location: "drive",
+      relativePath: PROJECTS_FOLDER,
+    });
+
+    if (meta.kind === "folder") {
+      await navigateTo("drive", PROJECTS_FOLDER, true);
+      return;
+    }
+  } catch {
+    // Missing: explained below.
+  }
+
+  if (statusEl) {
+    statusEl.textContent =
+      `ARXSHIP Drive has no ${PROJECTS_FOLDER} folder yet. Create one with New Folder in ARXSHIP Drive.`;
+  }
+}
+
+/** Toolbar and sidebar controls of the Finder-like shell. */
+function setupShell() {
+  const moreButton = document.querySelector<HTMLButtonElement>("#more-button");
+  const moreMenu = document.querySelector<HTMLElement>("#more-menu");
+
+  moreButton?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = !moreMenu?.classList.contains("visible");
+    moreMenu?.classList.toggle("visible", open);
+    moreButton.setAttribute("aria-expanded", String(open));
+  });
+
+  moreMenu?.addEventListener("click", (event) => {
+    if ((event.target as Element).closest("button")) closeMoreMenu();
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!(event.target as Element).closest(".more-wrap")) closeMoreMenu();
+  });
+
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeMoreMenu();
+  });
+
+  document.querySelector("#more-new-folder")?.addEventListener("click", () => {
+    void createFolder();
+  });
+  document.querySelector(".more-account")?.addEventListener("click", openAccountPanel);
+  document.querySelector("#ask-button")?.addEventListener("click", openAiPanel);
+
+  document.querySelector("#sidebar-search")?.addEventListener("click", () => {
+    searchInput?.focus();
+    searchInput?.select();
+  });
+
+  document.querySelector("#sidebar-projects")?.addEventListener("click", () => {
+    void openProjectsShortcut();
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".tag-item").forEach((button) => {
+    button.addEventListener("click", () => {
+      void showTagFilter(button.dataset.tag ?? "");
+    });
+  });
+
+  const collapsed = new Set(readCollapsedSections());
+
+  document.querySelectorAll<HTMLElement>(".sidebar-section").forEach((section) => {
+    const key = section.dataset.section ?? "";
+    const heading = section.querySelector<HTMLButtonElement>(".sidebar-heading");
+
+    const apply = (isCollapsed: boolean) => {
+      section.classList.toggle("collapsed", isCollapsed);
+      heading?.setAttribute("aria-expanded", String(!isCollapsed));
+    };
+
+    apply(collapsed.has(key));
+
+    heading?.addEventListener("click", () => {
+      const next = !section.classList.contains("collapsed");
+      apply(next);
+      if (next) collapsed.add(key);
+      else collapsed.delete(key);
+      writeCollapsedSections([...collapsed]);
+    });
+  });
+}
+
 function setupEvents() {
+  setupProviderMenu();
+
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement;
 
@@ -1963,9 +4666,115 @@ function setupEvents() {
   document
     .querySelector("#close-inspector")
     ?.addEventListener("click", () => {
-      document
-        .querySelector("#inspector")
-        ?.classList.toggle("collapsed");
+      closeInspectorPanel();
+    });
+
+  document
+    .querySelector("#close-version-history")
+    ?.addEventListener("click", closeVersionHistoryPanel);
+
+  document
+    .querySelector("#version-history")
+    ?.addEventListener("click", (event) => {
+      if (event.target === event.currentTarget) closeVersionHistoryPanel();
+    });
+
+  document
+    .querySelector("#close-fork-panel")
+    ?.addEventListener("click", closeForkSheet);
+
+  document.querySelector("#remote-drive")?.addEventListener("click", () => {
+    if (statusEl) {
+      statusEl.textContent =
+        "Shared and remote drives use the ARXSHIP API. They are not part of this window yet.";
+    }
+  });
+
+  setupShell();
+  document.querySelector("#close-account-panel")?.addEventListener("click", closeAccountPanel);
+  document.querySelector("#account-panel")?.addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeAccountPanel();
+  });
+  document.querySelector("#account-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitAccount();
+  });
+  document.querySelector("#account-create")?.addEventListener("click", () => {
+    // A new account starts from empty fields; nothing is carried over.
+    clearAccountSecrets();
+    createMessage("");
+    showAccountView("create");
+    renderPasswordHelp("create");
+    const createName = document.querySelector("#create-name");
+    if (createName instanceof HTMLInputElement) createName.focus();
+  });
+  document.querySelector("#account-create-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void submitCreateAccount();
+  });
+  document.querySelector("#create-cancel")?.addEventListener("click", () => {
+    clearAccountSecrets();
+    showAccountView("signin");
+  });
+  for (const selector of ["#create-name", "#create-password", "#create-confirm"]) {
+    document.querySelector(selector)?.addEventListener("input", () => renderPasswordHelp("create"));
+  }
+  document.querySelector("#account-sign-out")?.addEventListener("click", () => {
+    void signOutAccount();
+  });
+  document.querySelector("#account-forgot")?.addEventListener("click", () => {
+    // The rescue target is never taken from the sign-in form or the signed-in
+    // account: it starts empty and must be typed.
+    clearAccountSecrets();
+    rescueMessage("");
+    showAccountView("rescue");
+    showRecoveryMethod();
+    renderPasswordHelp("rescue");
+    const rescueName = document.querySelector("#rescue-name");
+    if (rescueName instanceof HTMLInputElement) rescueName.focus();
+  });
+  document.querySelector("#rescue-cancel")?.addEventListener("click", () => {
+    clearAccountSecrets();
+    showAccountView("signin");
+  });
+  for (const selector of ["#rescue-name", "#rescue-key", "#rescue-password", "#rescue-confirm"]) {
+    document.querySelector(selector)?.addEventListener("input", () => renderPasswordHelp("rescue"));
+  }
+  for (const selector of ["#rescue-method-key", "#rescue-method-mac"]) {
+    document.querySelector(selector)?.addEventListener("change", showRecoveryMethod);
+  }
+  document.querySelector("#account-rescue-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    reviewRescue();
+  });
+  document.querySelector("#rescue-confirm-go")?.addEventListener("click", () => {
+    void submitRescue();
+  });
+  document.querySelector("#rescue-confirm-back")?.addEventListener("click", () => {
+    pendingRescue = null;
+    showAccountView("rescue");
+  });
+  document.querySelector("#recovery-saved")?.addEventListener("change", (event) => {
+    const done = document.querySelector("#recovery-done");
+    if (done instanceof HTMLButtonElement && event.target instanceof HTMLInputElement) {
+      done.disabled = !event.target.checked;
+    }
+  });
+  document.querySelector("#recovery-done")?.addEventListener("click", () => {
+    if (recoveryKeyPending()) return;
+    const created = recoveryKeyContext === "created";
+    clearAccountSecrets();
+    showAccountView("signin");
+    if (created) closeAccountPanel();
+  });
+  // Typed passwords do not wait in an idle panel, and never outlive the page.
+  document.querySelector("#account-panel")?.addEventListener("input", armSecretTimeout);
+  window.addEventListener("pagehide", clearAccountSecrets);
+
+  document
+    .querySelector("#fork-panel")
+    ?.addEventListener("click", (event) => {
+      if (event.target === event.currentTarget) closeForkSheet();
     });
 
   document
@@ -1973,7 +4782,13 @@ function setupEvents() {
     ?.addEventListener("input", (event) => {
       const target = event.target as HTMLInputElement;
 
-      if (viewMode === "trash") {
+      if (!canReadPrivate(auth)) {
+        showLockedPlace(currentLocation);
+        return;
+      }
+
+      if (viewMode === "trash" && currentSearchScope() === "folder") {
+        searchResults = null;
         renderTrashItems(target.value);
         return;
       }
@@ -1981,8 +4796,28 @@ function setupEvents() {
       const query = target.value.trim();
 
       if (!query) {
+        restoreCurrentListing();
+        return;
+      }
+
+      void runSearch(query);
+    });
+
+  document
+    .querySelector("#search-scope")
+    ?.addEventListener("change", () => {
+      const query = searchInput?.value.trim() ?? "";
+
+      if (!query) return;
+
+      if (!canReadPrivate(auth)) {
+        showLockedPlace(currentLocation);
+        return;
+      }
+
+      if (viewMode === "trash" && currentSearchScope() === "folder") {
         searchResults = null;
-        renderDocuments("");
+        renderTrashItems(query);
         return;
       }
 
@@ -2015,8 +4850,15 @@ function setupEvents() {
     selectedItem = null;
     selectedTrashItem = null;
     syncSelectionHighlight();
+    syncAskToSelection();
     renderEmptyInspector();
   });
+
+  document
+    .querySelector("#ask-scope")
+    ?.addEventListener("change", () => {
+      updateAiContext();
+    });
 
   document
     .querySelector("#ai-send")
@@ -2086,11 +4928,7 @@ function setupEvents() {
     ) {
       keyboardEvent.preventDefault();
 
-      if (selectedItem.kind === "folder") {
-        renderFolderInspector(selectedItem);
-      } else {
-        renderInspector(selectedItem);
-      }
+      void showItemInfo(selectedItem);
     }
 
     if (
@@ -2106,23 +4944,588 @@ function setupEvents() {
   });
 }
 
-async function initializeVault() {
+
+/** `login` and `resume_session`: the session, its account, and its end. */
+type AccountSession = SessionInfo;
+
+function accountMessage(text: string): void {
+  const message = document.querySelector("#account-message");
+  if (message) message.textContent = text;
+}
+
+/** Display only: the signed-in name. Never used to choose a rescue target. */
+let accountUsername = "";
+
+/**
+ * The one place the sign-in state changes. Every change is a new epoch:
+ * private state from before is cleared first, so nothing of a previous
+ * account or session is left, and late results of it are dropped.
+ */
+function applyAuth(next: AuthState): void {
+  auth = next;
+  accountUsername = next.username;
+  const button = document.querySelector("#account-button");
+  if (button) button.textContent = next.phase === "authenticated" ? next.username : "Sign in";
+
+  clearPrivateState();
+  scheduleExpiry();
+
+  if (!canReadPrivate(next)) {
+    renderLockedView(next.phase === "expired" ? SESSION_ENDED : next.phase === "loading" ? OPENING : SIGN_IN_TO_VIEW);
+  }
+}
+
+/** Signed in, created an account, or switched account: start clean, then reload. */
+function signIn(session: AccountSession): void {
+  applyAuth(authenticate(auth, session));
+  if (canReadPrivate(auth)) void reloadCurrent();
+}
+
+/** Signed out, or the session ended or was reset. */
+function endSession(reason: "locked" | "expired"): void {
+  applyAuth(lock(auth, reason));
+}
+
+function scheduleExpiry(): void {
+  if (expiryTimer !== null) clearTimeout(expiryTimer);
+  expiryTimer = null;
+  const delay = expiryDelayMs(auth, Date.now());
+  if (delay === null) return;
+  const epoch = auth.epoch;
+  // setTimeout cannot wait longer than ~24.8 days; sessions last 12 hours.
+  expiryTimer = setTimeout(() => {
+    if (auth.epoch === epoch && auth.phase === "authenticated") endSession("expired");
+  }, Math.min(delay, 2_147_483_647));
+}
+
+/**
+ * Forget everything private the window holds: listings, selections, search
+ * results, tags, version views, Ask results, the Inspector (with its
+ * workspace review and activity panels and agent action cards), and the
+ * paths in Back/Forward history. Every in-flight request guard moves on.
+ */
+function clearPrivateState(): void {
+  const empty = emptyPrivateState<FileSystemItem, TrashItem, TagId, ShownExtraction>();
+  items = empty.items;
+  selectedItem = empty.selectedItem;
+  trashItems = empty.trashItems;
+  selectedTrashItem = empty.selectedTrashItem;
+  searchResults = empty.searchResults;
+  driveTags = empty.driveTags;
+  openTagPickerFor = empty.openTagPickerFor;
+  versionStatusView = empty.versionStatusView;
+  pendingAgentAction = empty.pendingAgentAction;
+  extractionViews = empty.extractionViews;
+  workspaceConflicts.clear();
+
+  // Existing request guards, advanced so late results miss them too.
+  beginNavigation(navigationSession);
+  beginListingRefresh(navigationSession, history.current);
+  beginVersionRequest(versionSession);
+  beginVersionRequest(versionPreviewSession);
+  beginForkRequest(forkSession);
+
+  // Back/Forward hold private paths: keep only the place, at its top.
+  rememberHistory({
+    current: { location: currentLocation, relativePath: "" },
+    back: [],
+    forward: [],
+  });
+
+  if (searchInput) searchInput.value = "";
+  if (documentListEl) documentListEl.innerHTML = "";
+  renderEmptyInspector();
+  closeVersionHistoryPanel();
+  versionHistoryBody()?.replaceChildren();
+  document.querySelector("#ai-question")?.remove();
+  document.querySelector("#ai-result")?.remove();
+  document.querySelector("#ai-panel")?.classList.remove("has-thread");
+  const input = document.querySelector<HTMLInputElement>("#ai-input");
+  const send = document.querySelector<HTMLButtonElement>("#ai-send");
+  if (input) input.disabled = false;
+  if (send) send.disabled = false;
+  closeForkSheet();
+  hideContextMenu();
+  updateAiContext();
   updateNavigationUI();
-  createFinderToolbar();
+}
+
+const THIS_MAC_PLACES = ["Documents", "Downloads", "ARXSHIP Vault"];
+
+/**
+ * The locked Finder: the shell and sidebar stay; the place shows a sign-in
+ * prompt and nothing private. This Mac shows only its three general places.
+ */
+function renderLockedView(message: string): void {
+  viewMode = currentLocation === "trash" ? "trash" : "drive";
+  updateNavigationUI();
+  if (documentCountEl) documentCountEl.textContent = "";
+  if (footerCountEl) footerCountEl.textContent = "";
+  if (statusEl) statusEl.textContent = auth.phase === "loading" ? OPENING : message;
+  if (!documentListEl) return;
+
+  documentListEl.innerHTML = "";
+  const panel = document.createElement("div");
+  panel.className = "empty-state locked-state";
+  panel.dataset.locked = auth.phase;
+
+  const heading = document.createElement("h2");
+  const note = document.createElement("p");
+
+  if (auth.phase === "loading") {
+    heading.textContent = OPENING;
+    note.textContent = "Checking your sign-in.";
+    panel.append(heading, note);
+    documentListEl.appendChild(panel);
+    return;
+  }
+
+  const place = currentLocation === "this-mac" ? "Files on This Mac" : locationLabel(currentLocation);
+  heading.textContent = `${place} ${currentLocation === "this-mac" ? "are" : "is"} locked`;
+  note.textContent = message;
+
+  if (currentLocation === "this-mac") {
+    const places = document.createElement("ul");
+    places.className = "locked-places";
+    for (const name of THIS_MAC_PLACES) {
+      const entry = document.createElement("li");
+      entry.textContent = name;
+      places.appendChild(entry);
+    }
+    panel.appendChild(places);
+  }
+
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "primary-button locked-sign-in";
+  button.textContent = "Sign in";
+  button.addEventListener("click", () => openAccountPanel());
+
+  panel.prepend(heading, note);
+  panel.appendChild(button);
+  documentListEl.appendChild(panel);
+}
+
+/** Signed out: going to a place shows it locked, at its top, without a read. */
+function showLockedPlace(location: LocationId): void {
+  beginNavigation(navigationSession);
+  rememberHistory({ current: { location, relativePath: "" }, back: [], forward: [] });
+  searchResults = null;
+  if (searchInput) searchInput.value = "";
+  renderEmptyInspector();
+  renderLockedView(auth.phase === "expired" ? SESSION_ENDED : SIGN_IN_TO_VIEW);
+}
+
+function openAccountPanel(): void {
+  document.querySelector("#account-panel")?.classList.add("visible");
+}
+
+function closeAccountPanel(): void {
+  // A recovery key must be acknowledged before it disappears for good.
+  if (recoveryKeyPending()) return;
+  document.querySelector("#account-panel")?.classList.remove("visible");
+  clearAccountSecrets();
+  showAccountView("signin");
+}
+
+type AccountView = "signin" | "create" | "rescue" | "confirm" | "key";
+
+function showAccountView(view: AccountView): void {
+  const sections: Record<AccountView, string> = {
+    signin: "#account-form",
+    create: "#account-create-form",
+    rescue: "#account-rescue-form",
+    confirm: "#account-rescue-confirm",
+    key: "#account-recovery-key",
+  };
+  for (const [name, selector] of Object.entries(sections)) {
+    const element = document.querySelector(selector);
+    if (element instanceof HTMLElement) element.hidden = name !== view;
+  }
+}
+
+function currentAccountView(): AccountView {
+  for (const [view, selector] of [
+    ["create", "#account-create-form"],
+    ["rescue", "#account-rescue-form"],
+    ["confirm", "#account-rescue-confirm"],
+    ["key", "#account-recovery-key"],
+  ] as const) {
+    const element = document.querySelector(selector);
+    if (element instanceof HTMLElement && !element.hidden) return view;
+  }
+  return "signin";
+}
+
+function recoveryKeyPending(): boolean {
+  const view = document.querySelector("#account-recovery-key");
+  const saved = document.querySelector("#recovery-saved");
+  return view instanceof HTMLElement && !view.hidden && !(saved instanceof HTMLInputElement && saved.checked);
+}
+
+/** The rescue the user confirmed, built only from what was typed in the rescue form. */
+let pendingRescue: RescueCommand | null = null;
+
+/** Why the recovery key is on screen: a new account, or a reset. */
+let recoveryKeyContext: "created" | "reset" = "reset";
+
+const PASSWORD_FIELDS = [
+  "#account-password",
+  "#create-password",
+  "#create-confirm",
+  "#rescue-key",
+  "#rescue-password",
+  "#rescue-confirm",
+];
+
+/** Passwords, the rescue target, and the recovery key never stay in the page after use. */
+function clearAccountSecrets(): void {
+  pendingRescue = null;
+  disarmSecretTimeout();
+  for (const selector of [...PASSWORD_FIELDS, "#create-name", "#rescue-name"]) {
+    const input = document.querySelector(selector);
+    if (input instanceof HTMLInputElement) input.value = "";
+  }
+  const methodKey = document.querySelector("#rescue-method-key");
+  if (methodKey instanceof HTMLInputElement) methodKey.checked = true;
+  const key = document.querySelector("#recovery-key-value");
+  if (key) key.textContent = "";
+  const saved = document.querySelector("#recovery-saved");
+  if (saved instanceof HTMLInputElement) saved.checked = false;
+  const done = document.querySelector("#recovery-done");
+  if (done instanceof HTMLButtonElement) done.disabled = true;
+  renderPasswordHelp("create");
+  renderPasswordHelp("rescue");
+}
+
+/** Only the typed password fields; used after a failed attempt. */
+function clearPasswordFields(): void {
+  for (const selector of PASSWORD_FIELDS) {
+    const input = document.querySelector(selector);
+    if (input instanceof HTMLInputElement) input.value = "";
+  }
+  renderPasswordHelp("create");
+  renderPasswordHelp("rescue");
+}
+
+/** Sets a form message and brings it into view (the sheet scrolls). */
+function formMessage(selector: string, text: string): void {
+  const message = document.querySelector(selector);
+  if (!message) return;
+  message.textContent = text;
+  if (text && message instanceof HTMLElement) message.scrollIntoView({ block: "nearest" });
+}
+
+function rescueMessage(text: string): void {
+  formMessage("#rescue-message", text);
+}
+
+function createMessage(text: string): void {
+  formMessage("#create-message", text);
+}
+
+/** Typed secrets are cleared after a few idle minutes (never a shown recovery key). */
+const SECRET_IDLE_MS = 3 * 60 * 1000;
+let secretTimer: number | undefined;
+
+function disarmSecretTimeout(): void {
+  if (secretTimer !== undefined) window.clearTimeout(secretTimer);
+  secretTimer = undefined;
+}
+
+function armSecretTimeout(): void {
+  disarmSecretTimeout();
+  secretTimer = window.setTimeout(() => {
+    secretTimer = undefined;
+    const view = currentAccountView();
+    if (view === "key") return;
+    pendingRescue = null;
+    clearPasswordFields();
+    if (view === "confirm") showAccountView("rescue");
+    const notice = "For your security, the password fields were cleared.";
+    if (view === "create") createMessage(notice);
+    else if (view === "rescue" || view === "confirm") rescueMessage(notice);
+    else accountMessage(notice);
+  }, SECRET_IDLE_MS);
+}
+
+function inputValue(selector: string): string {
+  const input = document.querySelector(selector);
+  return input instanceof HTMLInputElement ? input.value : "";
+}
+
+function selectedRecoveryMethod(): RecoveryMethod {
+  const mac = document.querySelector("#rescue-method-mac");
+  return mac instanceof HTMLInputElement && mac.checked ? "mac" : "key";
+}
+
+function showRecoveryMethod(): void {
+  const byKey = selectedRecoveryMethod() === "key";
+  const keyField = document.querySelector("#rescue-key-field");
+  if (keyField instanceof HTMLElement) keyField.hidden = !byKey;
+  const macNote = document.querySelector("#rescue-mac-note");
+  if (macNote instanceof HTMLElement) macNote.hidden = byKey;
+  if (!byKey) {
+    // A key typed before switching to the Mac method is not kept.
+    const key = document.querySelector("#rescue-key");
+    if (key instanceof HTMLInputElement) key.value = "";
+  }
+  renderPasswordHelp("rescue");
+}
+
+/**
+ * The live requirements, strength meter, and match hint under a new
+ * password. Only met/unmet classes and fixed labels reach the page; the
+ * password itself is never copied anywhere.
+ */
+function renderPasswordHelp(form: "create" | "rescue"): void {
+  const password = inputValue(`#${form}-password`);
+  const confirm = inputValue(`#${form}-confirm`);
+  const name = inputValue(`#${form}-name`);
+
+  const list = document.querySelector(`#${form}-checklist`);
+  if (list) {
+    list.replaceChildren(
+      ...passwordChecklist(password, name).map((requirement) => {
+        const item = document.createElement("li");
+        item.className = requirement.met ? "met" : "";
+        item.dataset.requirement = requirement.id;
+        item.textContent = requirement.label;
+        return item;
+      }),
+    );
+  }
+
+  const strength = passwordStrength(password, name);
+  const meter = document.querySelector(`#${form}-strength`);
+  if (meter instanceof HTMLElement) {
+    meter.dataset.score = password.length === 0 ? "none" : String(strength.score);
+    const label = meter.querySelector(".password-strength-label");
+    if (label) label.textContent = strength.label;
+  }
+
+  const match = document.querySelector(`#${form}-match`);
+  if (match) {
+    match.textContent = confirm.length === 0 ? "" : confirm === password ? "Passwords match" : "Passwords do not match";
+    match.className = confirm.length === 0 ? "password-match" : `password-match ${confirm === password ? "met" : "unmet"}`;
+  }
+
+  const submit = document.querySelector(`#${form}-submit`);
+  if (submit instanceof HTMLButtonElement) {
+    submit.disabled = newPasswordError(password, confirm, name) !== null;
+  }
+}
+
+type AccountRescued = { username: string; recovery_key: string; sessions_revoked: number; audited: boolean };
+type AccountCreated = { recovery_key: string };
+
+/** Shows a recovery key once, until the user confirms they saved it. */
+function showRecoveryKey(key: string, context: "created" | "reset", intro: string): void {
+  recoveryKeyContext = context;
+  const value = document.querySelector("#recovery-key-value");
+  if (value) value.textContent = key;
+  const text = document.querySelector("#recovery-key-intro");
+  if (text) text.textContent = intro;
+  showAccountView("key");
+}
+
+/** Step 1: validate what was typed and show who exactly will be reset. */
+function reviewRescue(): void {
+  const name = document.querySelector("#rescue-name");
+  const key = document.querySelector("#rescue-key");
+  const password = document.querySelector("#rescue-password");
+  const confirm = document.querySelector("#rescue-confirm");
+  if (
+    !(name instanceof HTMLInputElement) ||
+    !(key instanceof HTMLInputElement) ||
+    !(password instanceof HTMLInputElement) ||
+    !(confirm instanceof HTMLInputElement)
+  ) return;
+
+  const request = rescueRequest(name.value, password.value, confirm.value, selectedRecoveryMethod(), key.value);
+  if ("error" in request) {
+    pendingRescue = null;
+    rescueMessage(request.error);
+    return;
+  }
+
+  const shown = rescueConfirmation(request, accountUsername);
+  const target = document.querySelector("#rescue-confirm-name");
+  const note = document.querySelector("#rescue-confirm-note");
+  const method = document.querySelector("#rescue-confirm-method");
+  const go = document.querySelector("#rescue-confirm-go");
+  if (target) target.textContent = shown.target;
+  if (note) note.textContent = shown.note;
+  if (method) {
+    method.textContent = request.command === "recover_with_key"
+      ? "Your recovery key is checked first. It can be used only once."
+      : "macOS will name this account when it asks for Touch ID or your Mac password.";
+  }
+  if (go) go.textContent = request.command === "recover_with_key" ? "Reset Account" : "Verify with Mac & Reset";
+  pendingRescue = request;
+  rescueMessage("");
+  showAccountView("confirm");
+}
+
+/** Step 2: only the confirmed, typed target is sent. Rust resolves it and
+ *  refuses an unknown name (generically) before a key is tried or macOS is asked. */
+async function submitRescue(): Promise<void> {
+  const request = pendingRescue;
+  if (!request) {
+    showAccountView("rescue");
+    return;
+  }
+
+  const go = document.querySelector("#rescue-confirm-go");
+  if (go instanceof HTMLButtonElement) go.disabled = true;
+  const note = document.querySelector("#rescue-confirm-note");
+  if (note) {
+    note.textContent = request.command === "recover_with_key"
+      ? "Checking the recovery key…"
+      : "Waiting for macOS to verify the Mac owner…";
+  }
 
   try {
-    await invoke<string>(
-      "initialize_vault",
-    );
+    const rescued = await invoke<AccountRescued>(request.command, rescueArgs(request));
+    clearAccountSecrets();
 
-    await reloadCurrent();
-  } catch (error) {
-    console.error("[ARXSHIP] Vault error:", error);
-
-    if (statusEl) {
-      statusEl.textContent = `Vault error: ${errorText(error)}`;
+    if (!RECOVERY_KEY.test(rescued.recovery_key)) {
+      showAccountView("rescue");
+      rescueMessage("The password was reset, but the new recovery key could not be shown. Reset again with this Mac.");
+      return;
     }
+
+    showRecoveryKey(
+      rescued.recovery_key,
+      "reset",
+      rescued.audited
+        ? `The password for ${rescued.username} was reset and it was signed out everywhere. Your old recovery key no longer works.`
+        : `The password for ${rescued.username} was reset, but it could not be recorded in the audit log.`,
+    );
+    accountMessage(`Password reset for ${rescued.username}. Sign in with your new password.`);
+    // A reset ends every session of that account, including this window's.
+    if (recoveryEndsSession(auth, rescued.username)) endSession("locked");
+  } catch (error) {
+    pendingRescue = null;
+    clearPasswordFields();
+    showAccountView("rescue");
+    rescueMessage(errorText(error));
+  } finally {
+    if (go instanceof HTMLButtonElement) go.disabled = false;
   }
+}
+
+/** Startup's session step: the keychain session, if any. Settled by
+ *  `startSession`, which bounds it and locks on failure. */
+async function resumeAccount(): Promise<AccountSession> {
+  return invoke<AccountSession>("resume_session");
+}
+
+/** Sign in with an existing account. The password field is cleared either way. */
+async function submitAccount(): Promise<void> {
+  const name = document.querySelector("#account-name");
+  const password = document.querySelector("#account-password");
+  if (!(name instanceof HTMLInputElement) || !(password instanceof HTMLInputElement)) return;
+  const request = loginRequest(name.value, password.value);
+  password.value = "";
+
+  if ("error" in request) {
+    accountMessage(request.error);
+    return;
+  }
+
+  try {
+    const session = await invoke<AccountSession>(request.command, {
+      username: request.username,
+      password: request.password,
+    });
+    signIn(session);
+    accountMessage("");
+    closeAccountPanel();
+  } catch (error) {
+    accountMessage(errorText(error));
+  }
+}
+
+/** Create an account, sign in, then show its recovery key once. */
+async function submitCreateAccount(): Promise<void> {
+  const request = registerRequest(inputValue("#create-name"), inputValue("#create-password"), inputValue("#create-confirm"));
+  if ("error" in request) {
+    createMessage(request.error);
+    return;
+  }
+
+  const submit = document.querySelector("#create-submit");
+  if (submit instanceof HTMLButtonElement) submit.disabled = true;
+  try {
+    const created = await invoke<AccountCreated>(request.command, {
+      username: request.username,
+      password: request.password,
+    });
+    clearAccountSecrets();
+    let signedIn = true;
+    try {
+      signIn(await invoke<AccountSession>("login", { username: request.username, password: request.password }));
+    } catch {
+      signedIn = false;
+    }
+    if (!RECOVERY_KEY.test(created.recovery_key)) {
+      showAccountView("signin");
+      accountMessage(`Account ${request.username} was created, but its recovery key could not be shown.`);
+      return;
+    }
+    showRecoveryKey(
+      created.recovery_key,
+      "created",
+      signedIn
+        ? `Account ${request.username} was created and you are signed in.`
+        : `Account ${request.username} was created. Sign in after saving your recovery key.`,
+    );
+  } catch (error) {
+    clearPasswordFields();
+    createMessage(errorText(error));
+  } finally {
+    renderPasswordHelp("create");
+  }
+}
+
+async function signOutAccount(): Promise<void> {
+  // Lock first: nothing private stays on screen while Rust signs out. Rust
+  // signs out its own session, if any (phase 6); signing out twice is fine.
+  endSession("locked");
+
+  try {
+    await invoke("logout");
+  } catch (error) {
+    accountMessage(errorText(error));
+  }
+}
+
+/**
+ * Startup: the shell and sidebar first, then the vault, then the session.
+ * Nothing private is listed until the session has settled; no session, an
+ * error, or a slow keychain settles locked, never a blank window.
+ */
+async function initializeVault(): Promise<void> {
+  renderLockedView(OPENING);
+  let vaultError = "";
+
+  await startSession(() => auth, {
+    initialize: async () => {
+      try {
+        await invoke<string>("initialize_vault");
+      } catch (error) {
+        console.error("[ARXSHIP] Vault error:", error);
+        vaultError = `Vault error: ${errorText(error)}`;
+        throw error;
+      }
+    },
+    resume: resumeAccount,
+    settle: (next) => applyAuth(next),
+    reload: () => reloadCurrent(),
+  });
+
+  if (vaultError && statusEl) statusEl.textContent = vaultError;
 }
 
 window.addEventListener("DOMContentLoaded", () => {
@@ -2134,5 +5537,6 @@ window.addEventListener("DOMContentLoaded", () => {
 
   setupWindowControls();
   setupEvents();
+  setupDragAndDrop();
   void initializeVault();
 });
