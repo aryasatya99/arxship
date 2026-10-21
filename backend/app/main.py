@@ -21,6 +21,7 @@ from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
 from app.services.ai_providers.base import ProviderUnavailable
 from app.services.embedding_service import SEARCH_UNAVAILABLE
+from app.services.failure_log import log_failure
 from app.services.rag_service import answer_with_rag
 
 MAX_PUBLIC_JSON_BYTES = 64 * 1024
@@ -180,6 +181,8 @@ async def assign_request_id(request: Request, call_next):
 
 @app.exception_handler(RemoteError)
 async def handle_remote_error(request: Request, error: RemoteError):
+    if error.status >= 500:
+        log_failure(f"{request.method} {request.url.path}", error.status, error)
     if request.url.path.startswith("/api/v1"):
         return public_error_response(error)
     return remote_error_response(error)
@@ -272,8 +275,10 @@ async def action_proposal(
     except ScopeError as failure:
         raise HTTPException(status_code=400, detail=str(failure)) from failure
     except ProviderError as failure:
+        log_failure("POST /chat/action-proposal", 503, failure)
         raise HTTPException(status_code=503, detail=str(failure)) from failure
     except Exception as failure:
+        log_failure("POST /chat/action-proposal", 503, failure)
         raise HTTPException(status_code=503, detail="The model did not return a proposal") from failure
 
     return {"model_output": model_output}
@@ -389,6 +394,7 @@ async def chat(
 
     except ProviderError as error:
         db.rollback()
+        log_failure("POST /chat", 503, error)
         raise HTTPException(status_code=503, detail=str(error)) from error
 
     except HTTPException:
@@ -397,6 +403,7 @@ async def chat(
     except Exception as error:
         # Internal details (SQL, paths, provider responses) stay on the server.
         db.rollback()
+        log_failure("POST /chat", 500, error)
         raise HTTPException(
             status_code=500,
             detail="ARXSHIP AI request failed.",

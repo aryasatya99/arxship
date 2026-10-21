@@ -13,7 +13,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
+from app.services.ai_providers.base import ProviderError
 from app.services.arxship_session import Principal, principal_user, require_session
+from app.services.failure_log import log_failure
 from app.services.document_service import index_logical_sources
 from app.services.file_parser import extract_text_from_file
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
@@ -91,8 +93,15 @@ async def upload_document(
         raise HTTPException(status_code=400, detail=str(error)) from error
     except HTTPException:
         raise
+    except ProviderError as error:
+        # The embedder is down or unusable: the same 503 and fixed message as
+        # Ask. Nothing was published (a document is stored only complete).
+        db.rollback()
+        log_failure("POST /documents/upload", 503, error)
+        raise HTTPException(status_code=503, detail=str(error)) from error
     except Exception as error:
         db.rollback()
+        log_failure("POST /documents/upload", 500, error)
         raise HTTPException(status_code=500, detail="The document could not be indexed.") from error
 
     return {

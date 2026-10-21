@@ -5,14 +5,17 @@ import time
 import httpx
 
 from app.services.ai_providers.base import ProviderUnavailable
+from app.services.ai_providers.ollama import ollama_base_url
 
-OLLAMA_EMBED_URL = "http://localhost:11434/api/embeddings"
+# The same Ollama as the answers (OLLAMA_BASE_URL, default localhost:11434).
+OLLAMA_BASE_URL = ollama_base_url()
+OLLAMA_EMBED_URL = f"{OLLAMA_BASE_URL}/api/embeddings"
 # Batch endpoint (Ollama 0.3.4 and later). Its vectors are unit length; the
 # single endpoint's are not. Retrieval ranks by cosine distance, which does
 # not depend on length, so both kinds compare correctly.
-OLLAMA_EMBED_BATCH_URL = "http://localhost:11434/api/embed"
+OLLAMA_EMBED_BATCH_URL = f"{OLLAMA_BASE_URL}/api/embed"
 # Installed models and their digests (read only, to identify the model build).
-OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
+OLLAMA_TAGS_URL = f"{OLLAMA_BASE_URL}/api/tags"
 EMBEDDING_MODEL = "nomic-embed-text"
 EMBEDDING_DIMENSIONS = 768
 # What shapes stored document vectors (V0.6.2 M2a-2): the endpoint they come

@@ -1,12 +1,45 @@
-"""Ollama on this machine. The existing qwen3:4b path, unchanged."""
+"""Ollama on this machine (qwen3:4b). Its address and answer timeout can be
+set with OLLAMA_BASE_URL and OLLAMA_TIMEOUT_SECONDS."""
 
 from __future__ import annotations
 
+import math
+
 import httpx
+
+from app.db.database import optional_env_setting
 
 from .base import CHAT, LOCAL, STRUCTURED, AIProvider, Availability
 
-OLLAMA_URL = "http://localhost:11434"
+DEFAULT_OLLAMA_URL = "http://localhost:11434"
+DEFAULT_TIMEOUT_SECONDS = 120.0
+# The desktop app's proxy waits 300 s for /chat (api_proxy.rs). Indexing may
+# use its own hard deadline (120 s) and the question embedding 30 s first, so
+# one answer may take at most 140 s: 290 s in all, still inside the proxy.
+MAX_TIMEOUT_SECONDS = 140.0
+
+
+def ollama_base_url() -> str:
+    """OLLAMA_BASE_URL from the environment or .env, else the local default."""
+
+    return optional_env_setting("OLLAMA_BASE_URL").rstrip("/") or DEFAULT_OLLAMA_URL
+
+
+def ollama_timeout_seconds() -> float:
+    """OLLAMA_TIMEOUT_SECONDS: a missing, malformed, or non-positive value
+    keeps the default; a larger one is capped below the proxy's wait."""
+
+    try:
+        value = float(optional_env_setting("OLLAMA_TIMEOUT_SECONDS"))
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_TIMEOUT_SECONDS
+    return min(value, MAX_TIMEOUT_SECONDS)
+
+
+OLLAMA_URL = ollama_base_url()
+OLLAMA_TIMEOUT = ollama_timeout_seconds()
 OLLAMA_MODEL = "qwen3:4b"
 
 
@@ -38,7 +71,7 @@ class OllamaProvider(AIProvider):
         return Availability(True, "Available")
 
     async def _complete(self, system: str, prompt: str, structured: bool, max_tokens: int) -> str:
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT) as client:
             response = await client.post(
                 f"{OLLAMA_URL}/api/generate",
                 json=self.request_body(system, prompt, structured, max_tokens),
