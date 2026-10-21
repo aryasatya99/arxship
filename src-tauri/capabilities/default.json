@@ -7,16 +7,6 @@
   ],
   "permissions": [
     "core:default",
-    "opener:default",
-    "dialog:allow-open",
-    {
-      "identifier": "opener:allow-open-path",
-      "allow": [
-        {
-          "path": "$HOME/ARXSHIP-Vault/documents/**"
-        }
-      ]
-    },
     "core:window:allow-close",
     "core:window:allow-minimize",
     "core:window:allow-maximize",

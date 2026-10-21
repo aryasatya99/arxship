@@ -19,6 +19,7 @@ pub fn run() {
             commands::restore_item,
             commands::search_drive,
             commands::get_item_metadata,
+            commands::open_item,
             commands::import_document,
             commands::import_document_to_folder,
             commands::extract_pdf_text,

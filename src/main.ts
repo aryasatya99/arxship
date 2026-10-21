@@ -1,8 +1,28 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { homeDir } from "@tauri-apps/api/path";
-import { open } from "@tauri-apps/plugin-dialog";
-import { openPath } from "@tauri-apps/plugin-opener";
+import {
+  applyNavigationResult,
+  beginNavigation,
+  commitBack,
+  commitForward,
+  commitNavigation,
+  createNavigationSession,
+  entriesEqual,
+  initialHistory,
+  isCurrentNavigation,
+  isLogicalRelativePath,
+  peekBack,
+  peekForward,
+  type HistoryEntry,
+  type HistoryStacks,
+  type LocationId,
+} from "./navigation.ts";
+import {
+  canonicalOpenRequest,
+  folderNavigationTarget,
+  interpretOpenResult,
+  type OpenEntry,
+} from "./open.ts";
 
 type FileSystemItem = {
   name: string;
@@ -16,11 +36,31 @@ type FileSystemItem = {
 
 type TrashItem = {
   name: string;
+  location: string;
   original_path: string;
   kind: "folder" | "file";
   size_bytes: number;
   modified_unix: number;
 };
+
+type OpenResult = {
+  action: string;
+  relative_path: string;
+};
+
+function errorText(error: unknown): string {
+  if (typeof error === "string") return error;
+
+  if (error && typeof error === "object" && "message" in error) {
+    const message = (error as { message?: unknown }).message;
+
+    if (typeof message === "string" && message.length > 0) {
+      return message;
+    }
+  }
+
+  return String(error);
+}
 
 let documentListEl: HTMLElement | null;
 let statusEl: HTMLElement | null;
@@ -39,13 +79,62 @@ let selectedTrashItem: TrashItem | null = null;
 // drive-wide results instead of the current directory listing.
 let searchResults: FileSystemItem[] | null = null;
 
-let currentPath = "";
-const backHistory: string[] = [];
-const forwardHistory: string[] = [];
+let history: HistoryStacks = initialHistory();
+const navigationSession = createNavigationSession();
+let currentLocation: LocationId = history.current.location;
+let currentPath = history.current.relativePath;
 
-let cachedHomeDir: string | null = null;
+function rememberHistory(next: HistoryStacks) {
+  history = next;
+  currentLocation = next.current.location;
+  currentPath = next.current.relativePath;
+}
 
-// Single source of truth for the vault-relative path a future
+function isLocationId(value: string | null): value is LocationId {
+  return (
+    value === "drive" ||
+    value === "documents" ||
+    value === "downloads" ||
+    value === "this-mac" ||
+    value === "recents" ||
+    value === "trash"
+  );
+}
+
+function locationLabel(location: LocationId): string {
+  switch (location) {
+    case "drive":
+      return "ARXSHIP Drive";
+    case "documents":
+      return "Documents";
+    case "downloads":
+      return "Downloads";
+    case "this-mac":
+      return "This Mac";
+    case "recents":
+      return "Recents";
+    case "trash":
+      return "Trash";
+  }
+}
+
+function itemOperationLocation(): LocationId {
+  return currentLocation === "recents" ? "drive" : currentLocation;
+}
+
+function canWriteHere(): boolean {
+  if (currentLocation === "trash" || currentLocation === "recents") {
+    return false;
+  }
+
+  if (currentLocation === "this-mac" && currentPath === "") {
+    return false;
+  }
+
+  return true;
+}
+
+// Single source of truth for the location-relative path a future
 // scoped-RAG payload should read from when sending folder context
 // to the backend. Today the /chat contract is unchanged.
 function getCurrentContextPath(): string {
@@ -59,60 +148,70 @@ function updateAiContext() {
 
   const parts = getCurrentContextPath().split("/").filter(Boolean);
 
+  const root = locationLabel(
+    currentLocation === "recents" ? "drive" : currentLocation,
+  );
+
   el.textContent =
-    "Context: ARXSHIP Vault" +
+    `Context: ${root}` +
     (parts.length > 0 ? ` › ${parts.join(" › ")}` : "");
 }
 
-async function openFileWithSystem(item: FileSystemItem) {
-  if (item.kind === "folder") {
-    void navigateTo(item.relative_path, true);
+async function openItem(item: FileSystemItem, entry: OpenEntry) {
+  const request = canonicalOpenRequest(
+    entry,
+    itemOperationLocation(),
+    item.relative_path,
+  );
+
+  if ("error" in request) {
+    if (statusEl) {
+      statusEl.textContent = `Open error: ${request.error}`;
+    }
     return;
   }
 
   try {
-    // Verify the item still exists (and really is a file) on the
-    // drive before handing a path to the OS opener.
-    const meta = await invoke<FileSystemItem>("get_item_metadata", {
-      relativePath: item.relative_path,
+    const result = await invoke<OpenResult>("open_item", {
+      location: request.location,
+      relativePath: request.relativePath,
     });
 
-    if (meta.kind !== "file") {
+    const outcome = interpretOpenResult(result.action);
+
+    if (outcome === "navigate") {
+      const target = folderNavigationTarget(
+        currentLocation,
+        result.relative_path,
+      );
+
+      if (!target) {
+        if (statusEl) {
+          statusEl.textContent = "Open error: Folder path is not logical.";
+        }
+        return;
+      }
+
+      await navigateTo(target.location, target.relativePath, true);
+      return;
+    }
+
+    if (outcome === "open") {
       if (statusEl) {
-        statusEl.textContent = `"${item.name}" is not a file.`;
+        statusEl.textContent = `Opened ${item.name}.`;
       }
       return;
     }
 
-    if (!cachedHomeDir) {
-      cachedHomeDir = await homeDir();
-    }
-
-    const base = cachedHomeDir.endsWith("/")
-      ? cachedHomeDir
-      : `${cachedHomeDir}/`;
-
-    await openPath(
-      `${base}ARXSHIP-Vault/documents/${meta.relative_path}`,
-    );
-
     if (statusEl) {
-      statusEl.textContent = `Opened ${item.name}.`;
+      statusEl.textContent = "Open error: Unexpected open result.";
     }
   } catch (error) {
     console.error("[ARXSHIP] Open failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Open error: ${String(error)}`;
+      statusEl.textContent = `Open error: ${errorText(error)}`;
     }
-  }
-}
-
-function openItem(item: FileSystemItem) {
-  if (item.kind === "folder") {
-    void navigateTo(item.relative_path, true);
-  } else {
-    void openFileWithSystem(item);
   }
 }
 
@@ -137,16 +236,10 @@ function updateSidebarActive() {
   document
     .querySelectorAll<HTMLButtonElement>(".sidebar-item")
     .forEach((button) => {
-      const location = button.getAttribute("data-location");
-      const isRoot = currentPath === "";
-
-      const active =
-        (viewMode === "trash" && location === "trash") ||
-        (viewMode === "drive" &&
-          isRoot &&
-          (location === "vault" || location === "documents"));
-
-      button.classList.toggle("active", active);
+      button.classList.toggle(
+        "active",
+        button.getAttribute("data-location") === currentLocation,
+      );
     });
 }
 
@@ -223,8 +316,9 @@ function createBreadcrumbButton(
     button.classList.add("current");
     button.disabled = true;
   } else {
+    const location = currentLocation;
     button.addEventListener("click", () => {
-      void navigateTo(targetPath, true);
+      void navigateTo(location, targetPath, true);
     });
   }
 
@@ -248,11 +342,11 @@ function updateNavigationUI() {
   const breadcrumbBar = document.querySelector("#breadcrumb-bar");
 
   if (backButton) {
-    backButton.disabled = backHistory.length === 0;
+    backButton.disabled = history.back.length === 0;
   }
 
   if (forwardButton) {
-    forwardButton.disabled = forwardHistory.length === 0;
+    forwardButton.disabled = history.forward.length === 0;
   }
 
   const parts = currentPath.split("/").filter(Boolean);
@@ -274,11 +368,13 @@ function updateNavigationUI() {
     return;
   }
 
+  const rootLabel = locationLabel(currentLocation);
+
   if (titleEl) {
     titleEl.textContent =
       parts.length === 0
-        ? "ARXSHIP Vault"
-        : (parts[parts.length - 1] ?? "ARXSHIP Vault");
+        ? rootLabel
+        : (parts[parts.length - 1] ?? rootLabel);
   }
 
   if (!breadcrumbBar) return;
@@ -287,7 +383,7 @@ function updateNavigationUI() {
 
   breadcrumbBar.appendChild(
     createBreadcrumbButton(
-      "ARXSHIP Vault",
+      rootLabel,
       "",
       parts.length === 0,
     ),
@@ -343,92 +439,169 @@ function createFinderToolbar() {
   finderToolbar.appendChild(newFolderButton);
 }
 
-async function loadDirectory(path = currentPath) {
-  try {
-    if (statusEl) {
-      statusEl.textContent = "Loading...";
-    }
+function applyDirectory(nextItems: FileSystemItem[]) {
+  viewMode = "drive";
+  items = nextItems;
+  selectedItem = null;
+  selectedTrashItem = null;
+  searchResults = null;
 
-    items = await invoke<FileSystemItem[]>("list_directory", {
-      relativePath: path,
-    });
-
-    viewMode = "drive";
-    selectedItem = null;
-    selectedTrashItem = null;
-    searchResults = null;
-
-    if (searchInput) {
-      searchInput.value = "";
-    }
-
-    renderDocuments("");
-    renderEmptyInspector();
-    updateNavigationUI();
-    updateAiContext();
-    createFinderToolbar();
-
-    if (statusEl) {
-      statusEl.textContent = "Ready";
-    }
-  } catch (error) {
-    console.error("[ARXSHIP] Directory error:", error);
-
-    viewMode = "drive";
-    items = [];
-    selectedItem = null;
-    searchResults = null;
-
-    renderDocuments("");
-    renderEmptyInspector();
-
-    if (statusEl) {
-      statusEl.textContent = `Unable to read folder: ${String(error)}`;
-    }
+  if (searchInput) {
+    searchInput.value = "";
   }
+
+  renderDocuments("");
+  renderEmptyInspector();
+  updateNavigationUI();
+  updateAiContext();
+  createFinderToolbar();
+
+  if (statusEl) {
+    statusEl.textContent = "Ready";
+  }
+}
+
+function applyTrash(nextTrash: TrashItem[]) {
+  viewMode = "trash";
+  trashItems = nextTrash;
+  selectedItem = null;
+  selectedTrashItem = null;
+  searchResults = null;
+
+  if (searchInput) {
+    searchInput.value = "";
+  }
+
+  renderTrashItems("");
+  renderEmptyInspector();
+  updateNavigationUI();
+  updateAiContext();
+
+  if (statusEl) {
+    statusEl.textContent = "Trash";
+  }
+}
+
+function noteNavigationFailure(entry: HistoryEntry, error: unknown) {
+  console.error("[ARXSHIP] Navigation failed:", error);
+
+  if (!statusEl) return;
+
+  statusEl.textContent =
+    entry.location === "trash"
+      ? `Unable to read Trash: ${errorText(error)}`
+      : `Unable to read folder: ${errorText(error)}`;
+}
+
+async function fetchDirectory(entry: HistoryEntry): Promise<FileSystemItem[]> {
+  return invoke<FileSystemItem[]>("list_directory", {
+    location: entry.location,
+    relativePath: entry.relativePath,
+  });
+}
+
+async function fetchTrashItems(): Promise<TrashItem[]> {
+  return invoke<TrashItem[]>("list_trash");
+}
+
+function commitIfCurrent(
+  requestId: number,
+  next: HistoryStacks | null,
+): HistoryStacks | null {
+  const applied = applyNavigationResult(
+    navigationSession,
+    requestId,
+    history,
+    next,
+  );
+
+  if (!isCurrentNavigation(navigationSession, requestId)) return null;
+
+  if (applied === history) {
+    if (statusEl) {
+      statusEl.textContent = "That location cannot be opened.";
+    }
+    return null;
+  }
+
+  rememberHistory(applied);
+  return applied;
 }
 
 async function navigateTo(
+  location: LocationId,
   path: string,
   recordHistory = false,
 ) {
-  if (path === currentPath && viewMode === "drive") return;
+  const destination: HistoryEntry = { location, relativePath: path };
 
-  if (recordHistory && viewMode === "drive") {
-    backHistory.push(currentPath);
-    forwardHistory.length = 0;
+  if (entriesEqual(history.current, destination)) return;
+
+  if (!isLogicalRelativePath(path)) {
+    if (statusEl) {
+      statusEl.textContent = "That location cannot be opened.";
+    }
+    return;
   }
 
-  currentPath = path;
-  await loadDirectory(currentPath);
+  const requestId = beginNavigation(navigationSession);
+
+  if (statusEl) {
+    statusEl.textContent = "Loading...";
+  }
+
+  try {
+    if (destination.location === "trash") {
+      const nextTrash = await fetchTrashItems();
+      const applied = commitIfCurrent(
+        requestId,
+        commitNavigation(history, destination, recordHistory),
+      );
+      if (!applied) return;
+      applyTrash(nextTrash);
+      return;
+    }
+
+    const nextItems = await fetchDirectory(destination);
+    const applied = commitIfCurrent(
+      requestId,
+      commitNavigation(history, destination, recordHistory),
+    );
+    if (!applied) return;
+    applyDirectory(nextItems);
+  } catch (error) {
+    if (!isCurrentNavigation(navigationSession, requestId)) return;
+    noteNavigationFailure(destination, error);
+  }
 }
 
-async function loadTrash() {
+async function reloadCurrent(): Promise<boolean> {
+  const entry: HistoryEntry = {
+    location: currentLocation,
+    relativePath: currentPath,
+  };
+  const requestId = beginNavigation(navigationSession);
+
+  if (statusEl) {
+    statusEl.textContent = "Loading...";
+  }
+
   try {
-    trashItems = await invoke<TrashItem[]>("list_trash");
-
-    viewMode = "trash";
-    selectedItem = null;
-    selectedTrashItem = null;
-    searchResults = null;
-
-    if (searchInput) {
-      searchInput.value = "";
+    if (entry.location === "trash") {
+      const nextTrash = await fetchTrashItems();
+      if (!isCurrentNavigation(navigationSession, requestId)) return false;
+      applyTrash(nextTrash);
+      return true;
     }
 
-    renderTrashItems("");
-    renderEmptyInspector();
-    updateNavigationUI();
-
-    if (statusEl) {
-      statusEl.textContent = "Trash";
-    }
+    const nextItems = await fetchDirectory(entry);
+    if (!isCurrentNavigation(navigationSession, requestId)) return false;
+    applyDirectory(nextItems);
+    return true;
   } catch (error) {
-    console.error("[ARXSHIP] Trash error:", error);
-
-    if (statusEl) {
-      statusEl.textContent = `Unable to read Trash: ${String(error)}`;
-    }
+    if (!isCurrentNavigation(navigationSession, requestId)) return false;
+    noteNavigationFailure(entry, error);
+    return false;
   }
 }
 
@@ -442,9 +615,9 @@ async function restoreSelectedTrashItem() {
       trashName: item.name,
     });
 
-    await loadTrash();
+    const refreshed = await reloadCurrent();
 
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent =
         `Restored to "${restoredPath}".`;
     }
@@ -452,19 +625,20 @@ async function restoreSelectedTrashItem() {
     console.error("[ARXSHIP] Restore failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Restore error: ${String(error)}`;
+      statusEl.textContent = `Restore error: ${errorText(error)}`;
     }
   }
 }
 
-function trashParentLabel(originalPath: string): string {
-  if (!originalPath) return "Unknown location";
+function trashParentLabel(item: TrashItem): string {
+  if (!item.original_path) return "Unknown location";
 
-  const parent = originalPath.split("/").slice(0, -1).join("/");
+  const parent = item.original_path.split("/").slice(0, -1).join("/");
+  const root = isLocationId(item.location)
+    ? locationLabel(item.location)
+    : "ARXSHIP Drive";
 
-  return parent
-    ? `From ${parent}`
-    : "From ARXSHIP Drive";
+  return parent ? `From ${root} / ${parent}` : `From ${root}`;
 }
 
 function renderTrashItems(filter = "") {
@@ -525,7 +699,7 @@ function renderTrashItems(filter = "") {
 
     const meta = document.createElement("div");
     meta.className = "document-meta";
-    meta.textContent = trashParentLabel(itemData.original_path);
+    meta.textContent = trashParentLabel(itemData);
 
     item.appendChild(icon);
     item.appendChild(name);
@@ -591,7 +765,7 @@ function renderTrashInspector(item: TrashItem) {
         <span>Original location</span>
         <strong>${escapeHtml(
           item.original_path
-            ? trashParentLabel(item.original_path).replace(/^From /, "")
+            ? trashParentLabel(item).replace(/^From /, "")
             : "Unknown",
         )}</strong>
       </div>
@@ -619,44 +793,59 @@ function renderTrashInspector(item: TrashItem) {
 }
 
 
+async function showHistoryEntry(
+  requestId: number,
+  destination: HistoryEntry,
+  next: HistoryStacks | null,
+) {
+  if (destination.location === "trash") {
+    const nextTrash = await fetchTrashItems();
+    const applied = commitIfCurrent(requestId, next);
+    if (!applied) return;
+    applyTrash(nextTrash);
+    return;
+  }
+
+  const nextItems = await fetchDirectory(destination);
+  const applied = commitIfCurrent(requestId, next);
+  if (!applied) return;
+  applyDirectory(nextItems);
+}
+
 async function goBack() {
-  if (backHistory.length === 0) return;
+  const destination = peekBack(history);
+  if (!destination) return;
 
-  const previous = backHistory.pop();
+  const requestId = beginNavigation(navigationSession);
 
-  if (previous === undefined) return;
+  if (statusEl) {
+    statusEl.textContent = "Loading...";
+  }
 
-  forwardHistory.push(currentPath);
-  currentPath = previous;
-
-  await loadDirectory(currentPath);
+  try {
+    await showHistoryEntry(requestId, destination, commitBack(history));
+  } catch (error) {
+    if (!isCurrentNavigation(navigationSession, requestId)) return;
+    noteNavigationFailure(destination, error);
+  }
 }
 
 async function goForward() {
-  if (forwardHistory.length === 0) return;
+  const destination = peekForward(history);
+  if (!destination) return;
 
-  const next = forwardHistory.pop();
+  const requestId = beginNavigation(navigationSession);
 
-  if (next === undefined) return;
-
-  backHistory.push(currentPath);
-  currentPath = next;
-
-  await loadDirectory(currentPath);
-}
-
-function rerenderGrid() {
-  if (viewMode === "trash") {
-    renderTrashItems(searchInput?.value ?? "");
-    return;
+  if (statusEl) {
+    statusEl.textContent = "Loading...";
   }
 
-  if (searchResults) {
-    renderSearchResults();
-    return;
+  try {
+    await showHistoryEntry(requestId, destination, commitForward(history));
+  } catch (error) {
+    if (!isCurrentNavigation(navigationSession, requestId)) return;
+    noteNavigationFailure(destination, error);
   }
-
-  renderDocuments(searchInput?.value ?? "");
 }
 
 function buildDriveGridItem(
@@ -669,6 +858,8 @@ function buildDriveGridItem(
     itemData.kind === "folder"
       ? "document-item folder-item"
       : "document-item";
+
+  item.dataset.relativePath = itemData.relative_path;
 
   if (
     selectedItem &&
@@ -705,7 +896,7 @@ function buildDriveGridItem(
   });
 
   item.addEventListener("dblclick", () => {
-    openItem(itemData);
+    void openItem(itemData, "double-click");
   });
 
   item.addEventListener("contextmenu", (event) => {
@@ -783,17 +974,24 @@ function buildDriveGridItem(
 function searchResultLocationLabel(relativePath: string): string {
   const parent = relativePath.split("/").slice(0, -1).join("/");
 
-  return parent || "ARXSHIP Drive";
+  return parent || locationLabel(currentLocation);
 }
 
 async function runSearch(query: string) {
+  const place: HistoryEntry = {
+    location: currentLocation,
+    relativePath: currentPath,
+  };
+
   try {
     const results = await invoke<FileSystemItem[]>(
       "search_drive",
-      { query },
+      { location: place.location, query },
     );
 
-    // Discard the response if the query changed while searching.
+    // Search is a view over the current location. A newer navigation
+    // owns the grid, and a changed query owns the search.
+    if (!entriesEqual(place, history.current)) return;
     if (searchInput?.value.trim() !== query) return;
 
     searchResults = results;
@@ -808,8 +1006,11 @@ async function runSearch(query: string) {
   } catch (error) {
     console.error("[ARXSHIP] Search failed:", error);
 
+    if (!entriesEqual(place, history.current)) return;
+    if (searchInput?.value.trim() !== query) return;
+
     if (statusEl) {
-      statusEl.textContent = `Search error: ${String(error)}`;
+      statusEl.textContent = `Search error: ${errorText(error)}`;
     }
   }
 }
@@ -868,7 +1069,11 @@ function renderDocuments(filter = "") {
       <p>
         ${
           items.length === 0
-            ? "Add files or create a new folder."
+            ? currentLocation === "recents"
+              ? "Files you open in ARXSHIP Drive will appear here."
+              : currentLocation === "this-mac" && currentPath === ""
+                ? "Documents, Downloads, and ARXSHIP Vault."
+                : "Add files or create a new folder."
             : "Try another search."
         }
       </p>
@@ -915,10 +1120,23 @@ function renderDocuments(filter = "") {
   }
 }
 
+function syncSelectionHighlight() {
+  if (!documentListEl || viewMode === "trash") return;
+
+  documentListEl
+    .querySelectorAll<HTMLElement>(".document-item")
+    .forEach((row) => {
+      row.classList.toggle(
+        "selected",
+        !!selectedItem &&
+          row.dataset.relativePath === selectedItem.relative_path,
+      );
+    });
+}
+
 function selectItem(item: FileSystemItem) {
   selectedItem = item;
-
-  rerenderGrid();
+  syncSelectionHighlight();
 
   if (item.kind === "file") {
     renderInspector(item);
@@ -942,9 +1160,11 @@ function formatDateTime(unixSeconds: number | null): string {
 function itemLocationLabel(relativePath: string): string {
   const parent = relativePath.split("/").slice(0, -1).join("/");
 
-  return parent
-    ? `ARXSHIP Vault / ${parent}`
-    : "ARXSHIP Vault";
+  const root = locationLabel(
+    currentLocation === "recents" ? "drive" : currentLocation,
+  );
+
+  return parent ? `${root} / ${parent}` : root;
 }
 
 function renderFolderInspector(item: FileSystemItem) {
@@ -989,7 +1209,7 @@ function renderFolderInspector(item: FileSystemItem) {
   document
     .querySelector("#inspector-open-folder")
     ?.addEventListener("click", () => {
-      void navigateTo(item.relative_path, true);
+      void openItem(item, "inspector");
     });
 }
 
@@ -1032,6 +1252,10 @@ function renderInspector(item: FileSystemItem) {
       </div>
 
       <div class="inspector-actions">
+        <button class="secondary-button" id="inspector-open">
+          Open
+        </button>
+
         <button class="secondary-button" id="inspector-ask">
           Ask ARXSHIP
         </button>
@@ -1051,6 +1275,12 @@ function renderInspector(item: FileSystemItem) {
       </div>
     </div>
   `;
+
+  document
+    .querySelector("#inspector-open")
+    ?.addEventListener("click", () => {
+      void openItem(item, "inspector");
+    });
 
   document
     .querySelector("#inspector-ask")
@@ -1193,6 +1423,14 @@ async function confirmDialog(message: string): Promise<boolean> {
 }
 
 async function createFolder() {
+  if (!canWriteHere()) {
+    if (statusEl) {
+      statusEl.textContent =
+        "Create folders inside ARXSHIP Drive, Documents, or Downloads.";
+    }
+    return;
+  }
+
   const name = await promptDialog(
     "New Folder",
     "",
@@ -1203,20 +1441,21 @@ async function createFolder() {
 
   try {
     await invoke<string>("create_folder", {
+      location: currentLocation,
       relativePath: currentPath,
       name: name.trim(),
     });
 
-    await loadDirectory(currentPath);
+    const refreshed = await reloadCurrent();
 
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent = `Created folder "${name.trim()}".`;
     }
   } catch (error) {
     console.error("[ARXSHIP] Create folder failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Folder error: ${String(error)}`;
+      statusEl.textContent = `Folder error: ${errorText(error)}`;
     }
   }
 }
@@ -1237,22 +1476,23 @@ async function renameSelectedItem() {
 
   try {
     await invoke<string>("rename_item", {
+      location: itemOperationLocation(),
       relativePath: item.relative_path,
       newName: newName.trim(),
     });
 
     selectedItem = null;
 
-    await loadDirectory(currentPath);
+    const refreshed = await reloadCurrent();
 
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent = "Item renamed.";
     }
   } catch (error) {
     console.error("[ARXSHIP] Rename failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Rename error: ${String(error)}`;
+      statusEl.textContent = `Rename error: ${errorText(error)}`;
     }
   }
 }
@@ -1270,21 +1510,22 @@ async function deleteSelectedItem() {
 
   try {
     await invoke<string>("delete_item", {
+      location: itemOperationLocation(),
       relativePath: item.relative_path,
     });
 
     selectedItem = null;
 
-    await loadDirectory(currentPath);
+    const refreshed = await reloadCurrent();
 
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent = "Moved to Trash.";
     }
   } catch (error) {
     console.error("[ARXSHIP] Delete failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Delete error: ${String(error)}`;
+      statusEl.textContent = `Delete error: ${errorText(error)}`;
     }
   }
 }
@@ -1295,23 +1536,24 @@ async function moveItemToFolder(
 ) {
   try {
     await invoke<string>("move_item", {
+      location: itemOperationLocation(),
       sourceRelativePath,
       destinationRelativePath,
     });
 
     selectedItem = null;
 
-    await loadDirectory(currentPath);
+    const refreshed = await reloadCurrent();
 
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent =
-        `Moved to "${destinationRelativePath || "ARXSHIP Vault"}".`;
+        `Moved to "${destinationRelativePath || locationLabel(itemOperationLocation())}".`;
     }
   } catch (error) {
     console.error("[ARXSHIP] Move failed:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Move error: ${String(error)}`;
+      statusEl.textContent = `Move error: ${errorText(error)}`;
     }
   }
 }
@@ -1324,7 +1566,7 @@ async function moveSelectedItem() {
   const destination = await promptDialog(
     `Move "${item.name}" to folder`,
     "",
-    "Path relative to vault root, e.g. University",
+    "Path inside this location, e.g. School",
   );
 
   if (destination === null) return;
@@ -1336,57 +1578,41 @@ async function moveSelectedItem() {
 }
 
 async function addFiles() {
+  if (!canWriteHere()) {
+    if (statusEl) {
+      statusEl.textContent =
+        "Import into ARXSHIP Drive, Documents, or Downloads.";
+    }
+    return;
+  }
+
   try {
     if (statusEl) {
       statusEl.textContent = "Opening file picker...";
     }
 
-    const selected = await open({
-      multiple: true,
-      directory: false,
-      filters: [
-        {
-          name: "Documents",
-          extensions: ["pdf", "txt", "docx", "md"],
-        },
-      ],
+    const imported = await invoke<string[]>("import_document_to_folder", {
+      location: currentLocation,
+      destinationRelativePath: currentPath,
     });
 
-    if (!selected) {
+    if (imported.length === 0) {
       if (statusEl) statusEl.textContent = "No file selected.";
       return;
     }
 
-    const files = Array.isArray(selected)
-      ? selected
-      : [selected];
+    const refreshed = await reloadCurrent();
 
-    for (const filePath of files) {
-      const fileName =
-        filePath.split("/").pop() ?? filePath;
-
-      if (statusEl) {
-        statusEl.textContent = `Importing ${fileName}...`;
-      }
-
-      await invoke<string>("import_document_to_folder", {
-        sourcePath: filePath,
-        destinationRelativePath: currentPath,
-      });
-    }
-
-    await loadDirectory(currentPath);
-
-    if (statusEl) {
+    if (refreshed && statusEl) {
       statusEl.textContent =
-        `${files.length} file(s) imported successfully.`;
+        `${imported.length} file(s) imported successfully.`;
     }
   } catch (error) {
     console.error("[ARXSHIP] Import failed:", error);
 
     if (statusEl) {
       statusEl.textContent =
-        `IMPORT ERROR: ${String(error)}`;
+        `IMPORT ERROR: ${errorText(error)}`;
     }
   }
 }
@@ -1394,10 +1620,12 @@ async function addFiles() {
 async function extractPdf(filePath: string) {
   try {
     const result = await invoke<string>("extract_pdf_text", {
+      location: itemOperationLocation(),
       fileName: filePath,
     });
 
     const savedPath = await invoke<string>("save_extracted_text", {
+      location: itemOperationLocation(),
       fileName: filePath,
       text: result,
     });
@@ -1411,7 +1639,7 @@ async function extractPdf(filePath: string) {
 
     if (statusEl) {
       statusEl.textContent =
-        `Extraction failed: ${String(error)}`;
+        `Extraction failed: ${errorText(error)}`;
     }
   }
 }
@@ -1492,7 +1720,9 @@ function showContextMenu(x: number, y: number) {
 
   menu.innerHTML = "";
 
-  addMenuItem(menu, "Open", () => openItem(item));
+  addMenuItem(menu, "Open", () => {
+    void openItem(item, "context-menu");
+  });
 
   if (item.kind === "file") {
     addMenuItem(
@@ -1647,7 +1877,7 @@ async function askArxship(prompt: string) {
           ? "Backend not reachable at localhost:8000 — start the FastAPI server (in backend/: uvicorn app.main:app --port 8000) and make sure Postgres and Ollama are running."
           : "ARXSHIP AI request failed."
       }</p>
-      <small>${escapeHtml(String(error))}</small>
+      <small>${escapeHtml(errorText(error))}</small>
     `;
   } finally {
     if (input) input.disabled = false;
@@ -1670,7 +1900,14 @@ function closeAiPanel() {
 }
 
 function setupWindowControls() {
-  const appWindow = getCurrentWindow();
+  let appWindow;
+
+  try {
+    appWindow = getCurrentWindow();
+  } catch (error) {
+    console.error("[ARXSHIP] Window controls unavailable:", error);
+    return;
+  }
 
   document
     .querySelector("#window-close")
@@ -1766,43 +2003,9 @@ function setupEvents() {
       button.addEventListener("click", () => {
         const location = button.getAttribute("data-location");
 
-        if (location === "vault" || location === "documents") {
-          void navigateTo("", true);
-          return;
-        }
+        if (!isLocationId(location)) return;
 
-        if (location === "trash") {
-          void loadTrash();
-          return;
-        }
-
-        // These locations live in the LOCAL filesystem domain
-        // (~/…), a different storage domain from the ARXSHIP Drive.
-        // Browsing them here would conflate the two domains, so for
-        // now they are informative rather than fake.
-        if (location === "this-mac") {
-          if (statusEl) {
-            statusEl.textContent =
-              "This Mac is not browsable here — ARXSHIP Drive is the local root.";
-          }
-          return;
-        }
-
-        if (location === "recents") {
-          if (statusEl) {
-            statusEl.textContent =
-              "Recents is not available yet — it will track recently opened Drive files.";
-          }
-          return;
-        }
-
-        if (location === "downloads") {
-          if (statusEl) {
-            statusEl.textContent =
-              "Downloads is a local folder outside the ARXSHIP Drive and is not browsable here.";
-          }
-          return;
-        }
+        void navigateTo(location, "", true);
       });
     });
 
@@ -1811,7 +2014,7 @@ function setupEvents() {
 
     selectedItem = null;
     selectedTrashItem = null;
-    rerenderGrid();
+    syncSelectionHighlight();
     renderEmptyInspector();
   });
 
@@ -1904,24 +2107,20 @@ function setupEvents() {
 }
 
 async function initializeVault() {
+  updateNavigationUI();
+  createFinderToolbar();
+
   try {
     await invoke<string>(
       "initialize_vault",
     );
 
-    updateNavigationUI();
-    createFinderToolbar();
-
-    await loadDirectory("");
-
-    if (statusEl) {
-      statusEl.textContent = "Ready";
-    }
+    await reloadCurrent();
   } catch (error) {
     console.error("[ARXSHIP] Vault error:", error);
 
     if (statusEl) {
-      statusEl.textContent = `Vault error: ${String(error)}`;
+      statusEl.textContent = `Vault error: ${errorText(error)}`;
     }
   }
 }
