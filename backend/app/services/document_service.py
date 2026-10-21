@@ -1,5 +1,4 @@
 from dataclasses import dataclass, field
-from datetime import datetime
 import hashlib
 import json
 import time
@@ -27,6 +26,7 @@ from app.services.rag_scope import (
     logical_identity,
     validate_source,
 )
+from app.utils.time import utcnow_naive
 
 
 # The chunker (V0.6.2 M2a-2): its name changes whenever chunk_text would
@@ -344,7 +344,7 @@ def _publish(
                 content_hash=digest,
                 index_fingerprint=snapshot.fingerprint,
                 embedding_model_digest=snapshot.digest,
-                indexed_at=datetime.utcnow(),
+                indexed_at=utcnow_naive(),
             )
             db.add(document)
             db.flush()
@@ -358,7 +358,7 @@ def _publish(
             document.content_hash = digest
             document.index_fingerprint = snapshot.fingerprint
             document.embedding_model_digest = snapshot.digest
-            document.indexed_at = datetime.utcnow()
+            document.indexed_at = utcnow_naive()
 
         for index, (chunk, embedding) in enumerate(embedded):
             db.add(DocumentChunk(document_id=document.id, chunk_index=index, content=chunk, embedding=embedding))
