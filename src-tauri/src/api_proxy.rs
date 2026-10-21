@@ -350,9 +350,15 @@ mod tests {
     #[test]
     fn the_limit_and_message_match_the_api() {
         let api = include_str!("../../backend/app/main.py");
-        assert!(api.contains("MAX_PUBLIC_FILE_BYTES = 32 * 1024 * 1024"));
+        let mib = MAX_REQUEST_BYTES / (1024 * 1024);
+        assert_eq!(mib * 1024 * 1024, MAX_REQUEST_BYTES);
+        assert!(api.contains(&format!("MAX_PUBLIC_FILE_BYTES = {mib} * 1024 * 1024")), "the API's limit is this one");
         assert!(api.contains("return value if value > 0 else MAX_PUBLIC_FILE_BYTES"), "the Ask limit defaults to it");
-        assert!(api.contains("if declared > self.limit:") && api.contains("if len(body) > self.limit:"), "over, not at, the limit");
+        assert!(
+            api.contains("return MAX_CHAT_BODY_BYTES, lambda: JSONResponse(status_code=413, content={\"detail\": CHAT_TOO_LARGE})"),
+            "/chat bodies are held to the Ask limit with this 413"
+        );
+        assert!(api.contains("if declared > limit:") && api.contains("if size > limit:"), "over, not at, the limit");
         assert_eq!(MAX_REQUEST_BYTES, 32 * 1024 * 1024);
         assert!(api.contains(&format!("CHAT_TOO_LARGE = \"{REQUEST_TOO_LARGE}\"")));
     }
