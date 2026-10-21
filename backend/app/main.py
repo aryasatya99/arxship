@@ -101,6 +101,67 @@ class ChatBodyLimit:
         await self.app(scope, replay, send)
 
 
+class PublicBodyLimit:
+    """Public API body limits (64 KiB JSON, 32 MiB file PUT) as HTTP 400
+    "Request is too large", before authentication or parsing. Like
+    ChatBodyLimit, the body is read up to the limit whether or not
+    Content-Length is sent, so a chunked body cannot bypass it."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        method = scope.get("method", "")
+        if not path.startswith("/api/v1") or method not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        limit = MAX_PUBLIC_FILE_BYTES if method == "PUT" and path.endswith("/content") else MAX_PUBLIC_JSON_BYTES
+
+        async def too_large():
+            request_id = current_request_id()
+            response = JSONResponse(
+                status_code=400,
+                content={"error": {"code": "invalid_request", "message": "Request is too large", "request_id": request_id}},
+                headers={"X-Request-Id": request_id},
+            )
+            await response(scope, receive, send)
+
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = limit + 1
+                if declared > limit:
+                    await too_large()
+                    return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > limit:
+                await too_large()
+                return
+            if not message.get("more_body", False):
+                break
+
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
 app = FastAPI(
     title="ARXSHIP API",
     version="1",
@@ -126,6 +187,7 @@ app = FastAPI(
 )
 
 app.add_middleware(ChatBodyLimit, limit_bytes=MAX_CHAT_BODY_BYTES)
+app.add_middleware(PublicBodyLimit)
 
 app.add_middleware(
     CORSMiddleware,
@@ -151,28 +213,6 @@ app.state.storage_providers = registry_for(app.state.remote_blob_root)
 async def assign_request_id(request: Request, call_next):
     request_id = "req_" + secrets.token_hex(8)
     token = set_request_id(request_id)
-    if request.url.path.startswith("/api/v1") and request.method in {"POST", "PUT", "PATCH"}:
-        raw_length = request.headers.get("content-length")
-        uploading = request.method == "PUT" and request.url.path.endswith("/content")
-        limit = MAX_PUBLIC_FILE_BYTES if uploading else MAX_PUBLIC_JSON_BYTES
-        if raw_length is not None:
-            try:
-                declared = int(raw_length)
-            except ValueError:
-                declared = limit + 1
-            if declared > limit:
-                reset_request_id(token)
-                return JSONResponse(
-                    status_code=400,
-                    content={
-                        "error": {
-                            "code": "invalid_request",
-                            "message": "Request is too large",
-                            "request_id": request_id,
-                        }
-                    },
-                    headers={"X-Request-Id": request_id},
-                )
     response = await call_next(request)
     response.headers["X-Request-Id"] = request_id
     reset_request_id(token)
