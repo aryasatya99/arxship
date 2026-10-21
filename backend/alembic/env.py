@@ -16,7 +16,13 @@ if config.config_file_name is not None:
 
 # add your model's MetaData object here
 # for 'autogenerate' support
-from app.db.database import Base
+from app.db.database import Base, env_setting
+
+# Migrations run as the schema owner. The runtime role cannot change tables.
+config.set_main_option(
+    "sqlalchemy.url",
+    env_setting("MIGRATION_DATABASE_URL").replace("%", "%%"),
+)
 from app.models import User
 
 target_metadata = Base.metadata

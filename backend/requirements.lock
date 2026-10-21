@@ -1,0 +1,54 @@
+# ARXSHIP backend: locked versions.
+#
+# Origin: `pip freeze --exclude pip` of the existing backend/.venv
+# (Python 3.14.8, macOS arm64), taken 2026-10-20. These are the versions
+# observed in that working environment. They are NOT the output of an
+# independent dependency resolver.
+#
+# Limits:
+# - Not shown to work with PostgreSQL/pgvector: the database-backed backend
+#   tests could not run when this file was made.
+# - No package hashes (--hash). Download integrity relies on HTTPS to PyPI.
+# - Not portable: psycopg-binary, pydantic_core, SQLAlchemy, MarkupSafe,
+#   lxml, cffi and argon2-cffi-bindings ship platform-specific wheels. Other
+#   platforms or Python versions may resolve differently or fail.
+# - pip itself is deliberately excluded.
+#
+# Install into a fresh virtual environment, exactly as listed:
+#   python3.14 -m venv .venv
+#   .venv/bin/python -m pip install --no-deps -r requirements.lock
+#   .venv/bin/python -m pip check
+# Direct dependencies and their ranges: requirements.in.
+
+alembic==1.20.0
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+argon2-cffi==25.1.0
+argon2-cffi-bindings==26.1.0
+certifi==2026.7.22
+cffi==2.1.1
+click==8.5.0
+fastapi==0.142.2
+h11==0.16.0
+httpcore==1.0.9
+httpx==0.28.1
+idna==3.20
+lxml==6.1.3
+Mako==1.4.3
+MarkupSafe==3.0.3
+opentelemetry-api==1.45.0
+pgvector==0.5.0
+psycopg==3.3.6
+psycopg-binary==3.3.6
+pycparser==3.0
+pydantic==2.13.5
+pydantic_core==2.46.5
+pypdf==6.19.0
+python-docx==1.2.0
+python-multipart==0.0.32
+SQLAlchemy==2.1.2
+starlette==1.7.0
+typing-inspection==0.4.4
+typing_extensions==4.16.0
+uvicorn==0.54.0

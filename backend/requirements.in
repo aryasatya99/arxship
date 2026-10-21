@@ -1,0 +1,40 @@
+# ARXSHIP backend: direct dependencies.
+#
+# Hand-maintained. Lists only packages the backend itself needs. Exact
+# versions live in requirements.lock; install from the lock, not from this
+# file.
+#
+# Python: the code needs 3.11 or newer (asyncio.timeout in
+# app/services/embedding_service.py; SQLAlchemy 2.1 also requires 3.11).
+# Only Python 3.14.8 on macOS arm64 has been used with these packages.
+#
+# Ranges: the lower bound is the version observed in the working
+# backend/.venv (the one listed in README for the packages it names).
+# The upper bound stops before the next release line that may break the API:
+# the next minor for 0.x packages, the next major otherwise. Versions inside
+# these ranges other than the locked ones have NOT been tested.
+#
+# Optional cloud AI provider SDKs (anthropic, openai, google-genai) are not
+# listed here; app/services/ai_providers imports them only when present.
+
+# Web framework and server
+fastapi>=0.142.2,<0.143          # app/main.py, app/routes/*
+uvicorn>=0.54.0,<0.55            # server: python -m uvicorn app.main:app
+pydantic>=2.13.5,<3              # request models; code needs v2 (ConfigDict)
+python-multipart>=0.0.32,<0.1    # required by FastAPI for Form/File in app/routes/documents.py
+
+# Database and migrations
+sqlalchemy>=2.1.2,<3             # app/db, app/models (2.0-style ORM), alembic
+alembic>=1.20.0,<2               # backend/alembic
+psycopg[binary]>=3.3.6,<4        # driver for postgresql+psycopg:// URLs (not imported directly)
+pgvector>=0.5.0,<0.6             # Vector column in app/models/document_chunk.py
+
+# HTTP client (Ollama) and test client transport
+httpx>=0.28.1,<0.29              # app/services/embedding_service.py, ai_providers/ollama.py
+
+# Remote Drive / public API accounts
+argon2-cffi>=25.1.0,<26          # app/services/remote_drive.py
+
+# Document parsing for /documents/upload
+pypdf>=6.19.0,<7                 # app/services/file_parser.py
+python-docx>=1.2.0,<2            # app/services/file_parser.py (import docx)

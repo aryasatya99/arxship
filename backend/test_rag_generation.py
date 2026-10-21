@@ -1,35 +1,33 @@
+"""Scoped generation end to end with local Ollama (no cloud provider)."""
+
 import asyncio
 
 from app.db.database import SessionLocal
+from app.services.rag_scope import AskContext
 from app.services.rag_service import answer_with_rag
+from rag_fixture import RUN, cleanup, index, user
 
 
-async def main():
-    db = SessionLocal()
-
+def main():
+    owner = user("generation")
     try:
-        query = "Teknologi database apa yang digunakan VFS AI?"
-
-        result = await answer_with_rag(
-            db=db,
-            user_id=1,
-            query=query,
-            limit=3,
-        )
-
-        print("\nQUESTION:")
-        print(query)
-
-        print("\nANSWER:")
-        print(result["answer"])
-
-        print("\nSOURCES:")
-        for source in result["sources"]:
-            print(source)
-
+        asyncio.run(index(owner, "Projects/brief.txt", f"The Alpha Reference is AR-{RUN}."))
+        db = SessionLocal()
+        try:
+            result = asyncio.run(answer_with_rag(
+                db, owner, "What is the Alpha Reference?",
+                context=AskContext(scope="file", location="drive", relative_path="Projects/brief.txt"),
+                allowed={("drive", "Projects/brief.txt")},
+            ))
+        finally:
+            db.close()
+        assert [source["relative_path"] for source in result["sources"]] == ["Projects/brief.txt"]
+        print("ANSWER:", result["answer"])
+        print("ok scoped generation used only the scoped source")
     finally:
-        db.close()
+        cleanup()
+    print("1 passed")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

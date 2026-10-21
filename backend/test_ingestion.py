@@ -1,40 +1,35 @@
+"""Every indexed chunk passes the one redaction boundary (chunk_text)."""
+
 import asyncio
 
-from app.db.database import SessionLocal
-from app.services.document_service import ingest_document
+from app.services.document_service import chunk_text
+from rag_fixture import RUN, chunks, cleanup, index, user
+
+SECRET_TEXT = (
+    f"INGEST{RUN} vendor notes\n"
+    "DATABASE_URL=postgresql+psycopg://vfs:hunter2@127.0.0.1:5432/vfs\n"
+    f"ANTHROPIC_API_KEY=sk-ant-api03-{'Q' * 40}\n"
+    f"session ses_{'ab' * 32}\n"
+)
 
 
-async def main():
-    db = SessionLocal()
+def main():
+    for chunk in chunk_text(SECRET_TEXT * 40, chunk_size=200, overlap=30):
+        assert "hunter2" not in chunk and "QQQQQQQQ" not in chunk and "abababab" not in chunk
+    print("ok chunks are redacted even when a secret spans a chunk boundary")
 
+    owner = user("ingest")
     try:
-        text = """
-VFS AI adalah platform perangkat lunak AI lokal.
-Platform ini membantu pengguna memahami dokumen,
-mencari pengetahuan, melakukan analisis data,
-dan mengotomatisasi workflow.
-
-VFS AI menggunakan FastAPI sebagai backend,
-PostgreSQL sebagai database,
-Redis untuk caching,
-dan Ollama dengan Qwen3 sebagai AI engine.
-"""
-
-        result = await ingest_document(
-            db=db,
-            user_id=1,
-            filename="vfs-ai-test.txt",
-            content_type="text/plain",
-            file_path="test/vfs-ai-test.txt",
-            text=text,
-        )
-
-        print("Ingestion berhasil:")
-        print(result)
-
+        asyncio.run(index(owner, "Vendors/notes.txt", SECRET_TEXT))
+        stored = chunks(owner, "Vendors/notes.txt")
+        assert f"INGEST{RUN}" in stored, "the file was indexed"
+        for secret in ("hunter2", "QQQQQQQQ", "abababab"):
+            assert secret not in stored, secret
+        print("ok indexed rows hold no secrets")
     finally:
-        db.close()
+        cleanup()
+    print("2 passed")
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

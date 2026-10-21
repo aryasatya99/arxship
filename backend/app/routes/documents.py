@@ -1,101 +1,103 @@
-from pathlib import Path
-from uuid import uuid4
+"""Index a document's text for the signed-in principal's own Ask scope.
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+The authenticated ARXSHIP session decides whose index changes; a client
+email or owner field is not accepted. The target is a logical location and
+path, validated like every Ask source; no host path is accepted or kept.
+Text passes the same redaction boundary as every indexed chunk.
+"""
+
+import tempfile
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
-from app.models import User
-from app.services.document_service import ingest_document
+from app.services.arxship_session import Principal, principal_user, require_session
+from app.services.document_service import index_logical_sources
 from app.services.file_parser import extract_text_from_file
+from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
 
-router = APIRouter(prefix="/documents", tags=["documents"])
+router = APIRouter(prefix="/documents", tags=["documents"], include_in_schema=False)
 
-UPLOAD_DIR = Path("storage/uploads")
-UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
+# Extension -> the one content type accepted with it.
 ALLOWED_TYPES = {
-    "text/plain",
-    "application/pdf",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".txt": "text/plain",
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+
+UNSUPPORTED = "Use a TXT, PDF, or DOCX file."
+
+
+async def _read_limited(file: UploadFile) -> bytes:
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="The file is too large.")
+    return data
 
 
 @router.post("/upload")
 async def upload_document(
-    email: str,
+    location: str = Form(...),
+    relative_path: str = Form(...),
     file: UploadFile = File(...),
+    principal: Principal = Depends(require_session),
     db: Session = Depends(get_db),
 ):
-    if file.content_type not in ALLOWED_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail="File type tidak didukung. Gunakan TXT, PDF, atau DOCX.",
-        )
+    try:
+        context = normalize_context("file", location, relative_path)
+    except ScopeError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
-    user = (
-        db.query(User)
-        .filter(User.email == email)
-        .first()
-    )
+    name = context.relative_path.rsplit("/", 1)[-1]
+    extension = Path(name).suffix.lower()
+    if ALLOWED_TYPES.get(extension) != (file.content_type or ""):
+        raise HTTPException(status_code=400, detail=UNSUPPORTED)
 
-    if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found",
-        )
+    content = await _read_limited(file)
 
-    extension = Path(file.filename or "").suffix.lower()
+    # Parsed from a private temporary file that is always removed: uploaded
+    # bytes are never kept on the server.
+    with tempfile.TemporaryDirectory(prefix="arxship-upload-") as scratch:
+        temporary = Path(scratch) / f"upload{extension}"
+        temporary.write_bytes(content)
+        try:
+            text = extract_text_from_file(str(temporary), ALLOWED_TYPES[extension])
+        except Exception as error:
+            raise HTTPException(status_code=400, detail="The file could not be read.") from error
 
-    if not extension:
-        raise HTTPException(
-            status_code=400,
-            detail="File tidak memiliki extension.",
-        )
-
-    stored_filename = f"{uuid4().hex}{extension}"
-    file_path = UPLOAD_DIR / stored_filename
-
-    content = await file.read()
-    file_path.write_bytes(content)
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="No readable text was found in the file.")
 
     try:
-        text = extract_text_from_file(
-            str(file_path),
-            file.content_type or "",
+        source = validate_source(
+            LogicalSource(
+                location=context.location,
+                relative_path=context.relative_path,
+                filename=name,
+                file_type=extension.lstrip("."),
+                source_type="extracted_text" if extension != ".txt" else "plain_text",
+                text=text,
+            ),
+            context,
         )
-
-        if not text.strip():
-            file_path.unlink(missing_ok=True)
-
-            raise HTTPException(
-                status_code=400,
-                detail="Tidak ditemukan text yang bisa dibaca dari file.",
-            )
-
-        result = await ingest_document(
-            db=db,
-            user_id=user.id,
-            filename=file.filename or stored_filename,
-            content_type=file.content_type or "application/octet-stream",
-            file_path=str(file_path),
-            text=text,
-        )
-
-        return {
-            "status": "success",
-            "message": "Document berhasil diproses.",
-            **result,
-        }
-
+        user = principal_user(db, principal)
+        indexed = await index_logical_sources(db=db, user_id=user.id, context=context, sources=[source])
+    except ScopeError as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except HTTPException:
         raise
-
-    except Exception as e:
-        file_path.unlink(missing_ok=True)
+    except Exception as error:
         db.rollback()
+        raise HTTPException(status_code=500, detail="The document could not be indexed.") from error
 
-        raise HTTPException(
-            status_code=500,
-            detail=str(e),
-        )
+    return {
+        "status": "indexed",
+        "location": context.location,
+        "relative_path": context.relative_path,
+        "indexed": indexed,
+    }

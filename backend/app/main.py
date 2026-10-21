@@ -1,14 +1,130 @@
-from fastapi import Depends, FastAPI, HTTPException
+import secrets
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.db.database import get_db
+from app.db.database import get_db, optional_env_setting
 from app.routes.documents import router as documents_router
-from app.services.chat_service import process_chat
+from app.routes.public_api import public_error_response, router as public_api_router
+from app.routes.remote_drive import remote_error_response, router as remote_drive_router
+from app.services.remote_drive import RemoteError, current_request_id, reset_request_id, set_request_id
+from app.services.storage_provider import registry_for
+from app.services.action_proposal import build_action_prompt, complete_action_prompt
+from app.services.ai_providers import ProviderError, get_provider, provider_statuses
+from app.services.arxship_session import Principal, principal_user, require_session
+from app.services.document_service import index_sources, take_snapshot
+from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
+from app.services.ai_providers.base import ProviderUnavailable
+from app.services.embedding_service import SEARCH_UNAVAILABLE
 from app.services.rag_service import answer_with_rag
 
-app = FastAPI(title="ARXSHIP API")
+MAX_PUBLIC_JSON_BYTES = 64 * 1024
+MAX_PUBLIC_FILE_BYTES = 32 * 1024 * 1024
+
+
+def _chat_body_limit() -> int:
+    """Ask request bodies (V0.6.2 M1). 32 MiB by default, as for file
+    bodies: about 60 sources at the desktop app's 512 KiB per-source cap
+    (each is about 519 KiB as JSON). ARXSHIP_CHAT_MAX_BODY_BYTES overrides
+    it; a malformed or non-positive value keeps the default."""
+
+    try:
+        value = int(optional_env_setting("ARXSHIP_CHAT_MAX_BODY_BYTES"))
+    except ValueError:
+        return MAX_PUBLIC_FILE_BYTES
+    return value if value > 0 else MAX_PUBLIC_FILE_BYTES
+
+
+MAX_CHAT_BODY_BYTES = _chat_body_limit()
+CHAT_TOO_LARGE = "The request is too large. Ask about a smaller folder or a single file."
+STILL_INDEXING = (
+    "ARXSHIP is still indexing these documents and has not answered yet. "
+    "Ask again to continue."
+)
+NOT_INDEXED = "ARXSHIP could not index these documents, so it has not answered."
+
+
+class ChatBodyLimit:
+    """Refuse an Ask body over the limit with HTTP 413 before the route runs:
+    before parsing, authentication, indexing, or any model call. The body is
+    read up to the limit whether or not Content-Length is sent, then handed
+    on unchanged."""
+
+    def __init__(self, app, limit_bytes: int):
+        self.app = app
+        self.limit = limit_bytes
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "") if scope["type"] == "http" else ""
+        if path != "/chat" and not path.startswith("/chat/"):
+            await self.app(scope, receive, send)
+            return
+
+        too_large = JSONResponse(status_code=413, content={"detail": CHAT_TOO_LARGE})
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    declared = int(value)
+                except ValueError:
+                    declared = self.limit + 1
+                if declared > self.limit:
+                    await too_large(scope, receive, send)
+                    return
+
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > self.limit:
+                await too_large(scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        delivered = False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+app = FastAPI(
+    title="ARXSHIP API",
+    version="1",
+    description=(
+        "Public contract: /api/v1. "
+        "Authenticate with the bearer session from POST /api/v1/auth/login. "
+        "A user id, principal id, or drive owner field is not authority. "
+        "Mutations require Idempotency-Key (op_ plus 32 hex characters) and the current drive generation. "
+        "The same user, key, and body return the original result. A different body is HTTP 409. "
+        "A stale drive generation or file version is HTTP 409 and does not change the Drive. "
+        "The conflict names both revisions and does not choose a winner. "
+        "GET /api/v1/drives/{drive_id}/changes lists applied mutations and does not return file bytes. "
+        "X-Arxship-Actor: agent is rejected. "
+        "Listings use an opaque cursor. The default page size is 50 and the maximum is 100. "
+        "JSON bodies are limited to 64 KiB. File bodies are limited to 32 MiB. Logical paths are limited to 1024 characters. "
+        "Rate limiting is 120 requests per minute per session and applies inside this process. "
+        "Webhook delivery is not part of v1. "
+        "Ask ARXSHIP and retrieval internals are not part of this contract. "
+        "Object storage is chosen by the server. A client cannot choose a bucket, endpoint, credential, or object key. "
+        "A content read without Range is HTTP 200. Range: bytes=start-end is HTTP 206, and an unsatisfiable range is HTTP 416. "
+        "One range is at most 1 MiB."
+    ),
+)
+
+app.add_middleware(ChatBodyLimit, limit_bytes=MAX_CHAT_BODY_BYTES)
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,19 +136,98 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-Id"],
 )
 
 app.include_router(documents_router)
+app.include_router(remote_drive_router)
+app.include_router(public_api_router)
+app.state.remote_blob_root = Path(__file__).resolve().parents[1] / "var" / "remote-blobs"
+app.state.storage_providers = registry_for(app.state.remote_blob_root)
+
+
+@app.middleware("http")
+async def assign_request_id(request: Request, call_next):
+    request_id = "req_" + secrets.token_hex(8)
+    token = set_request_id(request_id)
+    if request.url.path.startswith("/api/v1") and request.method in {"POST", "PUT", "PATCH"}:
+        raw_length = request.headers.get("content-length")
+        uploading = request.method == "PUT" and request.url.path.endswith("/content")
+        limit = MAX_PUBLIC_FILE_BYTES if uploading else MAX_PUBLIC_JSON_BYTES
+        if raw_length is not None:
+            try:
+                declared = int(raw_length)
+            except ValueError:
+                declared = limit + 1
+            if declared > limit:
+                reset_request_id(token)
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Request is too large",
+                            "request_id": request_id,
+                        }
+                    },
+                    headers={"X-Request-Id": request_id},
+                )
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = request_id
+    reset_request_id(token)
+    return response
+
+
+@app.exception_handler(RemoteError)
+async def handle_remote_error(request: Request, error: RemoteError):
+    if request.url.path.startswith("/api/v1"):
+        return public_error_response(error)
+    return remote_error_response(error)
+
+
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request: Request, _error: RequestValidationError):
+    if request.url.path.startswith("/api/v1"):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "code": "invalid_request",
+                    "message": "Request is invalid",
+                    "request_id": current_request_id(),
+                }
+            },
+        )
+    return JSONResponse(status_code=422, content={"detail": "Request is invalid"})
+
+
+class LogicalSourceRequest(BaseModel):
+    location: str
+    relative_path: str
+    filename: str
+    file_type: str
+    source_type: str
+    text: str
+
+
+class AskContextRequest(BaseModel):
+    scope: str
+    location: str
+    relative_path: str = ""
 
 
 class ChatRequest(BaseModel):
-    email: str
+    # Identity comes from the ARXSHIP session (Authorization: Bearer), never
+    # from the body. A legacy `email` field is ignored, not trusted.
     prompt: str
     conversation_id: int | None = None
     use_rag: bool = False
+    provider: str | None = None
+    context: AskContextRequest | None = None
+    sources: list[LogicalSourceRequest] = Field(default_factory=list)
 
 
-@app.get("/")
+@app.get("/", include_in_schema=False)
 def root():
     return {
         "service": "ARXSHIP",
@@ -41,60 +236,168 @@ def root():
     }
 
 
-@app.post("/chat")
+class ActionProposalRequest(BaseModel):
+    prompt: str
+    action_type: str
+    resource_id: str
+    expected_version: str = ""
+    provider: str | None = None
+    sources: list[str] = Field(default_factory=list)
+
+
+@app.get("/ai/providers", include_in_schema=False)
+async def ai_providers():
+    """Which providers Ask may use. Status only: never keys or error text."""
+
+    return {"providers": await provider_statuses()}
+
+
+@app.post("/chat/action-proposal", include_in_schema=False)
+async def action_proposal(
+    request: ActionProposalRequest,
+    _principal: Principal = Depends(require_session),
+):
+    """Return raw model text. This route does not write files or records."""
+
+    try:
+        prompt = build_action_prompt(
+            request.prompt,
+            request.action_type,
+            request.resource_id,
+            request.expected_version,
+            request.sources,
+        )
+        provider = get_provider(request.provider)
+        model_output = await complete_action_prompt(prompt, provider)
+    except ScopeError as failure:
+        raise HTTPException(status_code=400, detail=str(failure)) from failure
+    except ProviderError as failure:
+        raise HTTPException(status_code=503, detail=str(failure)) from failure
+    except Exception as failure:
+        raise HTTPException(status_code=503, detail="The model did not return a proposal") from failure
+
+    return {"model_output": model_output}
+
+
+@app.post("/chat", include_in_schema=False)
 async def chat(
     request: ChatRequest,
+    principal: Principal = Depends(require_session),
     db: Session = Depends(get_db),
 ):
     try:
-        if request.use_rag:
-            user = (
-                db.query(__import__("app.models", fromlist=["User"]).User)
-                .filter(
-                    __import__("app.models", fromlist=["User"]).User.email
-                    == request.email
-                )
-                .first()
+        # Ask always names a context. Requests without one (whole-index RAG
+        # or email-keyed conversation history) cannot be scoped: refuse them.
+        if request.context is None:
+            raise ScopeError("Ask ARXSHIP requires a context")
+
+        provider = get_provider(request.provider)
+        context = normalize_context(
+            request.context.scope,
+            request.context.location,
+            request.context.relative_path,
+        )
+        sources = [
+            validate_source(
+                LogicalSource(
+                    location=source.location,
+                    relative_path=source.relative_path,
+                    filename=source.filename,
+                    file_type=source.file_type,
+                    source_type=source.source_type,
+                    text=source.text,
+                ),
+                context,
             )
+            for source in request.sources
+        ]
+        user = principal_user(db, principal)
 
-            if not user:
-                raise HTTPException(
-                    status_code=404,
-                    detail="User not found",
-                )
+        # Bounded, per-document indexing (V0.6.2 M1): what is not finished
+        # within this request's limits stays pending for the next one. One
+        # configuration snapshot (M2a-2) serves indexing and retrieval.
+        snapshot = await take_snapshot()
+        report = await index_sources(
+            db=db,
+            user_id=user.id,
+            context=context,
+            sources=sources,
+            snapshot=snapshot,
+        )
 
-            result = await answer_with_rag(
-                db=db,
-                user_id=user.id,
-                query=request.prompt,
-                limit=3,
-            )
+        # The context firewall: retrieval may return only the documents
+        # ARXSHIP authorized and sent for this request, never other indexed
+        # rows, and of those only the ones whose published index is the
+        # text sent now. A pending or failed document's older index is kept
+        # but never retrieved.
+        current = report.current_digests()
+        indexing = report.summary()
 
+        if not current and not indexing["complete"]:
+            for document in report.documents:
+                if document.code in {"embedding_unavailable", "embedding_unsupported", "embedding_model_missing"}:
+                    # HTTP 503 as before M1, with the embedder's own fixed
+                    # message: down, needs an update, or needs its model.
+                    if isinstance(document.error, ProviderUnavailable):
+                        raise document.error
+                    raise ProviderUnavailable(SEARCH_UNAVAILABLE)
             return {
                 "user_id": user.id,
-                "response": result["answer"],
-                "sources": result["sources"],
+                "response": STILL_INDEXING if indexing["pending"] else NOT_INDEXED,
+                "sources": [],
+                "scope": context.scope,
+                "location": context.location,
+                "relative_path": context.relative_path,
+                "indexing": indexing,
             }
 
-        return await process_chat(
+        result = await answer_with_rag(
             db=db,
-            email=request.email,
-            prompt=request.prompt,
-            conversation_id=request.conversation_id,
+            user_id=user.id,
+            query=request.prompt,
+            limit=5,
+            context=context,
+            provider=provider,
+            allowed=set(current),
+            digests=current,
+            fingerprint=snapshot.fingerprint,
+            verified_digest=snapshot.digest,
         )
 
-    except ValueError as e:
+        return {
+            "user_id": user.id,
+            "response": result["answer"],
+            "sources": result["sources"],
+            "scope": context.scope,
+            "location": context.location,
+            "relative_path": context.relative_path,
+            "indexing": indexing,
+        }
+
+    except ScopeError as error:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail=str(error),
+        )
+
+    except ValueError as error:
         raise HTTPException(
             status_code=404,
-            detail=str(e),
-        )
+            detail="Ask request could not be completed.",
+        ) from error
+
+    except ProviderError as error:
+        db.rollback()
+        raise HTTPException(status_code=503, detail=str(error)) from error
 
     except HTTPException:
         raise
 
-    except Exception as e:
+    except Exception as error:
+        # Internal details (SQL, paths, provider responses) stay on the server.
         db.rollback()
         raise HTTPException(
             status_code=500,
-            detail=str(e),
-        )
+            detail="ARXSHIP AI request failed.",
+        ) from error
