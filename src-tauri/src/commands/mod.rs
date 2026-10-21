@@ -1,7 +1,38 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 use tauri_plugin_dialog::DialogExt;
 
 use crate::drive::DriveService;
-use crate::storage::{FileSystemItem, StorageError, TrashItem};
+use crate::native_session;
+use crate::storage::{
+    AccountCreated, AgentActionInfo, AgentInfo, AutomationInfo, AutomationState,
+    DriveWorkspace, DriveWorkspaceContext, FileSystemItem, FileVersion, ForkInfo, ForkRead,
+    LogicalChangeEvent, MergeResult, RagSource, RestoreOutcome, StorageError, TrashItem,
+    TriggerOutcome, VersionStatus, WorkspaceActivity, WorkspaceInfo, WorkspacePermission,
+    WorkspaceReview,
+};
+
+/// Paths from the latest native Finder drop. The webview never supplies them.
+pub struct PendingNativeDrop {
+    paths: Mutex<Vec<PathBuf>>,
+}
+
+impl PendingNativeDrop {
+    pub fn new() -> Self {
+        Self {
+            paths: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn store(&self, paths: Vec<PathBuf>) {
+        *self.paths.lock().expect("native drop lock") = paths;
+    }
+
+    pub fn take(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.paths.lock().expect("native drop lock"))
+    }
+}
 
 // Tauri command layer. Logical relative paths cross this boundary.
 // Rust resolves and confines real filesystem paths.
@@ -13,7 +44,9 @@ pub fn initialize_vault() -> Result<String, StorageError> {
 
 #[tauri::command]
 pub fn list_documents() -> Result<Vec<String>, StorageError> {
-    DriveService::local()?.list_documents()
+    authorized(|token| {
+        finder::list_documents(&DriveService::local()?, token)
+    })
 }
 
 #[tauri::command]
@@ -21,7 +54,461 @@ pub fn list_directory(
     location: String,
     relative_path: String,
 ) -> Result<Vec<FileSystemItem>, StorageError> {
-    DriveService::local()?.list_directory(&location, &relative_path)
+    let drive = DriveService::local()?;
+    if native_session::ACTIVE.is_active() {
+        authorized(|token| finder::list_directory(&drive, token, &location, &relative_path))
+    } else {
+        // Signed out: only the approved This Mac exception can answer.
+        finder::list_directory(&drive, "", &location, &relative_path)
+    }
+}
+
+/// Every state-changing Finder command runs only for a signed-in principal.
+/// Rust checks the session on each call; the webview is not the boundary.
+/// Finder reads of private file information need a session too (Partial
+/// Finder Lock, V0.6.1.2 phases 3–4; see `finder::private_read`): listings,
+/// metadata, search, tags, Trash, opening, Ask sources, and version history. Accounts on
+/// this Mac share one Drive: a session says someone is signed in, not that
+/// the files are theirs.
+pub(crate) fn signed_in(drive: &DriveService, session_token: &str) -> Result<String, StorageError> {
+    drive.principal_for_session(session_token)
+}
+
+/// The command bodies, taking the Drive so tests can run them on a scratch vault.
+///
+/// Every state-changing Finder command runs through `audited`, which writes
+/// exactly one `drive_mutation` line per attempt to the vault audit log (the
+/// same append-only log as agent and auth events):
+/// - one server-generated operation id per mutation (the client sends none);
+/// - the actor is the session's principal, or `unknown` when refused;
+/// - the line is written after the outcome is known, so `success` is never
+///   claimed for a mutation that did not happen;
+/// - only logical paths, version ids, and tag ids: never file bytes, text,
+///   host paths, or session tokens.
+pub(crate) mod finder {
+    use super::{signed_in, DriveService, FileSystemItem, RagSource, StorageError, TrashItem, VersionStatus};
+    use crate::storage::{FileVersion, RestoreOutcome};
+    use std::path::PathBuf;
+
+    type Fields = Vec<(&'static str, String)>;
+
+    /// JSON-quoted so a path or name cannot forge another field.
+    pub(crate) fn quoted(value: &str) -> String {
+        serde_json::to_string(value).unwrap_or_else(|_| "\"?\"".to_string())
+    }
+
+    fn quoted_list(values: &[String]) -> String {
+        serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    fn operation_id() -> Result<String, StorageError> {
+        let mut bytes = [0u8; 16];
+        getrandom::fill(&mut bytes).map_err(|_| StorageError::io("Failed to start the change"))?;
+        Ok(format!("op_{}", bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>()))
+    }
+
+    fn line(op: &str, actor: &str, mutation: &str, location: &str, result: &str, fields: &[(&'static str, String)]) -> String {
+        let drive = if location == "drive" { "drive" } else { "-" };
+        let mut body = format!(
+            "op={op} actor={actor} drive={drive} location={} mutation={mutation} result={result}",
+            quoted(location)
+        );
+        for (key, value) in fields {
+            body.push(' ');
+            body.push_str(key);
+            body.push('=');
+            body.push_str(value);
+        }
+        body
+    }
+
+    /// Records a refusal when there is no signed-in principal. The actor is
+    /// `unknown`, as for failed sign-ins; nothing changed.
+    pub(crate) fn authorize(
+        drive: &DriveService,
+        token: &str,
+        mutation: &str,
+        location: &str,
+        target: Fields,
+    ) -> Result<String, StorageError> {
+        match signed_in(drive, token) {
+            Ok(principal) => Ok(principal),
+            Err(err) => {
+                if let Ok(op) = operation_id() {
+                    let mut fields = target;
+                    fields.push(("code", err.code.to_string()));
+                    let _ = drive.audit_drive_mutation(&line(&op, "unknown", mutation, location, "denied", &fields));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn audited<T>(
+        drive: &DriveService,
+        token: &str,
+        mutation: &str,
+        location: &str,
+        target: Fields,
+        run: impl FnOnce() -> Result<T, StorageError>,
+        outcome: impl FnOnce(&T) -> Fields,
+    ) -> Result<T, StorageError> {
+        audited_with(drive, token, mutation, location, target, run, outcome, Vec::new)
+    }
+
+    /// `failure` adds what is known after a failed attempt (one line still).
+    #[allow(clippy::too_many_arguments)]
+    fn audited_with<T>(
+        drive: &DriveService,
+        token: &str,
+        mutation: &str,
+        location: &str,
+        target: Fields,
+        run: impl FnOnce() -> Result<T, StorageError>,
+        outcome: impl FnOnce(&T) -> Fields,
+        failure: impl FnOnce() -> Fields,
+    ) -> Result<T, StorageError> {
+        let actor = authorize(drive, token, mutation, location, target.clone())?;
+        // No audit, no mutation: refuse before anything changes.
+        drive.audit_log_available()?;
+        let op = operation_id()?;
+
+        match run() {
+            Ok(value) => {
+                let mut fields = target;
+                fields.extend(outcome(&value));
+                // The change is already on disk. A failed audit write is
+                // reported to the user rather than hidden; nothing is undone.
+                drive.audit_drive_mutation(&line(&op, &actor, mutation, location, "success", &fields))?;
+                Ok(value)
+            }
+            Err(err) => {
+                let mut fields = target;
+                fields.push(("code", err.code.to_string()));
+                fields.extend(failure());
+                let _ = drive.audit_drive_mutation(&line(&op, &actor, mutation, location, "failed", &fields));
+                Err(err)
+            }
+        }
+    }
+
+    pub fn create_folder(drive: &DriveService, token: &str, location: &str, path: &str, name: &str) -> Result<String, StorageError> {
+        audited(
+            drive, token, "create_folder", location,
+            vec![("parent", quoted(path)), ("name", quoted(name))],
+            || drive.create_folder(location, path, name),
+            |created| vec![("path", quoted(created))],
+        )
+    }
+
+    pub fn rename(drive: &DriveService, token: &str, location: &str, path: &str, new_name: &str) -> Result<String, StorageError> {
+        audited(
+            drive, token, "rename", location,
+            vec![("from", quoted(path)), ("name", quoted(new_name))],
+            || drive.rename(location, path, new_name),
+            |renamed| vec![("to", quoted(renamed))],
+        )
+    }
+
+    /// Review → Merge (or Accept) of an Agent Workspace into the Primary
+    /// Drive: one line naming the workspace, its agent, the result, and the
+    /// paths applied or in conflict. No file bytes. A merge with conflicts
+    /// changes nothing and is recorded with `status="conflicts"`.
+    pub fn integrate_workspace(
+        drive: &DriveService,
+        token: &str,
+        mutation: &'static str,
+        workspace_id: &str,
+    ) -> Result<crate::storage::MergeResult, StorageError> {
+        let agent = std::cell::RefCell::new(String::from("-"));
+        let agent_after = || vec![("agent", agent.borrow().clone())];
+        audited_with(
+            drive, token, mutation, "drive",
+            vec![("workspace", quoted(workspace_id))],
+            || {
+                let principal = signed_in(drive, token)?;
+                if let Ok(workspace) = drive.get_workspace(&principal, workspace_id) {
+                    *agent.borrow_mut() = workspace.agent_id;
+                }
+                if mutation == "merge_workspace" {
+                    drive.merge_workspace(&principal, workspace_id)
+                } else {
+                    drive.accept_workspace(&principal, workspace_id)
+                }
+            },
+            |result| {
+                let applied: Vec<String> = result.applied_changes.iter().map(|change| change.path.clone()).collect();
+                let conflicts: Vec<String> = result.conflicts.iter().map(|conflict| conflict.path.clone()).collect();
+                vec![
+                    ("agent", agent.borrow().clone()),
+                    ("status", quoted(&result.status)),
+                    ("applied", quoted_list(&applied)),
+                    ("conflicts", quoted_list(&conflicts)),
+                ]
+            },
+            agent_after,
+        )
+    }
+
+    /// Menu Move and drag & drop are the same command: one move, one line.
+    pub fn move_item(drive: &DriveService, token: &str, location: &str, source: &str, destination: &str) -> Result<String, StorageError> {
+        audited(
+            drive, token, "move", location,
+            vec![("from", quoted(source)), ("into", quoted(destination))],
+            || drive.move_item(location, source, destination),
+            |moved| vec![("to", quoted(moved))],
+        )
+    }
+
+    pub fn delete_to_trash(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<String, StorageError> {
+        audited(
+            drive, token, "trash", location,
+            vec![("path", quoted(path))],
+            || drive.delete_to_trash(location, path),
+            |trash_name| vec![("trash", quoted(trash_name))],
+        )
+    }
+
+    pub fn restore_from_trash(drive: &DriveService, token: &str, trash_name: &str) -> Result<String, StorageError> {
+        // The line names where the item returns to (its original location).
+        let location = drive
+            .list_trash()
+            .ok()
+            .and_then(|items| items.into_iter().find(|item| item.name == trash_name))
+            .map(|item| item.location)
+            .unwrap_or_else(|| "trash".to_string());
+        audited(
+            drive, token, "trash_restore", &location,
+            vec![("trash", quoted(trash_name))],
+            || drive.restore_from_trash(trash_name),
+            |restored| vec![("path", quoted(restored))],
+        )
+    }
+
+    /// A native drop: one import operation for the dropped files.
+    pub fn import_files(drive: &DriveService, token: &str, location: &str, destination: &str, paths: &[PathBuf]) -> Result<Vec<String>, StorageError> {
+        audited(
+            drive, token, "import", location,
+            vec![("into", quoted(destination)), ("files", paths.len().to_string())],
+            || drive.import_dropped_files(location, destination, paths),
+            |imported| vec![("paths", quoted_list(imported))],
+        )
+    }
+
+    /// Files chosen in the picker: one import operation. Each file is copied
+    /// in turn; on a failure the line names the files that did arrive.
+    pub fn import_picked(drive: &DriveService, token: &str, location: &str, destination: &str, sources: &[String]) -> Result<Vec<String>, StorageError> {
+        let imported = std::cell::RefCell::new(Vec::new());
+        audited_with(
+            drive, token, "import", location,
+            vec![("into", quoted(destination)), ("files", sources.len().to_string())],
+            || {
+                for source in sources {
+                    let path = drive.import_file(location, source, destination)?;
+                    imported.borrow_mut().push(path);
+                }
+                Ok(imported.borrow().clone())
+            },
+            |paths| vec![("paths", quoted_list(paths))],
+            // Files copied before the failure stay; the same line names them.
+            || vec![("paths", quoted_list(&imported.borrow()))],
+        )
+    }
+
+    pub fn save_extracted_text(drive: &DriveService, token: &str, location: &str, file_name: &str, text: &str) -> Result<String, StorageError> {
+        // The text itself is never logged, only its size.
+        audited(
+            drive, token, "extracted_text_write", location,
+            vec![("path", quoted(file_name)), ("chars", text.chars().count().to_string())],
+            || drive.save_extracted_text(location, file_name, text),
+            |saved| vec![("sidecar", quoted(saved))],
+        )
+    }
+
+    /// A private Finder read (Partial Finder Lock, phase 3). The session is
+    /// checked first, before the location or path is even parsed, so every
+    /// refusal is the same `unauthorized` "Session is not valid" whether the
+    /// path exists or not. The check finishes (and drops the identity lock)
+    /// before the read starts, so it never nests inside a storage lock.
+    /// Refusals are not audited: reads are frequent and change nothing.
+    fn private_read<T>(
+        drive: &DriveService,
+        token: &str,
+        read: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        signed_in(drive, token)?;
+        read()
+    }
+
+    /// The general places of This Mac, by name only: no sizes, dates, or
+    /// whether a folder exists. All a signed-out window may list.
+    pub(crate) fn this_mac_places() -> Vec<FileSystemItem> {
+        [("ARXSHIP Vault", "ARXSHIP-Vault"), ("Documents", "Documents"), ("Downloads", "Downloads")]
+            .into_iter()
+            .map(|(name, relative_path)| FileSystemItem {
+                name: name.to_string(),
+                relative_path: relative_path.to_string(),
+                kind: "folder".to_string(),
+                size_bytes: 0,
+                extension: String::new(),
+                modified_unix: 0,
+                created_unix: None,
+            })
+            .collect()
+    }
+
+    /// Signed out, only the exact top of This Mac answers, and only with the
+    /// three general names (no file system access). Any other location or
+    /// path, including spellings of the same top, is refused.
+    pub fn list_directory(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<Vec<FileSystemItem>, StorageError> {
+        match signed_in(drive, token) {
+            Ok(_) => drive.list_directory(location, path),
+            Err(_) if location == "this-mac" && path.is_empty() => Ok(this_mac_places()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn list_documents(drive: &DriveService, token: &str) -> Result<Vec<String>, StorageError> {
+        private_read(drive, token, || drive.list_documents())
+    }
+
+    pub fn item_metadata(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<FileSystemItem, StorageError> {
+        private_read(drive, token, || drive.metadata(location, path))
+    }
+
+    pub fn search(drive: &DriveService, token: &str, location: &str, path: &str, query: &str, scope: &str) -> Result<Vec<FileSystemItem>, StorageError> {
+        private_read(drive, token, || drive.search(location, path, query, scope))
+    }
+
+    pub fn item_tags(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<Vec<String>, StorageError> {
+        private_read(drive, token, || drive.item_tags(location, path))
+    }
+
+    pub fn drive_tag_map(drive: &DriveService, token: &str) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {
+        private_read(drive, token, || drive.drive_tag_map())
+    }
+
+    pub fn tagged_drive_items(drive: &DriveService, token: &str, tag: &str) -> Result<Vec<FileSystemItem>, StorageError> {
+        private_read(drive, token, || drive.tagged_drive_items(tag))
+    }
+
+    pub fn list_trash(drive: &DriveService, token: &str) -> Result<Vec<TrashItem>, StorageError> {
+        private_read(drive, token, || drive.list_trash())
+    }
+
+    /// Ask's sources (phase 4): file text and extracted text. Refused before
+    /// the scope, location, or path is looked at.
+    pub fn collect_rag_sources(drive: &DriveService, token: &str, location: &str, path: &str, scope: &str) -> Result<Vec<RagSource>, StorageError> {
+        private_read(drive, token, || drive.collect_rag_sources(location, path, scope))
+    }
+
+    /// Version history (phase 4): ids, hashes, sizes, and times. Refused
+    /// alike whether the file or its history exists.
+    pub fn list_versions(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<Vec<FileVersion>, StorageError> {
+        private_read(drive, token, || drive.list_versions(location, path))
+    }
+
+    /// Historical bytes (phase 4). Refused alike for any version id.
+    pub fn read_version(drive: &DriveService, token: &str, location: &str, path: &str, version_id: &str) -> Result<Vec<u8>, StorageError> {
+        private_read(drive, token, || drive.read_version(location, path, version_id))
+    }
+
+    /// The live file against its newest version (phase 4). The session is
+    /// checked, and the identity lock released, before the Drive takes the
+    /// primary storage lock, so the two locks are never held together here.
+    pub fn version_status(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<VersionStatus, StorageError> {
+        private_read(drive, token, || drive.version_status(location, path))
+    }
+
+    /// Refused before the item is resolved or anything is opened. A file
+    /// opens only if it passes the executable-safety policy (phase 5).
+    pub fn open_item(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<crate::drive::OpenResult, StorageError> {
+        private_read(drive, token, || drive.open_item(location, path))
+    }
+
+    /// `open_item` with the launcher passed in, for tests.
+    #[cfg(test)]
+    pub fn open_item_with(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        launch: impl FnOnce(&std::path::Path) -> Result<(), StorageError>,
+    ) -> Result<crate::drive::OpenResult, StorageError> {
+        private_read(drive, token, || drive.open_item_with(location, path, launch))
+    }
+
+    /// Extract a PDF or DOCX without storing anything (the legacy
+    /// `extract_pdf_text` command). Read-only, so not audited, but it reads
+    /// Drive content and needs a session.
+    pub fn preview_document_text(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<String, StorageError> {
+        super::signed_in(drive, token)?;
+        drive.extract_pdf_text(location, path)
+    }
+
+    /// Extract a PDF or DOCX and store its text sidecar (V0.6.1). The
+    /// line names the file, the extractor, and the size; never the text.
+    pub fn extract_document(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<crate::storage::DocumentExtraction, StorageError> {
+        audited(
+            drive, token, "document_extract", location,
+            vec![("path", quoted(path))],
+            || drive.extract_document(location, path),
+            |done| vec![
+                ("sidecar", quoted(&done.saved_path)),
+                ("extractor", quoted(&done.extractor)),
+                ("chars", done.text.chars().count().to_string()),
+                ("truncated", done.truncated.to_string()),
+            ],
+        )
+    }
+
+    pub fn record_version(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<FileVersion, StorageError> {
+        audited(
+            drive, token, "version_record", location,
+            vec![("path", quoted(path))],
+            || drive.record_version(location, path),
+            |version| vec![("version", quoted(&version.id))],
+        )
+    }
+
+    pub fn set_item_tag(drive: &DriveService, token: &str, location: &str, path: &str, tag: &str, enabled: bool) -> Result<Vec<String>, StorageError> {
+        audited(
+            drive, token, if enabled { "tag_add" } else { "tag_remove" }, location,
+            vec![("path", quoted(path)), ("tag", quoted(tag))],
+            || drive.set_item_tag(location, path, tag, enabled),
+            |_| Vec::new(),
+        )
+    }
+
+    /// One restore operation. "Save Current & Restore" also saves the file as
+    /// it was first; that capture is named in the same line (`captured`),
+    /// apart from the requested and resulting versions.
+    pub fn restore_version(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        version_id: &str,
+        expected_current_sha256: &str,
+        capture_current: bool,
+    ) -> Result<RestoreOutcome, StorageError> {
+        audited(
+            drive, token, "version_restore", location,
+            vec![
+                ("path", quoted(path)),
+                ("requested", quoted(version_id)),
+                ("capture_current", capture_current.to_string()),
+            ],
+            || drive.restore_version(location, path, version_id, expected_current_sha256, capture_current),
+            |outcome| {
+                vec![
+                    ("status", quoted(&outcome.status)),
+                    ("captured", outcome.captured.as_ref().map(|v| quoted(&v.id)).unwrap_or_else(|| "-".to_string())),
+                    ("result_version", quoted(&outcome.version.id)),
+                ]
+            },
+        )
+    }
 }
 
 #[tauri::command]
@@ -30,7 +517,9 @@ pub fn create_folder(
     relative_path: String,
     name: String,
 ) -> Result<String, StorageError> {
-    DriveService::local()?.create_folder(&location, &relative_path, &name)
+    authorized(|token| {
+        finder::create_folder(&DriveService::local()?, token, &location, &relative_path, &name)
+    })
 }
 
 #[tauri::command]
@@ -39,7 +528,9 @@ pub fn rename_item(
     relative_path: String,
     new_name: String,
 ) -> Result<String, StorageError> {
-    DriveService::local()?.rename(&location, &relative_path, &new_name)
+    authorized(|token| {
+        finder::rename(&DriveService::local()?, token, &location, &relative_path, &new_name)
+    })
 }
 
 #[tauri::command]
@@ -48,27 +539,64 @@ pub fn move_item(
     source_relative_path: String,
     destination_relative_path: String,
 ) -> Result<String, StorageError> {
-    DriveService::local()?.move_item(&location, &source_relative_path, &destination_relative_path)
+    authorized(|token| {
+        finder::move_item(
+            &DriveService::local()?,
+            token,
+            &location,
+            &source_relative_path,
+            &destination_relative_path,
+        )
+    })
 }
 
 #[tauri::command]
-pub fn delete_item(location: String, relative_path: String) -> Result<String, StorageError> {
-    DriveService::local()?.delete_to_trash(&location, &relative_path)
+pub fn delete_item(
+    location: String,
+    relative_path: String,
+) -> Result<String, StorageError> {
+    authorized(|token| {
+        finder::delete_to_trash(&DriveService::local()?, token, &location, &relative_path)
+    })
 }
 
 #[tauri::command]
 pub fn list_trash() -> Result<Vec<TrashItem>, StorageError> {
-    DriveService::local()?.list_trash()
+    authorized(|token| {
+        finder::list_trash(&DriveService::local()?, token)
+    })
 }
 
 #[tauri::command]
 pub fn restore_item(trash_name: String) -> Result<String, StorageError> {
-    DriveService::local()?.restore_from_trash(&trash_name)
+    authorized(|token| {
+        finder::restore_from_trash(&DriveService::local()?, token, &trash_name)
+    })
 }
 
 #[tauri::command]
-pub fn search_drive(location: String, query: String) -> Result<Vec<FileSystemItem>, StorageError> {
-    DriveService::local()?.search(&location, &query)
+pub fn search_drive(
+    location: String,
+    relative_path: String,
+    query: String,
+    scope: String,
+) -> Result<Vec<FileSystemItem>, StorageError> {
+    authorized(|token| {
+        finder::search(&DriveService::local()?, token, &location, &relative_path, &query, &scope)
+    })
+}
+
+/// Ask's sources: file text, so a session is required (phase 4). Scope
+/// rules are unchanged and still applied by the Drive.
+#[tauri::command]
+pub fn collect_rag_sources(
+    location: String,
+    relative_path: String,
+    scope: String,
+) -> Result<Vec<RagSource>, StorageError> {
+    authorized(|token| {
+        finder::collect_rag_sources(&DriveService::local()?, token, &location, &relative_path, &scope)
+    })
 }
 
 #[tauri::command]
@@ -76,22 +604,51 @@ pub fn get_item_metadata(
     location: String,
     relative_path: String,
 ) -> Result<FileSystemItem, StorageError> {
-    DriveService::local()?.metadata(&location, &relative_path)
+    authorized(|token| {
+        finder::item_metadata(&DriveService::local()?, token, &location, &relative_path)
+    })
 }
 
+/// Opening needs a session (phase 3). What may be opened, and how, is
+/// unchanged: executable handling is a later phase.
 #[tauri::command]
 pub fn open_item(
     location: String,
     relative_path: String,
 ) -> Result<crate::drive::OpenResult, StorageError> {
-    DriveService::local()?.open_item(&location, &relative_path)
+    authorized(|token| {
+        finder::open_item(&DriveService::local()?, token, &location, &relative_path)
+    })
 }
 
 /// Picks files with the native dialog in this process, then copies them
 /// into the Drive. The webview never supplies a source path.
 #[tauri::command]
 pub async fn import_document(app: tauri::AppHandle) -> Result<Vec<String>, StorageError> {
-    import_picked_files(app, "drive", "").await
+    let token = native_session::ACTIVE.token()?;
+    let result = import_picked_files(app, &token, "drive", "").await;
+    after_session_use(&token, result)
+}
+
+/// Import the files from the most recent native drop. Source paths stay in Rust.
+#[tauri::command]
+pub fn import_native_drop(
+    drop_state: tauri::State<PendingNativeDrop>,
+    location: String,
+    destination_relative_path: String,
+) -> Result<Vec<String>, StorageError> {
+    // Taken first, before the session check, so a refused drop is
+    // discarded and never replayed later.
+    let paths = drop_state.take();
+    authorized(|token| {
+        finder::import_files(
+            &DriveService::local()?,
+            token,
+            &location,
+            &destination_relative_path,
+            &paths,
+        )
+    })
 }
 
 #[tauri::command]
@@ -100,12 +657,35 @@ pub async fn import_document_to_folder(
     location: String,
     destination_relative_path: String,
 ) -> Result<Vec<String>, StorageError> {
-    import_picked_files(app, &location, &destination_relative_path).await
+    let token = native_session::ACTIVE.token()?;
+    let result = import_picked_files(app, &token, &location, &destination_relative_path).await;
+    after_session_use(&token, result)
 }
 
+/// Legacy preview: extract a PDF or DOCX without storing it. No longer used
+/// by the app's own UI (which calls `extract_document_text`); kept so older
+/// callers keep working, but it now requires a session like every other
+/// command that reads Drive content.
 #[tauri::command]
-pub fn extract_pdf_text(location: String, file_name: String) -> Result<String, StorageError> {
-    DriveService::local()?.extract_pdf_text(&location, &file_name)
+pub fn extract_pdf_text(
+    location: String,
+    file_name: String,
+) -> Result<String, StorageError> {
+    authorized(|token| {
+        finder::preview_document_text(&DriveService::local()?, token, &location, &file_name)
+    })
+}
+
+/// Extract a PDF or DOCX in Rust and store its sidecar. Requires a session;
+/// the text never comes from the caller.
+#[tauri::command]
+pub fn extract_document_text(
+    location: String,
+    relative_path: String,
+) -> Result<crate::storage::DocumentExtraction, StorageError> {
+    authorized(|token| {
+        finder::extract_document(&DriveService::local()?, token, &location, &relative_path)
+    })
 }
 
 #[tauri::command]
@@ -114,15 +694,26 @@ pub fn save_extracted_text(
     file_name: String,
     text: String,
 ) -> Result<String, StorageError> {
-    DriveService::local()?.save_extracted_text(&location, &file_name, &text)
+    authorized(|token| {
+        finder::save_extracted_text(&DriveService::local()?, token, &location, &file_name, &text)
+    })
 }
 
 async fn import_picked_files(
     app: tauri::AppHandle,
+    session_token: &str,
     location: &str,
     destination_relative_path: &str,
 ) -> Result<Vec<String>, StorageError> {
     let drive = DriveService::local()?;
+    // Refuse (and record the refusal) before the file picker opens.
+    finder::authorize(
+        &drive,
+        session_token,
+        "import",
+        location,
+        vec![("into", finder::quoted(destination_relative_path))],
+    )?;
 
     if matches!(location, "recents" | "trash") {
         return Err(StorageError::unsupported(
@@ -149,7 +740,7 @@ async fn import_picked_files(
         return Ok(Vec::new());
     };
 
-    let mut imported = Vec::new();
+    let mut sources = Vec::new();
 
     for file in picked {
         let path = file
@@ -158,9 +749,2218 @@ async fn import_picked_files(
         let source = path
             .to_str()
             .ok_or_else(|| StorageError::invalid_path("Selected path is not valid Unicode"))?;
-
-        imported.push(drive.import_file(location, source, destination_relative_path)?);
+        sources.push(source.to_string());
     }
 
-    Ok(imported)
+    // The session is checked again: it may have ended while the picker was open.
+    finder::import_picked(&drive, session_token, location, destination_relative_path, &sources)
+}
+
+#[tauri::command]
+pub fn record_file_version(
+    location: String,
+    relative_path: String,
+) -> Result<FileVersion, StorageError> {
+    authorized(|token| {
+        finder::record_version(&DriveService::local()?, token, &location, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn list_file_versions(
+    location: String,
+    relative_path: String,
+) -> Result<Vec<FileVersion>, StorageError> {
+    authorized(|token| {
+        finder::list_versions(&DriveService::local()?, token, &location, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn read_file_version(
+    location: String,
+    relative_path: String,
+    version_id: String,
+) -> Result<Vec<u8>, StorageError> {
+    authorized(|token| {
+        finder::read_version(&DriveService::local()?, token, &location, &relative_path, &version_id)
+    })
+}
+
+#[tauri::command]
+pub fn item_tags(
+    location: String,
+    relative_path: String,
+) -> Result<Vec<String>, StorageError> {
+    authorized(|token| {
+        finder::item_tags(&DriveService::local()?, token, &location, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn set_item_tag(
+    location: String,
+    relative_path: String,
+    tag: String,
+    enabled: bool,
+) -> Result<Vec<String>, StorageError> {
+    authorized(|token| {
+        finder::set_item_tag(&DriveService::local()?, token, &location, &relative_path, &tag, enabled)
+    })
+}
+
+#[tauri::command]
+pub fn drive_tag_map(
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {
+    authorized(|token| {
+        finder::drive_tag_map(&DriveService::local()?, token)
+    })
+}
+
+#[tauri::command]
+pub fn tagged_drive_items(tag: String) -> Result<Vec<FileSystemItem>, StorageError> {
+    authorized(|token| {
+        finder::tagged_drive_items(&DriveService::local()?, token, &tag)
+    })
+}
+
+#[tauri::command]
+pub fn file_version_status(
+    location: String,
+    relative_path: String,
+) -> Result<VersionStatus, StorageError> {
+    authorized(|token| {
+        finder::version_status(&DriveService::local()?, token, &location, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn restore_file_version(
+    location: String,
+    relative_path: String,
+    version_id: String,
+    expected_current_sha256: String,
+    capture_current: bool,
+) -> Result<RestoreOutcome, StorageError> {
+    authorized(|token| {
+        finder::restore_version(
+            &DriveService::local()?,
+            token,
+            &location,
+            &relative_path,
+            &version_id,
+            &expected_current_sha256,
+            capture_current,
+        )
+    })
+}
+
+/// Ask ARXSHIP's question to the local API, authenticated natively (phase 6).
+/// Runs off the main thread: a model answer can take minutes.
+#[tauri::command]
+pub async fn ask_chat(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    ask_api(crate::api_proxy::ApiRoute::Chat, payload).await
+}
+
+/// The optional model draft of an agent action proposal (phase 6).
+#[tauri::command]
+pub async fn ask_action_draft(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    ask_api(crate::api_proxy::ApiRoute::ActionProposal, payload).await
+}
+
+async fn ask_api(
+    route: crate::api_proxy::ApiRoute,
+    payload: serde_json::Value,
+) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::api_proxy::post(&native_session::ACTIVE, crate::api_proxy::API_BASE, route, &payload)
+    })
+    .await
+    .map_err(|_| StorageError::io("ARXSHIP API is not reachable"))?
+}
+
+/// Run `body` with the native session (phase 6). Commands never take a
+/// session from the window; see `native_session`.
+fn authorized<T>(body: impl FnOnce(&str) -> Result<T, StorageError>) -> Result<T, StorageError> {
+    native_session::authorized(&native_session::ACTIVE, body)
+}
+
+/// After an async use of the session: its own refusal clears it.
+fn after_session_use<T>(token: &str, result: Result<T, StorageError>) -> Result<T, StorageError> {
+    if let Err(error) = &result {
+        if native_session::is_session_refusal(error) {
+            native_session::end_after_refusal(&native_session::ACTIVE, token);
+        }
+    }
+    result
+}
+
+fn drive_for_session(session_token: &str) -> Result<(DriveService, String), StorageError> {
+    let drive = DriveService::local()?;
+    let principal_id = drive.principal_for_session(session_token)?;
+    Ok((drive, principal_id))
+}
+
+/// Rescue a local account whose password is lost. macOS verifies the Mac's
+/// owner (Touch ID or login password); ARXSHIP never receives that
+/// credential. Runs off the main thread so the system prompt is not blocked.
+/// Returns the new recovery key once. No session is created: sign in after.
+#[tauri::command]
+pub async fn rescue_account(
+    username: String,
+    new_password: String,
+) -> Result<crate::storage::AccountRescued, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        DriveService::local()?.rescue_account(
+            &username,
+            &new_password,
+            &crate::owner_auth::MacOwnerVerifier,
+        )
+    })
+    .await
+    .map_err(|_| StorageError::io("Account rescue did not finish"))?
+}
+
+/// Reset a lost password with the account's recovery key. Every failure is
+/// one generic answer. Returns a new recovery key once (the used key stops
+/// working). No session is created: sign in after. Runs off the main thread
+/// because Argon2id verification is deliberately slow.
+#[tauri::command]
+pub async fn recover_with_key(
+    username: String,
+    recovery_key: String,
+    new_password: String,
+) -> Result<crate::storage::AccountRescued, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        DriveService::local()?.recover_with_key(&username, &recovery_key, &new_password)
+    })
+    .await
+    .map_err(|_| StorageError::io("Account recovery did not finish"))?
+}
+
+#[tauri::command]
+pub fn register_account(username: String, password: String) -> Result<AccountCreated, StorageError> {
+    DriveService::local()?.register_account(&username, &password)
+}
+
+/// Sign in (phase 6): the session stays in Rust; the window gets only the
+/// account name and expiry.
+#[tauri::command]
+pub fn login(username: String, password: String) -> Result<native_session::SessionStatus, StorageError> {
+    native_session::sign_in(&native_session::ACTIVE, &DriveService::local()?, &username, &password)
+}
+
+/// Sign out the native session (phase 6): no token crosses from the window.
+#[tauri::command]
+pub fn logout() -> Result<(), StorageError> {
+    native_session::sign_out(&native_session::ACTIVE, &DriveService::local()?)
+}
+
+/// Restore the Keychain session into Rust (phase 6); the window gets only
+/// the account name and expiry.
+#[tauri::command]
+pub fn resume_session() -> Result<native_session::SessionStatus, StorageError> {
+    native_session::resume(&native_session::ACTIVE, &DriveService::local()?)
+}
+
+#[tauri::command]
+pub fn claim_legacy_principal(legacy_principal_id: String) -> Result<(), StorageError> {
+    authorized(|token| DriveService::local()?.claim_legacy_principal(token, &legacy_principal_id))
+}
+
+#[tauri::command]
+pub fn create_fork(
+    location: String,
+    relative_path: String,
+    version_id: String,
+) -> Result<ForkInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_fork(&principal_id, &location, &relative_path, &version_id)
+    })
+}
+
+#[tauri::command]
+pub fn list_forks() -> Result<Vec<ForkInfo>, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.list_forks(&principal_id)
+    })
+}
+
+#[tauri::command]
+pub fn get_fork(fork_id: String) -> Result<ForkInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.get_fork(&principal_id, &fork_id)
+    })
+}
+
+#[tauri::command]
+pub fn read_fork_item(
+    fork_id: String,
+    relative_path: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.read_fork_item(&principal_id, &fork_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn delete_fork(fork_id: String) -> Result<(), StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.delete_fork(&principal_id, &fork_id)
+    })
+}
+
+#[tauri::command]
+pub fn create_agent() -> Result<AgentInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_agent(&principal_id)
+    })
+}
+
+#[tauri::command]
+pub fn get_agent(agent_id: String) -> Result<AgentInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.get_agent(&principal_id, &agent_id)
+    })
+}
+
+#[tauri::command]
+pub fn drive_workspace_context(
+    drive_scope: String,
+) -> Result<DriveWorkspaceContext, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.drive_workspace_context(&principal_id, &drive_scope)
+    })
+}
+
+#[tauri::command]
+pub fn drive_workspace_activity(
+    drive_scope: String,
+) -> Result<WorkspaceActivity, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.drive_workspace_activity(&principal_id, &drive_scope)
+    })
+}
+
+#[tauri::command]
+pub fn ensure_drive_workspace(
+    drive_scope: String,
+    relative_path: String,
+) -> Result<DriveWorkspace, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.ensure_drive_workspace(&principal_id, &drive_scope, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn create_workspace(
+    agent_id: String,
+    source_fork_id: String,
+) -> Result<WorkspaceInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_workspace(&principal_id, &agent_id, &source_fork_id)
+    })
+}
+
+#[tauri::command]
+pub fn get_workspace(
+    workspace_id: String,
+) -> Result<WorkspaceInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.get_workspace(&principal_id, &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn grant_workspace_permission(
+    workspace_id: String,
+    scope: String,
+    operation: String,
+    location: String,
+    relative_path: String,
+) -> Result<WorkspacePermission, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.grant_workspace_permission(
+            &principal_id,
+            &workspace_id,
+            &scope,
+            &operation,
+            &location,
+            &relative_path,
+        )
+    })
+}
+
+#[tauri::command]
+pub fn revoke_workspace_permission(
+    workspace_id: String,
+    scope: String,
+    operation: String,
+    location: String,
+    relative_path: String,
+) -> Result<(), StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.revoke_workspace_permission(
+            &principal_id,
+            &workspace_id,
+            &scope,
+            &operation,
+            &location,
+            &relative_path,
+        )
+    })
+}
+
+#[tauri::command]
+pub fn list_workspace_permissions(
+    workspace_id: String,
+) -> Result<Vec<WorkspacePermission>, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.list_workspace_permissions(&principal_id, &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn authorize_workspace_operation(
+    workspace_id: String,
+    location: String,
+    relative_path: String,
+    operation: String,
+) -> Result<(), StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.authorize_workspace_operation(
+            &principal_id,
+            &workspace_id,
+            &location,
+            &relative_path,
+            &operation,
+        )
+    })
+}
+
+#[tauri::command]
+pub fn read_workspace_item(
+    workspace_id: String,
+    relative_path: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.read_workspace_item(&principal_id, &workspace_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn workspace_item_exists(
+    workspace_id: String,
+    relative_path: String,
+) -> Result<bool, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.workspace_item_exists(&principal_id, &workspace_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn write_workspace_file(
+    workspace_id: String,
+    relative_path: String,
+    bytes: Vec<u8>,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.write_workspace_file(&principal_id, &workspace_id, &relative_path, &bytes)
+    })
+}
+
+#[tauri::command]
+pub fn create_workspace_file(
+    workspace_id: String,
+    relative_path: String,
+    bytes: Vec<u8>,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_workspace_file(&principal_id, &workspace_id, &relative_path, &bytes)
+    })
+}
+
+#[tauri::command]
+pub fn create_workspace_folder(
+    workspace_id: String,
+    relative_path: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_workspace_folder(&principal_id, &workspace_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn delete_workspace_item(
+    workspace_id: String,
+    relative_path: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.delete_workspace_item(&principal_id, &workspace_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn rename_workspace_item(
+    workspace_id: String,
+    relative_path: String,
+    new_name: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.rename_workspace_item(&principal_id, &workspace_id, &relative_path, &new_name)
+    })
+}
+
+#[tauri::command]
+pub fn move_workspace_item(
+    workspace_id: String,
+    relative_path: String,
+    destination_directory: String,
+) -> Result<ForkRead, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.move_workspace_item(
+            &principal_id,
+            &workspace_id,
+            &relative_path,
+            &destination_directory,
+        )
+    })
+}
+
+#[tauri::command]
+pub fn review_workspace(
+    workspace_id: String,
+) -> Result<WorkspaceReview, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.review_workspace(&principal_id, &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn accept_workspace(
+    workspace_id: String,
+) -> Result<MergeResult, StorageError> {
+    authorized(|token| {
+        finder::integrate_workspace(&DriveService::local()?, token, "accept_workspace", &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn reject_workspace(
+    workspace_id: String,
+) -> Result<MergeResult, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.reject_workspace(&principal_id, &workspace_id)
+    })
+}
+
+/// Read-only: what Merge would do now (ready, conflicts with expected and
+/// current revisions, nothing to merge, or not open). Writes nothing.
+#[tauri::command]
+pub fn workspace_merge_preflight(
+    workspace_id: String,
+) -> Result<crate::storage::MergePreflight, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.workspace_merge_preflight(&principal_id, &workspace_id)
+    })
+}
+
+/// Read-only, bounded before/after content of one reviewed change.
+#[tauri::command]
+pub fn workspace_change_diff(
+    workspace_id: String,
+    relative_path: String,
+) -> Result<crate::storage::WorkspaceChangeDiff, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.workspace_change_diff(&principal_id, &workspace_id, &relative_path)
+    })
+}
+
+#[tauri::command]
+pub fn merge_workspace(
+    workspace_id: String,
+) -> Result<MergeResult, StorageError> {
+    authorized(|token| {
+        finder::integrate_workspace(&DriveService::local()?, token, "merge_workspace", &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn reopen_workspace(
+    workspace_id: String,
+) -> Result<WorkspaceInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.reopen_workspace(&principal_id, &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn close_workspace(
+    workspace_id: String,
+) -> Result<WorkspaceInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.close_workspace(&principal_id, &workspace_id)
+    })
+}
+
+#[tauri::command]
+pub fn submit_agent_action(
+    proposal_json: String,
+) -> Result<AgentActionInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.submit_agent_action(&principal_id, &proposal_json)
+    })
+}
+
+#[tauri::command]
+pub fn accept_agent_action(
+    action_id: String,
+) -> Result<AgentActionInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.accept_agent_action(&principal_id, &action_id)
+    })
+}
+
+#[tauri::command]
+pub fn reject_agent_action(
+    action_id: String,
+) -> Result<AgentActionInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.reject_agent_action(&principal_id, &action_id)
+    })
+}
+
+#[tauri::command]
+pub fn create_automation(
+    definition_json: String,
+) -> Result<AutomationInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.create_automation(&principal_id, &definition_json)
+    })
+}
+
+#[tauri::command]
+pub fn run_automation(
+    automation_id: String,
+    operation_id: String,
+) -> Result<AgentActionInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.run_automation(&principal_id, &automation_id, &operation_id)
+    })
+}
+
+#[tauri::command]
+pub fn set_automation_enabled(
+    automation_id: String,
+    enabled: bool,
+) -> Result<AutomationInfo, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.set_automation_enabled(&principal_id, &automation_id, enabled)
+    })
+}
+
+#[tauri::command]
+pub fn drive_automation_state(
+    drive_scope: String,
+) -> Result<AutomationState, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.drive_automation_state(&principal_id, &drive_scope)
+    })
+}
+
+#[tauri::command]
+pub fn run_due_automations(
+    drive_scope: String,
+    now_unix: u64,
+) -> Result<Vec<TriggerOutcome>, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.run_due_automations(&principal_id, &drive_scope, now_unix)
+    })
+}
+
+#[tauri::command]
+pub fn evaluate_change_automations(
+    drive_scope: String,
+    event: LogicalChangeEvent,
+) -> Result<Vec<TriggerOutcome>, StorageError> {
+    authorized(|token| {
+        let (drive, principal_id) = drive_for_session(token)?;
+        drive.evaluate_change_automations(&principal_id, &drive_scope, &event)
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::finder;
+    use crate::drive::DriveService;
+    use crate::storage::LocalStorageBackend;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn scratch() -> (PathBuf, DriveService) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "arxship-cmd-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        for child in ["vault", "Documents", "Downloads"] {
+            fs::create_dir(base.join(child)).unwrap();
+        }
+        let backend = LocalStorageBackend::with_local_roots(
+            base.join("vault"),
+            base.join("Documents"),
+            base.join("Downloads"),
+        );
+        let drive = DriveService::new(Box::new(backend));
+        drive.initialize().unwrap();
+        (base, drive)
+    }
+
+    fn tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                // Drive state only: sign-in and logout legitimately change identity records.
+                if name.starts_with("metadata/identity") {
+                    continue;
+                }
+                if path.is_dir() {
+                    out.push((name, Vec::new()));
+                    stack.push(path);
+                } else {
+                    out.push((name, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn denied<T>(result: Result<T, crate::storage::StorageError>, what: &str) {
+        match result {
+            Err(err) => assert_eq!(err.code, "unauthorized", "{what}: {}", err.message),
+            Ok(_) => panic!("{what} ran without a session"),
+        }
+    }
+
+    #[test]
+    fn finder_mutations_require_a_session_and_change_nothing_without_one() {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::create_dir_all(documents.join("Folder")).unwrap();
+        fs::write(documents.join("a.txt"), b"ALPHA").unwrap();
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"OUTSIDE").unwrap();
+
+        drive.register_account("finder-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let session = drive.login("finder-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let version = finder::record_version(&drive, &session, "drive", "a.txt").unwrap();
+        finder::set_item_tag(&drive, &session, "drive", "a.txt", "red", true).unwrap();
+        finder::delete_to_trash(&drive, &session, "drive", "Folder").unwrap();
+        let trash = drive.list_trash().unwrap()[0].name.clone();
+        let current = drive.version_status("drive", "a.txt").unwrap().current_sha256;
+        let before = tree(&base.join("vault"));
+
+        let forged = format!("ses_{}", "ab".repeat(32));
+        // A real session from another vault is not a session here.
+        let (other_base, other) = scratch();
+        other.register_account("elsewhere", "Vx10#Harbor-Quill-10").unwrap();
+        let foreign = other.login("elsewhere", "Vx10#Harbor-Quill-10").unwrap().session_id;
+        for token in ["", "not-a-session", forged.as_str(), foreign.as_str()] {
+            denied(finder::create_folder(&drive, token, "drive", "", "New"), "create folder");
+            denied(finder::rename(&drive, token, "drive", "a.txt", "b.txt"), "rename");
+            denied(finder::move_item(&drive, token, "drive", "a.txt", "Folder"), "move / drag and drop");
+            denied(finder::delete_to_trash(&drive, token, "drive", "a.txt"), "trash");
+            denied(finder::restore_from_trash(&drive, token, &trash), "trash restore");
+            denied(finder::import_files(&drive, token, "drive", "", &[outside.clone()]), "import / native drop");
+            denied(finder::save_extracted_text(&drive, token, "drive", "a.txt", "x"), "save extracted text");
+            denied(finder::preview_document_text(&drive, token, "drive", "a.txt"), "legacy extract preview");
+            denied(finder::record_version(&drive, token, "drive", "a.txt"), "record version");
+            denied(finder::set_item_tag(&drive, token, "drive", "a.txt", "blue", true), "tag");
+            denied(finder::set_item_tag(&drive, token, "drive", "a.txt", "red", false), "untag");
+            denied(
+                finder::restore_version(&drive, token, "drive", "a.txt", &version.id, &current, false),
+                "version restore",
+            );
+            denied(finder::create_folder(&drive, token, "documents", "", "New"), "This Mac create");
+        }
+        assert_eq!(tree(&base.join("vault")), before, "no Drive state changed without a session");
+        assert!(fs::read_dir(base.join("Documents")).unwrap().next().is_none());
+
+        // After logout the same token is refused, and still nothing changes.
+        drive.logout(&session).unwrap();
+        denied(finder::rename(&drive, &session, "drive", "a.txt", "b.txt"), "rename after logout");
+        denied(finder::set_item_tag(&drive, &session, "drive", "a.txt", "blue", true), "tag after logout");
+        assert_eq!(tree(&base.join("vault")), before);
+
+        // Signed in, every operation works as before.
+        let session = drive.login("finder-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        finder::restore_from_trash(&drive, &session, &trash).unwrap();
+        finder::create_folder(&drive, &session, "drive", "", "New").unwrap();
+        finder::set_item_tag(&drive, &session, "drive", "a.txt", "blue", true).unwrap();
+        assert_eq!(drive.item_tags("drive", "a.txt").unwrap(), vec!["red", "blue"]);
+        fs::write(documents.join("a.txt"), b"CHANGED").unwrap();
+        let changed = drive.version_status("drive", "a.txt").unwrap().current_sha256;
+        finder::restore_version(&drive, &session, "drive", "a.txt", &version.id, &changed, true).unwrap();
+        assert_eq!(fs::read(documents.join("a.txt")).unwrap(), b"ALPHA");
+        finder::rename(&drive, &session, "drive", "a.txt", "b.txt").unwrap();
+        finder::move_item(&drive, &session, "drive", "b.txt", "Folder").unwrap();
+        assert_eq!(drive.item_tags("drive", "Folder/b.txt").unwrap(), vec!["red", "blue"]);
+        let imported = finder::import_files(&drive, &session, "drive", "New", &[outside.clone()]).unwrap();
+        assert_eq!(imported.len(), 1);
+        finder::delete_to_trash(&drive, &session, "drive", "Folder/b.txt").unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"OUTSIDE");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    // ---- Partial Finder Lock, phase 3: private Finder reads need a session ----
+
+    /// Every phase-3 read through the command bodies, rendered for comparison.
+    /// `open_item` only ever gets a folder or a missing path, so a test can
+    /// never launch a file, even if the gate were broken.
+    fn phase3_reads(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        open_path: &str,
+    ) -> Vec<(&'static str, Result<String, crate::storage::StorageError>)> {
+        fn shown<T: serde::Serialize>(result: Result<T, crate::storage::StorageError>) -> Result<String, crate::storage::StorageError> {
+            result.map(|value| serde_json::to_string(&value).unwrap())
+        }
+        vec![
+            ("list_directory", shown(finder::list_directory(drive, token, location, path))),
+            ("list_documents", shown(finder::list_documents(drive, token))),
+            ("get_item_metadata", shown(finder::item_metadata(drive, token, location, path))),
+            ("search_drive folder", shown(finder::search(drive, token, location, path, "plan", "folder"))),
+            ("search_drive drive", shown(finder::search(drive, token, location, path, "plan", "drive"))),
+            ("item_tags", shown(finder::item_tags(drive, token, location, path))),
+            ("drive_tag_map", shown(finder::drive_tag_map(drive, token))),
+            ("tagged_drive_items", shown(finder::tagged_drive_items(drive, token, "red"))),
+            ("list_trash", shown(finder::list_trash(drive, token))),
+            ("open_item", shown(finder::open_item(drive, token, location, open_path))),
+        ]
+    }
+
+    /// A scratch Drive, Documents, and Downloads with private-looking content,
+    /// a tag, a Trash item, and a signed-in owner.
+    fn phase3_fixture() -> (PathBuf, DriveService, String) {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::create_dir_all(documents.join("Plans/sub")).unwrap();
+        fs::write(documents.join("Plans/plan.txt"), b"PHASE3-DRIVE-SECRET").unwrap();
+        fs::write(documents.join("old-plan.txt"), b"PHASE3-TRASHED").unwrap();
+        fs::write(base.join("Documents/letter.txt"), b"PHASE3-DOCUMENTS-SECRET").unwrap();
+        fs::write(base.join("Downloads/tax.txt"), b"PHASE3-DOWNLOADS-SECRET").unwrap();
+        drive.register_account("phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let session = drive.login("phase3-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        finder::set_item_tag(&drive, &session, "drive", "Plans/plan.txt", "red", true).unwrap();
+        finder::delete_to_trash(&drive, &session, "drive", "old-plan.txt").unwrap();
+        (base, drive, session)
+    }
+
+    fn session_file(base: &Path, token: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let key: String = Sha256::digest(token.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect();
+        base.join("vault/metadata/identity/sessions").join(format!("{key}.json"))
+    }
+
+    const PHASE3_PLACES: &[(&str, &str)] = &[
+        ("drive", ""),
+        ("drive", "Plans"),
+        ("drive", "Plans/plan.txt"),
+        ("drive", "Plans/missing.txt"),
+        ("drive", "Nope/never"),
+        ("drive", "../outside"),
+        ("drive", "Plans/../Plans"),
+        ("drive", "/etc"),
+        ("drive", "~"),
+        ("documents", ""),
+        ("documents", "letter.txt"),
+        ("downloads", ""),
+        ("downloads", "tax.txt"),
+        ("this-mac", "Documents"),
+        ("this-mac", "Downloads"),
+        ("this-mac", "ARXSHIP-Vault"),
+        ("this-mac", "ARXSHIP-Vault/Plans"),
+        ("this-mac", "/"),
+        ("this-mac", "."),
+        ("this-mac", "./"),
+        ("This-Mac", ""),
+        ("this-mac ", ""),
+        ("THIS-MAC", ""),
+        ("recents", ""),
+        ("trash", ""),
+        ("vault", ""),
+        ("", ""),
+        ("/", ""),
+    ];
+
+    #[test]
+    fn phase3_private_reads_refuse_every_invalid_session_alike() {
+        let (base, drive, owner) = phase3_fixture();
+
+        // Expired: a second session of the owner, ended by its record.
+        let expiring = drive.login("phase3-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let record_path = session_file(&base, &expiring);
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["expires_unix"] = serde_json::json!(1);
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        // Revoked by sign-out.
+        let signed_out = drive.login("phase3-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        drive.logout(&signed_out).unwrap();
+        // Revoked by a password reset of that account.
+        let created = drive.register_account("phase3-reset", "Vx13#Harbor-Quill-13").unwrap();
+        let reset = drive.login("phase3-reset", "Vx13#Harbor-Quill-13").unwrap().session_id;
+        drive.recover_with_key("phase3-reset", &created.recovery_key, "Vx14#Harbor-Quill-14").unwrap();
+        // A valid session of another vault.
+        let (other_base, other) = scratch();
+        other.register_account("elsewhere", "Vx10#Harbor-Quill-10").unwrap();
+        let foreign = other.login("elsewhere", "Vx10#Harbor-Quill-10").unwrap().session_id;
+
+        let before = tree(&base.join("vault"));
+        let forged = format!("ses_{}", "ab".repeat(32));
+        let upper = format!("ses_{}", "AB".repeat(32));
+        let tokens: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("malformed", "not-a-session".to_string()),
+            ("path-like", "../../metadata/identity/sessions/x".to_string()),
+            ("forged", forged),
+            ("uppercase", upper),
+            ("owner token with spaces", format!(" {owner} ")),
+            ("expired", expiring.clone()),
+            ("signed out", signed_out),
+            ("reset", reset),
+            ("foreign vault", foreign),
+        ];
+
+        let mut messages = std::collections::BTreeSet::new();
+        for (label, token) in &tokens {
+            for (location, path) in PHASE3_PLACES {
+                for (command, result) in phase3_reads(&drive, token, location, path, path) {
+                    match result {
+                        Err(err) => {
+                            assert_eq!(err.code, "unauthorized", "{label}: {command} {location}:{path} -> {}", err.message);
+                            messages.insert(err.message);
+                        }
+                        Ok(data) => panic!("{label}: {command} {location}:{path} answered without a session: {data}"),
+                    }
+                }
+            }
+        }
+        // One message for every token, place, and command: nothing says
+        // whether a path exists, is outside the Drive, or is malformed.
+        assert_eq!(messages.into_iter().collect::<Vec<_>>(), ["Session is not valid"]);
+        // Refused reads change nothing (sign-in records aside).
+        assert_eq!(tree(&base.join("vault")), before, "a refused read changed the vault");
+        assert!(!record_path.exists(), "the expired session was removed");
+
+        // The owner's own session still works.
+        assert!(finder::list_directory(&drive, &owner, "drive", "Plans").is_ok());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn signed_out_this_mac_lists_only_the_three_general_names() {
+        let (base, drive, owner) = phase3_fixture();
+        let names = |items: &[crate::storage::FileSystemItem]| items.iter().map(|item| item.name.clone()).collect::<Vec<_>>();
+
+        let places = finder::list_directory(&drive, "", "this-mac", "").unwrap();
+        assert_eq!(names(&places), ["ARXSHIP Vault", "Documents", "Downloads"]);
+        for place in &places {
+            assert_eq!(place.kind, "folder");
+            assert_eq!((place.size_bytes, place.modified_unix, place.created_unix), (0, 0, None), "no metadata");
+            assert!(place.extension.is_empty());
+        }
+        assert_eq!(
+            places.iter().map(|place| place.relative_path.as_str()).collect::<Vec<_>>(),
+            ["ARXSHIP-Vault", "Documents", "Downloads"]
+        );
+        // The names are constant: they do not reveal whether a folder exists.
+        fs::remove_dir_all(base.join("Downloads")).unwrap();
+        assert_eq!(names(&finder::list_directory(&drive, "", "this-mac", "").unwrap()), names(&places));
+        assert_eq!(names(&finder::list_directory(&drive, "forged", "this-mac", "").unwrap()), names(&places));
+
+        // Signed in, This Mac is listed by the Drive as before (with metadata).
+        let signed_in = finder::list_directory(&drive, &owner, "this-mac", "").unwrap();
+        assert_eq!(
+            serde_json::to_string(&signed_in).unwrap(),
+            serde_json::to_string(&drive.list_directory("this-mac", "").unwrap()).unwrap()
+        );
+        assert_eq!(names(&signed_in), ["ARXSHIP Vault", "Documents"], "the missing Downloads is not listed");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase3_reads_with_a_valid_session_answer_as_before() {
+        let (base, drive, owner) = phase3_fixture();
+        // A second account sees the same shared Drive: a session is not ownership.
+        drive.register_account("phase3-second", "Vx15#Harbor-Quill-15").unwrap();
+        let second = drive.login("phase3-second", "Vx15#Harbor-Quill-15").unwrap().session_id;
+
+        let direct = |location: &str, path: &str| -> Vec<(&'static str, String)> {
+            fn shown<T: serde::Serialize>(result: Result<T, crate::storage::StorageError>) -> String {
+                match result {
+                    Ok(value) => format!("ok {}", serde_json::to_string(&value).unwrap()),
+                    Err(err) => format!("err {} {}", err.code, err.message),
+                }
+            }
+            vec![
+                ("list_directory", shown(drive.list_directory(location, path))),
+                ("list_documents", shown(drive.list_documents())),
+                ("get_item_metadata", shown(drive.metadata(location, path))),
+                ("search_drive folder", shown(drive.search(location, path, "plan", "folder"))),
+                ("search_drive drive", shown(drive.search(location, path, "plan", "drive"))),
+                ("item_tags", shown(drive.item_tags(location, path))),
+                ("drive_tag_map", shown(drive.drive_tag_map())),
+                ("tagged_drive_items", shown(drive.tagged_drive_items("red"))),
+                ("list_trash", shown(drive.list_trash())),
+            ]
+        };
+
+        for token in [&owner, &second] {
+            for (location, path) in PHASE3_PLACES {
+                let gated: Vec<(&'static str, String)> = phase3_reads(&drive, token, location, path, "Plans")
+                    .into_iter()
+                    .filter(|(command, _)| *command != "open_item")
+                    .map(|(command, result)| {
+                        (command, match result {
+                            Ok(value) => format!("ok {value}"),
+                            Err(err) => format!("err {} {}", err.code, err.message),
+                        })
+                    })
+                    .collect();
+                assert_eq!(gated, direct(location, path), "{location}:{path}");
+            }
+        }
+
+        // Real content is reached with a session.
+        let plans = finder::list_directory(&drive, &owner, "drive", "Plans").unwrap();
+        assert!(plans.iter().any(|item| item.name == "plan.txt"));
+        assert!(finder::list_directory(&drive, &owner, "documents", "").unwrap().iter().any(|item| item.name == "letter.txt"));
+        assert!(finder::list_directory(&drive, &owner, "downloads", "").unwrap().iter().any(|item| item.name == "tax.txt"));
+        assert_eq!(finder::item_tags(&drive, &owner, "drive", "Plans/plan.txt").unwrap(), ["red"]);
+        assert_eq!(finder::list_trash(&drive, &owner).unwrap().len(), 1);
+        // Opening a folder navigates (nothing is launched).
+        let opened = finder::open_item(&drive, &owner, "drive", "Plans").unwrap();
+        assert_eq!((opened.action.as_str(), opened.relative_path.as_str()), ("navigate", "Plans"));
+        // Mutations still need their own session check, as before.
+        assert_eq!(
+            finder::create_folder(&drive, "", "drive", "", "Blocked").unwrap_err().code,
+            "unauthorized"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A vault lock that stays taken past its 2 s wait answers "busy"; under
+    /// this test's deliberate tight loops that can happen. Busy is not a
+    /// deadlock: retry it, and count it.
+    fn retry_busy<T>(busy: &std::sync::atomic::AtomicUsize, mut call: impl FnMut() -> Result<T, crate::storage::StorageError>) -> T {
+        for _ in 0..100 {
+            match call() {
+                Err(err) if err.message == "Vault operation is busy" => {
+                    busy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                other => return other.unwrap(),
+            }
+        }
+        panic!("still busy after 100 tries");
+    }
+
+    #[test]
+    fn phase3_session_checks_never_deadlock_with_storage_locks() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::sync::Arc;
+        use std::time::Duration;
+        let (base, drive, owner) = phase3_fixture();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let drive = Arc::new(drive);
+        let (done, finished) = mpsc::channel::<&'static str>();
+        let mut workers = Vec::new();
+
+        for reader in 0..3 {
+            let (drive, owner, done) = (Arc::clone(&drive), owner.clone(), done.clone());
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let _ = finder::list_directory(&drive, &owner, "drive", "Plans");
+                    let _ = finder::search(&drive, &owner, "drive", "", "plan", "drive");
+                    let _ = finder::item_tags(&drive, &owner, "drive", "Plans/plan.txt");
+                    let _ = finder::drive_tag_map(&drive, &owner);
+                    let _ = finder::list_trash(&drive, &owner);
+                    let _ = finder::list_directory(&drive, "", "drive", "Plans");
+                    // Takes the primary lock (phase 4 will gate it).
+                    let _ = drive.version_status("drive", "Plans/plan.txt");
+                }
+                let _ = reader;
+                done.send("reader").unwrap();
+            }));
+        }
+        {
+            let (drive, owner, done, busy) = (Arc::clone(&drive), owner.clone(), done.clone(), Arc::clone(&busy));
+            workers.push(std::thread::spawn(move || {
+                for index in 0..15 {
+                    let name = format!("F{index}");
+                    retry_busy(&busy, || finder::create_folder(&drive, &owner, "drive", "", &name));
+                    retry_busy(&busy, || finder::rename(&drive, &owner, "drive", &name, &format!("G{index}")));
+                    retry_busy(&busy, || finder::set_item_tag(&drive, &owner, "drive", "Plans/plan.txt", "blue", index % 2 == 0));
+                }
+                done.send("writer").unwrap();
+            }));
+        }
+        {
+            let (drive, done, busy) = (Arc::clone(&drive), done.clone(), Arc::clone(&busy));
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let token = retry_busy(&busy, || drive.login("phase3-owner", "Vx12#Harbor-Quill-12")).session_id;
+                    let _ = finder::list_directory(&drive, &token, "drive", "");
+                    retry_busy(&busy, || drive.logout(&token));
+                }
+                done.send("sessions").unwrap();
+            }));
+        }
+        drop(done);
+
+        for _ in 0..workers.len() {
+            finished
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a worker did not finish: possible lock-order deadlock");
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        // Every write landed: nothing was lost to contention.
+        let names: Vec<String> = drive.list_directory("drive", "").unwrap().into_iter().map(|item| item.name).collect();
+        assert!((0..15).all(|index| names.contains(&format!("G{index}"))), "{names:?}");
+        println!("phase3 lock stress: {} busy retries", busy.load(std::sync::atomic::Ordering::Relaxed));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The body of a `#[tauri::command]` in this file (production part).
+    fn command_body(name: &str) -> (String, String) {
+        let commands = include_str!("mod.rs");
+        let production = commands.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let start = production
+            .find(&format!("#[tauri::command]\npub fn {name}("))
+            .or_else(|| production.find(&format!("#[tauri::command]\npub async fn {name}(")))
+            .unwrap_or_else(|| panic!("{name} missing"));
+        let signature_end = start + production[start..].find('{').unwrap();
+        let body_end = signature_end + production[signature_end..].find("\n}").unwrap();
+        (production[start..signature_end].to_string(), production[signature_end..body_end].to_string())
+    }
+
+    #[test]
+    fn phase3_commands_authorize_with_the_native_session() {
+        for (command, finder_fn) in [
+            ("list_documents", "finder::list_documents("),
+            ("get_item_metadata", "finder::item_metadata("),
+            ("search_drive", "finder::search("),
+            ("item_tags", "finder::item_tags("),
+            ("drive_tag_map", "finder::drive_tag_map("),
+            ("tagged_drive_items", "finder::tagged_drive_items("),
+            ("list_trash", "finder::list_trash("),
+            ("open_item", "finder::open_item("),
+        ] {
+            let (signature, body) = command_body(command);
+            assert!(!signature.contains("session_token"), "{command} takes no session from the window");
+            assert!(body.contains("authorized(|token|") && body.contains(finder_fn), "{command} checks the native session");
+        }
+        // Listing: the native session when there is one, else only the This Mac exception.
+        let (signature, body) = command_body("list_directory");
+        assert!(!signature.contains("session_token"));
+        assert!(body.contains("native_session::ACTIVE.is_active()") && body.contains("authorized(|token| finder::list_directory("));
+        assert!(body.contains("finder::list_directory(&drive, \"\", &location, &relative_path)"));
+    }
+
+    // ---- Partial Finder Lock, phase 4: Ask sources and version history ----
+
+    /// The phase-3 fixture plus two recorded versions of `Plans/plan.txt`.
+    fn phase4_fixture() -> (PathBuf, DriveService, String) {
+        let (base, drive, owner) = phase3_fixture();
+        let plan = base.join("vault/documents/Plans/plan.txt");
+        finder::record_version(&drive, &owner, "drive", "Plans/plan.txt").unwrap();
+        fs::write(&plan, b"PHASE4-SECOND-VERSION-SECRET").unwrap();
+        finder::record_version(&drive, &owner, "drive", "Plans/plan.txt").unwrap();
+        fs::write(&plan, b"PHASE4-LIVE-SECRET").unwrap();
+        (base, drive, owner)
+    }
+
+    const PHASE4_SCOPES: &[&str] = &["file", "folder", "current_folder", "drive", "", "everything"];
+    const PHASE4_VERSION_IDS: &[&str] = &["v1", "v2", "v999", "x", "", "../v1"];
+
+    /// Every phase-4 read through the command bodies, as the window gets it.
+    fn phase4_reads(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+    ) -> Vec<(String, Result<String, crate::storage::StorageError>)> {
+        fn shown<T: serde::Serialize>(result: Result<T, crate::storage::StorageError>) -> Result<String, crate::storage::StorageError> {
+            result.map(|value| serde_json::to_string(&value).unwrap())
+        }
+        let mut reads = vec![
+            ("list_file_versions".to_string(), shown(finder::list_versions(drive, token, location, path))),
+            ("file_version_status".to_string(), shown(finder::version_status(drive, token, location, path))),
+        ];
+        for scope in PHASE4_SCOPES {
+            reads.push((format!("collect_rag_sources {scope}"), shown(finder::collect_rag_sources(drive, token, location, path, scope))));
+        }
+        for version in PHASE4_VERSION_IDS {
+            reads.push((format!("read_file_version {version}"), shown(finder::read_version(drive, token, location, path, version))));
+        }
+        reads
+    }
+
+    #[test]
+    fn phase4_reads_refuse_every_invalid_session_alike() {
+        let (base, drive, owner) = phase4_fixture();
+
+        let expiring = drive.login("phase3-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let record_path = session_file(&base, &expiring);
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["expires_unix"] = serde_json::json!(1);
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        let signed_out = drive.login("phase3-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        drive.logout(&signed_out).unwrap();
+        let created = drive.register_account("phase4-reset", "Vx13#Harbor-Quill-13").unwrap();
+        let reset = drive.login("phase4-reset", "Vx13#Harbor-Quill-13").unwrap().session_id;
+        drive.recover_with_key("phase4-reset", &created.recovery_key, "Vx14#Harbor-Quill-14").unwrap();
+        let (other_base, other) = scratch();
+        other.register_account("elsewhere", "Vx10#Harbor-Quill-10").unwrap();
+        let foreign = other.login("elsewhere", "Vx10#Harbor-Quill-10").unwrap().session_id;
+
+        // What an answer could leak: ids, hashes, contents, paths.
+        let history = drive.list_versions("drive", "Plans/plan.txt").unwrap();
+        assert_eq!(history.len(), 2);
+        let mut secrets: Vec<String> = history.iter().flat_map(|version| [version.id.clone(), version.sha256.clone()]).collect();
+        secrets.extend(["PHASE3-DRIVE-SECRET", "PHASE4-SECOND-VERSION-SECRET", "PHASE4-LIVE-SECRET", "PHASE3-DOCUMENTS-SECRET", "PHASE3-DOWNLOADS-SECRET", "plan.txt", "Plans"].map(String::from));
+        secrets.push(base.to_string_lossy().to_string());
+
+        let before = tree(&base.join("vault"));
+        let tokens: Vec<(&str, String)> = vec![
+            ("empty", String::new()),
+            ("malformed", "not-a-session".to_string()),
+            ("path-like", "../../metadata/identity/sessions/x".to_string()),
+            ("forged", format!("ses_{}", "ab".repeat(32))),
+            ("uppercase", format!("ses_{}", "AB".repeat(32))),
+            ("owner token with spaces", format!(" {owner} ")),
+            ("expired", expiring.clone()),
+            ("signed out", signed_out),
+            ("reset", reset),
+            ("foreign vault", foreign),
+        ];
+        let mut messages = std::collections::BTreeSet::new();
+        for (label, token) in &tokens {
+            for (location, path) in PHASE3_PLACES.iter().chain([("drive", "Plans/plan.txt"), ("documents", "letter.txt")].iter()) {
+                for (command, result) in phase4_reads(&drive, token, location, path) {
+                    match result {
+                        Err(err) => {
+                            assert_eq!(err.code, "unauthorized", "{label}: {command} {location}:{path} -> {}", err.message);
+                            for secret in &secrets {
+                                assert!(!err.message.contains(secret.as_str()), "{label}: {command} leaked {secret}");
+                            }
+                            messages.insert(err.message);
+                        }
+                        Ok(data) => panic!("{label}: {command} {location}:{path} answered without a session: {data}"),
+                    }
+                }
+            }
+        }
+        assert_eq!(messages.into_iter().collect::<Vec<_>>(), ["Session is not valid"]);
+        assert_eq!(tree(&base.join("vault")), before, "a refused read changed the vault");
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other_base);
+    }
+
+    #[test]
+    fn phase4_reads_with_a_valid_session_answer_as_before() {
+        let (base, drive, owner) = phase4_fixture();
+        drive.register_account("phase4-second", "Vx15#Harbor-Quill-15").unwrap();
+        let second = drive.login("phase4-second", "Vx15#Harbor-Quill-15").unwrap().session_id;
+
+        let direct = |location: &str, path: &str| -> Vec<(String, String)> {
+            fn shown<T: serde::Serialize>(result: Result<T, crate::storage::StorageError>) -> String {
+                match result {
+                    Ok(value) => format!("ok {}", serde_json::to_string(&value).unwrap()),
+                    Err(err) => format!("err {} {}", err.code, err.message),
+                }
+            }
+            let mut reads = vec![
+                ("list_file_versions".to_string(), shown(drive.list_versions(location, path))),
+                ("file_version_status".to_string(), shown(drive.version_status(location, path))),
+            ];
+            for scope in PHASE4_SCOPES {
+                reads.push((format!("collect_rag_sources {scope}"), shown(drive.collect_rag_sources(location, path, scope))));
+            }
+            for version in PHASE4_VERSION_IDS {
+                reads.push((format!("read_file_version {version}"), shown(drive.read_version(location, path, version))));
+            }
+            reads
+        };
+        for token in [&owner, &second] {
+            for (location, path) in PHASE3_PLACES.iter().chain([("drive", "Plans/plan.txt"), ("documents", "letter.txt")].iter()) {
+                let gated: Vec<(String, String)> = phase4_reads(&drive, token, location, path)
+                    .into_iter()
+                    .map(|(command, result)| {
+                        (command, match result {
+                            Ok(value) => format!("ok {value}"),
+                            Err(err) => format!("err {} {}", err.code, err.message),
+                        })
+                    })
+                    .collect();
+                assert_eq!(gated, direct(location, path), "{location}:{path}");
+            }
+        }
+
+        // Version history: list, read, status, and restore as before.
+        let versions = finder::list_versions(&drive, &owner, "drive", "Plans/plan.txt").unwrap();
+        assert_eq!(versions.iter().map(|version| version.id.as_str()).collect::<Vec<_>>(), ["v1", "v2"]);
+        assert_eq!(finder::read_version(&drive, &owner, "drive", "Plans/plan.txt", "v1").unwrap(), b"PHASE3-DRIVE-SECRET");
+        let status = finder::version_status(&drive, &owner, "drive", "Plans/plan.txt").unwrap();
+        assert_eq!((status.state.as_str(), status.latest_id.as_str()), ("modified_outside", "v2"));
+        let restored = finder::restore_version(&drive, &owner, "drive", "Plans/plan.txt", "v1", &status.current_sha256, true).unwrap();
+        assert_eq!(restored.status, "restored");
+        assert_eq!(fs::read(base.join("vault/documents/Plans/plan.txt")).unwrap(), b"PHASE3-DRIVE-SECRET");
+        assert_eq!(finder::list_versions(&drive, &owner, "drive", "Plans/plan.txt").unwrap().len(), 4, "captured + restored");
+        assert_eq!(finder::version_status(&drive, &owner, "drive", "Plans/plan.txt").unwrap().state, "current");
+
+        // Ask sources: scoped, logical, as before.
+        let file = finder::collect_rag_sources(&drive, &owner, "drive", "Plans/plan.txt", "file").unwrap();
+        assert_eq!(file.len(), 1);
+        assert!(file[0].text.contains("PHASE3-DRIVE-SECRET") && file[0].relative_path == "Plans/plan.txt");
+        let folder = finder::collect_rag_sources(&drive, &owner, "drive", "Plans", "folder").unwrap();
+        assert!(folder.iter().all(|source| source.relative_path.starts_with("Plans/")), "folder scope stays in the folder");
+        let documents = finder::collect_rag_sources(&drive, &owner, "documents", "letter.txt", "file").unwrap();
+        assert_eq!(documents[0].text, "PHASE3-DOCUMENTS-SECRET");
+        // Sources name logical places only, never a host path.
+        let host = base.to_string_lossy().to_string();
+        for source in folder.iter().chain(file.iter()).chain(documents.iter()) {
+            for field in [&source.location, &source.relative_path, &source.filename] {
+                assert!(!field.contains(&host) && !field.starts_with('/'), "host path in {field}");
+            }
+        }
+        // Scope rules still refuse what they refused (now behind the session).
+        assert_eq!(finder::collect_rag_sources(&drive, &owner, "drive", "", "").unwrap_err().message, "Ask scope is invalid");
+        assert_eq!(finder::collect_rag_sources(&drive, &owner, "trash", "", "folder").unwrap_err().code, "unsupported");
+        assert_eq!(finder::collect_rag_sources(&drive, &owner, "drive", "../outside", "folder").unwrap_err().code, "path_traversal");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn file_version_status_checks_the_session_before_the_primary_lock() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::{Duration, Instant};
+        let (base, drive, owner) = phase4_fixture();
+        // Hold the vault's primary storage lock, as a long write would.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(base.join("vault/metadata/locks/primary.lock"))
+            .unwrap();
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        // Refused as unauthorized, not "busy": the session is checked before
+        // the primary lock is wanted. Had the check come after the lock, the
+        // call would wait out the 2 s lock wait and fail as busy instead.
+        // (No timing bound: the session check itself shares a process-wide
+        // identity mutex with whatever else runs, so its speed varies.)
+        for token in ["", "forged", &format!("ses_{}", "ab".repeat(32))] {
+            let err = finder::version_status(&drive, token, "drive", "Plans/plan.txt").unwrap_err();
+            assert_eq!((err.code, err.message.as_str()), ("unauthorized", "Session is not valid"));
+        }
+        // With a session the read does wait for the lock (it is really held).
+        let started = Instant::now();
+        let busy = finder::version_status(&drive, &owner, "drive", "Plans/plan.txt").unwrap_err();
+        assert_eq!(busy.message, "Vault operation is busy");
+        assert!(started.elapsed() >= Duration::from_millis(1900), "the lock was not held");
+
+        drop(lock);
+        assert_eq!(finder::version_status(&drive, &owner, "drive", "Plans/plan.txt").unwrap().latest_id, "v2");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase4_session_checks_never_deadlock_with_storage_locks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::sync::Arc;
+        use std::time::Duration;
+        let (base, drive, owner) = phase4_fixture();
+        let drive = Arc::new(drive);
+        let busy = Arc::new(AtomicUsize::new(0));
+        let (done, finished) = mpsc::channel::<&'static str>();
+        let mut workers = Vec::new();
+
+        for _ in 0..3 {
+            let (drive, owner, done) = (Arc::clone(&drive), owner.clone(), done.clone());
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    let _ = finder::list_directory(&drive, &owner, "drive", "Plans");
+                    let _ = finder::collect_rag_sources(&drive, &owner, "drive", "", "drive");
+                    let _ = finder::list_versions(&drive, &owner, "drive", "Plans/plan.txt");
+                    let _ = finder::read_version(&drive, &owner, "drive", "Plans/plan.txt", "v1");
+                    // Session, then the primary lock.
+                    let _ = finder::version_status(&drive, &owner, "drive", "Plans/plan.txt");
+                    let _ = finder::version_status(&drive, "", "drive", "Plans/plan.txt");
+                }
+                done.send("reader").unwrap();
+            }));
+        }
+        {
+            let (drive, owner, done, busy) = (Arc::clone(&drive), owner.clone(), done.clone(), Arc::clone(&busy));
+            let plan = base.join("vault/documents/Plans/plan.txt");
+            workers.push(std::thread::spawn(move || {
+                for index in 0..10 {
+                    fs::write(&plan, format!("WRITE-{index}")).unwrap();
+                    retry_busy(&busy, || finder::record_version(&drive, &owner, "drive", "Plans/plan.txt"));
+                    let name = format!("V{index}");
+                    retry_busy(&busy, || finder::create_folder(&drive, &owner, "drive", "", &name));
+                }
+                done.send("writer").unwrap();
+            }));
+        }
+        {
+            let (drive, done, busy) = (Arc::clone(&drive), done.clone(), Arc::clone(&busy));
+            workers.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let token = retry_busy(&busy, || drive.login("phase3-owner", "Vx12#Harbor-Quill-12")).session_id;
+                    let _ = finder::list_versions(&drive, &token, "drive", "Plans/plan.txt");
+                    retry_busy(&busy, || drive.logout(&token));
+                }
+                done.send("sessions").unwrap();
+            }));
+        }
+        drop(done);
+
+        for _ in 0..workers.len() {
+            finished
+                .recv_timeout(Duration::from_secs(120))
+                .expect("a worker did not finish: possible lock-order deadlock");
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(drive.list_versions("drive", "Plans/plan.txt").unwrap().len() >= 12, "every recorded version landed");
+        println!("phase4 lock stress: {} busy retries", busy.load(Ordering::Relaxed));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase4_commands_authorize_with_the_native_session() {
+        for (command, finder_fn) in [
+            ("collect_rag_sources", "finder::collect_rag_sources("),
+            ("list_file_versions", "finder::list_versions("),
+            ("read_file_version", "finder::read_version("),
+            ("file_version_status", "finder::version_status("),
+        ] {
+            let (signature, body) = command_body(command);
+            assert!(!signature.contains("session_token"), "{command} takes no session from the window");
+            assert!(body.contains("authorized(|token|") && body.contains(finder_fn), "{command} checks the native session");
+        }
+    }
+
+    // ---- Phase 5: executable safety on ARXSHIP's own Open ----
+
+    /// Open through the command body with a recording launcher: nothing is
+    /// ever handed to macOS in these tests.
+    fn open_recorded(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+    ) -> (Result<crate::drive::OpenResult, crate::storage::StorageError>, Vec<PathBuf>) {
+        let mut launched = Vec::new();
+        let result = finder::open_item_with(drive, token, location, path, |target| {
+            launched.push(target.to_path_buf());
+            Ok(())
+        });
+        (result, launched)
+    }
+
+    #[test]
+    fn open_launches_ordinary_documents_after_sign_in() {
+        let (base, drive, owner) = phase3_fixture();
+        let documents = fs::canonicalize(base.join("vault/documents")).unwrap();
+        fs::write(base.join("vault/documents/Plans/brief.pdf"), b"%PDF-1.7\n").unwrap();
+
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans/brief.pdf");
+        let opened = result.unwrap();
+        assert_eq!((opened.action.as_str(), opened.relative_path.as_str()), ("open", "Plans/brief.pdf"));
+        assert_eq!(launched, [documents.join("Plans/brief.pdf")], "launched once, the resolved file");
+        // Recorded in Recents, as before.
+        let recents = finder::list_directory(&drive, &owner, "recents", "").unwrap();
+        assert_eq!(recents.iter().map(|item| item.relative_path.as_str()).collect::<Vec<_>>(), ["Plans/brief.pdf"]);
+
+        let (result, launched) = open_recorded(&drive, &owner, "documents", "letter.txt");
+        assert_eq!(result.unwrap().action, "open");
+        assert_eq!(launched, [fs::canonicalize(base.join("Documents/letter.txt")).unwrap()]);
+        // A folder still navigates without launching.
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans");
+        assert_eq!(result.unwrap().action, "navigate");
+        assert!(launched.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_never_launches_programs_scripts_or_disguised_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let (base, drive, owner) = phase3_fixture();
+        let drive_dir = base.join("vault/documents");
+        // Harmless bytes throughout: nothing here could run even if launched,
+        // and nothing is launched (the launcher only records).
+        fs::write(drive_dir.join("run.command"), b"true\n").unwrap();
+        fs::set_permissions(drive_dir.join("run.command"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(drive_dir.join("setup.sh"), b"true\n").unwrap();
+        fs::write(drive_dir.join("binary"), [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]).unwrap();
+        fs::write(drive_dir.join("invoice.pdf"), [0xcf, 0xfa, 0xed, 0xfe, 7, 0, 0, 1]).unwrap();
+        fs::write(drive_dir.join("notes.txt"), b"#!/bin/sh\ntrue\n").unwrap();
+        fs::write(drive_dir.join("site.webloc"), b"<plist/>").unwrap();
+        fs::write(drive_dir.join("macro.docm"), b"PK\x03\x04").unwrap();
+        fs::write(drive_dir.join("page.html"), b"<script></script>").unwrap();
+        fs::write(drive_dir.join("report.pdf.command"), b"true\n").unwrap();
+        fs::write(drive_dir.join("report.pdf "), b"%PDF").unwrap();
+        symlink(drive_dir.join("run.command"), drive_dir.join("innocent.pdf")).unwrap();
+        fs::create_dir_all(drive_dir.join("Viewer.app/Contents/MacOS")).unwrap();
+        fs::write(drive_dir.join("Viewer.app/Contents/MacOS/Viewer"), [0xcf, 0xfa, 0xed, 0xfe]).unwrap();
+        fs::write(base.join("Downloads/installer.pkg"), b"xar!").unwrap();
+        fs::write(base.join("Downloads/disk.dmg"), b"koly").unwrap();
+        fs::write(base.join("outside.pdf"), b"%PDF").unwrap();
+        symlink(base.join("outside.pdf"), drive_dir.join("escape.pdf")).unwrap();
+        let recents_before = finder::list_directory(&drive, &owner, "recents", "").unwrap().len();
+        let host = base.to_string_lossy().to_string();
+
+        for (location, path) in [
+            ("drive", "run.command"),
+            ("drive", "setup.sh"),
+            ("drive", "binary"),
+            ("drive", "invoice.pdf"),
+            ("drive", "notes.txt"),
+            ("drive", "site.webloc"),
+            ("drive", "macro.docm"),
+            ("drive", "page.html"),
+            ("drive", "report.pdf.command"),
+            ("drive", "report.pdf "),
+            ("drive", "innocent.pdf"),
+            ("drive", "Viewer.app/Contents/MacOS/Viewer"),
+            ("this-mac", "ARXSHIP-Vault/run.command"),
+            ("recents", "run.command"),
+            ("downloads", "installer.pkg"),
+            ("downloads", "disk.dmg"),
+        ] {
+            let (result, launched) = open_recorded(&drive, &owner, location, path);
+            let err = result.err().unwrap_or_else(|| panic!("{location}:{path} was opened"));
+            assert_eq!((err.code, err.message.as_str()), ("unsupported", crate::open_policy::NOT_LAUNCHABLE), "{location}:{path}");
+            assert!(!err.message.contains(&host) && !err.message.contains(path), "no path in the refusal");
+            assert!(launched.is_empty(), "{location}:{path} reached the launcher");
+        }
+        // A link out of the Drive is refused by confinement, before the policy.
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "escape.pdf");
+        assert_eq!(result.err().expect("escape was opened").code, "outside_root");
+        assert!(launched.is_empty());
+        // An app bundle is a folder: it is browsed, never launched.
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Viewer.app");
+        assert_eq!(result.unwrap().action, "navigate");
+        assert!(launched.is_empty());
+        // Refusals are not recorded in Recents.
+        assert_eq!(finder::list_directory(&drive, &owner, "recents", "").unwrap().len(), recents_before);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_still_needs_a_session_before_anything_is_resolved() {
+        let (base, drive, _owner) = phase3_fixture();
+        fs::write(base.join("vault/documents/brief.pdf"), b"%PDF").unwrap();
+        fs::write(base.join("vault/documents/run.command"), b"true\n").unwrap();
+        for token in ["", "forged", &format!("ses_{}", "ab".repeat(32))] {
+            for path in ["brief.pdf", "run.command", "missing.pdf", "Plans"] {
+                let (result, launched) = open_recorded(&drive, token, "drive", path);
+                let err = result.err().expect("opened without a session");
+                assert_eq!((err.code, err.message.as_str()), ("unauthorized", "Session is not valid"), "{path}");
+                assert!(launched.is_empty());
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_policy_guards_arxships_only_launch_path() {
+        // The one call that hands a file to macOS lives in `open_item`, which
+        // routes through `open_item_with`, where the policy runs first.
+        let sources = [
+            ("commands/mod.rs", include_str!("mod.rs")),
+            ("drive.rs", include_str!("../drive.rs")),
+            ("storage.rs", include_str!("../storage.rs")),
+            ("lib.rs", include_str!("../lib.rs")),
+            ("remote.rs", include_str!("../remote.rs")),
+            ("identity.rs", include_str!("../identity.rs")),
+            ("agent_action.rs", include_str!("../agent_action.rs")),
+            ("mount.rs", include_str!("../mount.rs")),
+        ];
+        let mut launches = Vec::new();
+        for (name, text) in sources {
+            // Production code only: each file's test module comes last.
+            let text = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            for (index, line) in text.lines().enumerate() {
+                if line.contains("tauri_plugin_opener::open_") || line.contains("open_url(") || line.contains("reveal_item_in_dir") {
+                    launches.push(format!("{name}:{}", index + 1));
+                }
+            }
+        }
+        assert_eq!(launches.len(), 1, "launch calls: {launches:?}");
+        assert!(launches[0].starts_with("drive.rs:"));
+        let drive = include_str!("../drive.rs");
+        let open_item = &drive[drive.find("pub fn open_item(").unwrap()..drive.find("pub fn open_item_with(").unwrap()];
+        assert!(open_item.contains("tauri_plugin_opener::open_path") && open_item.contains("self.open_item_with("));
+        let with = &drive[drive.find("pub fn open_item_with(").unwrap()..];
+        let policy = with.find("crate::open_policy::check_launchable(&path)?").expect("policy runs");
+        assert!(policy < with.find("launch(&path)?").unwrap(), "policy before launch");
+        // The window cannot call the opener plugin itself: no capability grants it.
+        let capabilities = include_str!("../../capabilities/default.json");
+        assert!(!capabilities.contains("opener"), "a window capability grants the opener plugin");
+    }
+
+    // ---- Phase 6: the session stays native ----
+
+    use crate::native_session::{self, NativeSession};
+
+    /// The active token, read inside Rust (as a test may): never printed.
+    fn native_token(session: &NativeSession) -> String {
+        session.token().unwrap().to_string()
+    }
+
+    #[test]
+    fn sign_in_keeps_the_token_native_and_returns_only_the_account() {
+        let (base, drive, _) = phase3_fixture();
+        let session = NativeSession::new();
+        let status = native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let json = serde_json::to_string(&status).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value.as_object().unwrap().keys().cloned().collect::<Vec<_>>(), ["expires_unix", "username"]);
+        assert_eq!(status.username, "phase3-owner");
+        let token = native_token(&session);
+        assert!(!json.contains(&token) && !json.contains("ses_"), "no credential in the answer");
+        // Protected reads run on the native session.
+        let listed = native_session::authorized(&session, |token| finder::list_directory(&drive, token, "drive", "Plans")).unwrap();
+        assert!(listed.iter().any(|item| item.name == "plan.txt"));
+        // A wrong password: refused, nothing becomes active.
+        let other = NativeSession::new();
+        assert!(native_session::sign_in(&other, &drive, "phase3-owner", "Vx12#Wrong-Quill-12").is_err());
+        assert!(!other.is_active());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restart_restores_the_keychain_session_and_none_fails_closed() {
+        let (base, drive, _) = phase3_fixture();
+        let before = NativeSession::new();
+        native_session::sign_in(&before, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+
+        // A new process: empty native state, the (test) Keychain still holds it.
+        let after = NativeSession::new();
+        assert!(!after.is_active());
+        let status = native_session::resume(&after, &drive).unwrap();
+        assert_eq!(status.username, "phase3-owner");
+        assert!(native_session::authorized(&after, |token| finder::list_trash(&drive, token)).is_ok());
+
+        // No stored credential (another vault, nothing in its Keychain entry):
+        // resume is refused and nothing becomes active.
+        let (empty_base, empty) = scratch();
+        let fresh = NativeSession::new();
+        let error = native_session::resume(&fresh, &empty).unwrap_err();
+        assert_eq!(error.code, "unauthorized");
+        assert!(!fresh.is_active());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&empty_base);
+    }
+
+    #[test]
+    fn sign_out_revokes_the_session_and_a_replay_is_refused() {
+        let (base, drive, _) = phase3_fixture();
+        let session = NativeSession::new();
+        native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let old = native_token(&session);
+
+        native_session::sign_out(&session, &drive).unwrap();
+        assert!(!session.is_active());
+        let mut ran = false;
+        let refused = native_session::authorized(&session, |_| {
+            ran = true;
+            Ok(())
+        });
+        assert_eq!(refused.unwrap_err().code, "unauthorized");
+        assert!(!ran, "nothing runs without a session");
+        assert_eq!(drive.principal_for_session(&old).unwrap_err().code, "unauthorized", "revoked in the vault");
+        assert_eq!(native_session::resume(&NativeSession::new(), &drive).unwrap_err().code, "unauthorized", "Keychain cleared");
+
+        // Even put back natively, the old session is refused, and cleared again.
+        native_session::tests_support::begin(&session, &old);
+        let replay = native_session::authorized(&session, |token| finder::list_directory(&drive, token, "drive", ""));
+        assert_eq!(replay.err().map(|error| error.code), Some("unauthorized"));
+        assert!(!session.is_active());
+        // Signing out again is harmless.
+        native_session::sign_out(&session, &drive).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_expired_session_refuses_and_is_forgotten() {
+        let (base, drive, _) = phase3_fixture();
+        let session = NativeSession::new();
+        native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let record_path = session_file(&base, &native_token(&session));
+        let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&record_path).unwrap()).unwrap();
+        record["expires_unix"] = serde_json::json!(1);
+        fs::write(&record_path, serde_json::to_vec(&record).unwrap()).unwrap();
+
+        for read in [
+            native_session::authorized(&session, |token| finder::list_directory(&drive, token, "drive", "").map(|_| ())),
+            native_session::authorized(&session, |token| finder::list_trash(&drive, token).map(|_| ())),
+        ] {
+            assert_eq!(read.unwrap_err().code, "unauthorized");
+        }
+        assert!(!session.is_active(), "the expired session left native state");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn switching_accounts_acts_only_as_the_new_account() {
+        let (base, drive, _) = phase4_fixture();
+        drive.register_account("phase6-second", "Vx16#Harbor-Quill-16").unwrap();
+        let session = NativeSession::new();
+        native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let first = native_token(&session);
+        let first_principal = drive.principal_for_session(&first).unwrap();
+        let fork = native_session::authorized(&session, |token| {
+            let (principal, location) = (drive.principal_for_session(token)?, "drive");
+            let version = drive.list_versions(location, "Plans/plan.txt")?.remove(0).id;
+            drive.create_fork(&principal, location, "Plans/plan.txt", &version)
+        })
+        .unwrap();
+
+        native_session::sign_in(&session, &drive, "phase6-second", "Vx16#Harbor-Quill-16").unwrap();
+        let now = native_session::authorized(&session, |token| drive.principal_for_session(token)).unwrap();
+        assert_ne!(now, first_principal, "commands act as the new account");
+        let denied = native_session::authorized(&session, |token| {
+            let principal = drive.principal_for_session(token)?;
+            drive.get_fork(&principal, &fork.fork_id)
+        });
+        assert_eq!(denied.err().map(|error| error.code), Some("unauthorized"), "the first account's fork is not reachable");
+        // Existing policy: the replaced session is not revoked by switching.
+        assert_eq!(drive.principal_for_session(&first).unwrap(), first_principal);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn concurrent_reads_during_sign_out_never_outlive_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let (base, drive, _) = phase3_fixture();
+        let drive = Arc::new(drive);
+        let session = Arc::new(NativeSession::new());
+        native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let signed_out = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..3 {
+            let (drive, session, signed_out) = (Arc::clone(&drive), Arc::clone(&session), Arc::clone(&signed_out));
+            readers.push(std::thread::spawn(move || {
+                let mut after = 0;
+                for _ in 0..40 {
+                    let done = signed_out.load(Ordering::SeqCst);
+                    let result = native_session::authorized(&session, |token| finder::list_directory(&drive, token, "drive", "Plans"));
+                    match result {
+                        Ok(_) => assert!(!done, "a read succeeded after sign-out finished"),
+                        Err(error) => {
+                            assert!(error.code == "unauthorized" || error.message == "Vault operation is busy", "{}", error.message);
+                            if done {
+                                after += 1;
+                            }
+                        }
+                    }
+                }
+                after
+            }));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        native_session::sign_out(&session, &drive).unwrap();
+        signed_out.store(true, Ordering::SeqCst);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert!(!session.is_active());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn every_protected_read_needs_the_native_session() {
+        let (base, drive, _) = phase4_fixture();
+        let session = NativeSession::new();
+        type Read<'a> = Box<dyn Fn(&str) -> Result<(), crate::storage::StorageError> + 'a>;
+        let reads: Vec<(&str, Read)> = vec![
+            ("list_directory", Box::new(|t| finder::list_directory(&drive, t, "drive", "Plans").map(|_| ()))),
+            ("documents", Box::new(|t| finder::list_directory(&drive, t, "documents", "").map(|_| ()))),
+            ("metadata", Box::new(|t| finder::item_metadata(&drive, t, "drive", "Plans/plan.txt").map(|_| ()))),
+            ("tags", Box::new(|t| finder::item_tags(&drive, t, "drive", "Plans/plan.txt").map(|_| ()))),
+            ("tag map", Box::new(|t| finder::drive_tag_map(&drive, t).map(|_| ()))),
+            ("search", Box::new(|t| finder::search(&drive, t, "drive", "", "plan", "drive").map(|_| ()))),
+            ("trash", Box::new(|t| finder::list_trash(&drive, t).map(|_| ()))),
+            ("ask sources", Box::new(|t| finder::collect_rag_sources(&drive, t, "drive", "Plans/plan.txt", "file").map(|_| ()))),
+            ("versions", Box::new(|t| finder::list_versions(&drive, t, "drive", "Plans/plan.txt").map(|_| ()))),
+            ("version bytes", Box::new(|t| finder::read_version(&drive, t, "drive", "Plans/plan.txt", "v1").map(|_| ()))),
+            ("version status", Box::new(|t| finder::version_status(&drive, t, "drive", "Plans/plan.txt").map(|_| ()))),
+        ];
+        for (name, read) in &reads {
+            let mut ran = false;
+            let refused = native_session::authorized(&session, |token| {
+                ran = true;
+                read(token)
+            });
+            assert_eq!(refused.unwrap_err().code, "unauthorized", "{name}");
+            assert!(!ran, "{name} ran without a session");
+        }
+        native_session::sign_in(&session, &drive, "phase3-owner", "Vx12#Harbor-Quill-12").unwrap();
+        for (name, read) in &reads {
+            native_session::authorized(&session, |token| read(token)).unwrap_or_else(|error| panic!("{name}: {}", error.message));
+        }
+        // Executable safety is unchanged: a program is refused, never launched.
+        fs::write(base.join("vault/documents/run.command"), b"true\n").unwrap();
+        let mut launched = false;
+        let blocked = native_session::authorized(&session, |token| {
+            finder::open_item_with(&drive, token, "drive", "run.command", |_| {
+                launched = true;
+                Ok(())
+            })
+        });
+        assert_eq!(blocked.err().map(|error| error.code), Some("unsupported"));
+        assert!(!launched);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_command_takes_or_returns_the_session_token() {
+        let commands = include_str!("mod.rs");
+        let production = commands.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let mut names = Vec::new();
+        for part in production.split("#[tauri::command]").skip(1) {
+            let signature = &part[..part.find('{').unwrap()];
+            let name = signature.split("fn ").nth(1).unwrap().split('(').next().unwrap().to_string();
+            assert!(!signature.contains("session_token") && !signature.contains("token:"), "{name} takes a token");
+            assert!(!signature.contains("AuthSession"), "{name} returns the session token");
+            names.push(name);
+        }
+        assert!(names.len() >= 76, "{} commands", names.len());
+        for (name, returns) in [("login", "native_session::SessionStatus"), ("resume_session", "native_session::SessionStatus")] {
+            let (signature, _) = command_body(name);
+            assert!(signature.contains(returns), "{name} returns only the status");
+        }
+        // AccountCreated carries the one-time recovery key by design, never a session.
+        let identity = include_str!("../identity.rs");
+        let created = &identity[identity.find("pub struct AccountCreated").unwrap()..];
+        assert!(!created[..created.find('}').unwrap()].contains("session"));
+    }
+
+    // ---- Phase 6.1 audit A: the Remote Drive API stays separate ----
+
+    #[test]
+    fn remote_commands_never_touch_the_desktop_session() {
+        let remote = include_str!("../remote.rs");
+        let production = remote.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        // Each command up to the end of its own body.
+        let commands: Vec<&str> = production
+            .split("#[tauri::command]")
+            .skip(1)
+            .map(|part| &part[..part.find("\n}\n").map_or(part.len(), |end| end + 2)])
+            .collect();
+        assert_eq!(commands.len(), 16, "the registered remote commands");
+        for command in &commands {
+            let name = command.split("fn ").nth(1).unwrap().split('(').next().unwrap();
+            assert!(name.starts_with("remote_"), "{name}");
+            // Their token is the Remote Drive API's own (server-issued, sent only
+            // to that API); the desktop session is never read or forwarded.
+            for desktop in ["native_session", "DriveService::local", "auth_", "resume_session", "principal_for_session"] {
+                assert!(!command.contains(desktop), "{name} uses {desktop}");
+            }
+        }
+        // The desktop Ask routes never take a remote token either.
+        let proxy = include_str!("../api_proxy.rs");
+        assert!(!proxy.contains("remote"), "the Ask proxy is separate from the remote API");
+        // The remote session is never printed in debug output.
+        assert!(production.contains("impl std::fmt::Debug for RemoteLogin"));
+        assert!(!production.contains("#[derive(serde::Serialize, Debug)]\npub struct RemoteLogin"));
+    }
+
+    #[test]
+    fn legacy_extract_preview_needs_a_session_and_refuses_oversized_files_unread() {
+        use crate::document_text::{fixtures::pdf, MAX_EXTRACT_INPUT_BYTES};
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::write(documents.join("brief.pdf"), pdf(&["PREVIEW-MARKER-5150"])).unwrap();
+        // Sparse: reports 32 MiB + 1 without holding that much data.
+        let huge = fs::File::create(documents.join("huge.pdf")).unwrap();
+        huge.set_len(MAX_EXTRACT_INPUT_BYTES + 1).unwrap();
+
+        for token in ["", "not-a-session", &format!("ses_{}", "cd".repeat(32))] {
+            denied(finder::preview_document_text(&drive, token, "drive", "brief.pdf"), "preview");
+        }
+        drive.register_account("preview-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let session = drive.login("preview-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let before = tree(&base.join("vault"));
+        let text = finder::preview_document_text(&drive, &session, "drive", "brief.pdf").unwrap();
+        assert!(text.contains("PREVIEW-MARKER-5150"));
+        let err = finder::preview_document_text(&drive, &session, "drive", "huge.pdf").unwrap_err();
+        assert_eq!(err.code, "too_large");
+        for (path, code) in [("../x.pdf", "path_traversal"), ("/etc/x.pdf", "invalid_path"), ("missing.pdf", "not_found")] {
+            assert_eq!(finder::preview_document_text(&drive, &session, "drive", path).unwrap_err().code, code, "{path}");
+        }
+        // A preview stores nothing: no sidecar, no metadata.
+        let after = tree(&base.join("vault"));
+        let changed: Vec<&String> = after.iter().filter(|entry| !before.contains(entry)).map(|(name, _)| name)
+            .chain(before.iter().filter(|entry| !after.contains(entry)).map(|(name, _)| name)).collect();
+        assert!(changed.is_empty(), "preview changed {changed:?}");
+        drive.logout(&session).unwrap();
+        denied(finder::preview_document_text(&drive, &session, "drive", "brief.pdf"), "preview after logout");
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::finder;
+    use crate::drive::DriveService;
+    use crate::storage::LocalStorageBackend;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn scratch() -> (PathBuf, DriveService) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "arxship-audit-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&base).unwrap();
+        for child in ["vault", "Documents", "Downloads"] {
+            fs::create_dir(base.join(child)).unwrap();
+        }
+        let drive = DriveService::new(Box::new(LocalStorageBackend::with_local_roots(
+            base.join("vault"),
+            base.join("Documents"),
+            base.join("Downloads"),
+        )));
+        drive.initialize().unwrap();
+        (base, drive)
+    }
+
+    fn log_path(base: &Path) -> PathBuf {
+        base.join("vault/metadata/identity/audit.log")
+    }
+
+    fn log(base: &Path) -> String {
+        fs::read_to_string(log_path(base)).unwrap_or_default()
+    }
+
+    /// Parses `<ts> drive_mutation k=v ...`; JSON-quoted values are decoded,
+    /// so a value can never be mistaken for another field.
+    fn mutations(base: &Path) -> Vec<BTreeMap<String, String>> {
+        log(base)
+            .lines()
+            .filter_map(|line| line.split_once(" drive_mutation ").map(|(_, rest)| rest.to_string()))
+            .map(|mut rest| {
+                let mut fields = BTreeMap::new();
+                while let Some((key, tail)) = rest.split_once('=') {
+                    let key = key.trim().to_string();
+                    let tail = tail.to_string();
+                    let (value, next) = if tail.starts_with('"') || tail.starts_with('[') {
+                        let mut stream = serde_json::Deserializer::from_str(&tail).into_iter::<serde_json::Value>();
+                        let value = stream.next().unwrap().unwrap();
+                        let used = stream.byte_offset();
+                        let text = match value {
+                            serde_json::Value::String(text) => text,
+                            other => other.to_string(),
+                        };
+                        (text, tail[used..].to_string())
+                    } else {
+                        match tail.split_once(' ') {
+                            Some((value, next)) => (value.to_string(), format!(" {next}")),
+                            None => (tail.clone(), String::new()),
+                        }
+                    };
+                    assert!(fields.insert(key.clone(), value).is_none(), "duplicate field {key}");
+                    rest = next;
+                }
+                fields
+            })
+            .collect()
+    }
+
+    fn last(base: &Path) -> BTreeMap<String, String> {
+        mutations(base).pop().expect("an audit line")
+    }
+
+    fn valid_op(op: &str) -> bool {
+        op.len() == 35 && op.starts_with("op_") && op[3..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    #[test]
+    fn every_finder_mutation_writes_one_truthful_audit_line() {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::create_dir_all(documents.join("Folder")).unwrap();
+        fs::write(documents.join("a.txt"), b"SECRET-CONTENT-ALPHA").unwrap();
+        let outside = base.join("outside.txt");
+        fs::write(&outside, b"SECRET-CONTENT-IMPORT").unwrap();
+        let account = drive.register_account("auditor", "Vx3#Harbor-Quill-3").unwrap();
+        let session = drive.login("auditor", "Vx3#Harbor-Quill-3").unwrap().session_id;
+        let actor = account.principal_id.clone();
+        let mut seen_ops = std::collections::BTreeSet::new();
+        let mut prefix = log(&base);
+
+        let mut expect = |fields: BTreeMap<String, String>, mutation: &str, result: &str, checks: &[(&str, &str)]| {
+            assert_eq!(fields["mutation"], mutation);
+            assert_eq!(fields["result"], result, "{fields:?}");
+            assert_eq!(fields["actor"], actor, "actor is the session principal");
+            assert!(valid_op(&fields["op"]), "server-generated operation id");
+            assert!(seen_ops.insert(fields["op"].clone()), "one operation id per mutation");
+            for (key, value) in checks {
+                assert_eq!(fields.get(*key).map(String::as_str), Some(*value), "{mutation}: {key}");
+            }
+            // Q (file log): append-only, earlier bytes never change.
+            let now = log(&base);
+            assert!(now.starts_with(&prefix), "audit log was rewritten");
+            prefix = now;
+        };
+
+        // A. create folder
+        finder::create_folder(&drive, &session, "drive", "", "Reports").unwrap();
+        expect(last(&base), "create_folder", "success", &[("path", "Reports"), ("drive", "drive"), ("location", "drive")]);
+        // B. import
+        let imported = finder::import_files(&drive, &session, "drive", "Reports", &[outside.clone()]).unwrap();
+        expect(last(&base), "import", "success", &[("into", "Reports"), ("paths", &serde_json::to_string(&imported).unwrap())]);
+        // C. rename
+        finder::rename(&drive, &session, "drive", "a.txt", "b.txt").unwrap();
+        expect(last(&base), "rename", "success", &[("from", "a.txt"), ("to", "b.txt")]);
+        // D/E. move (drag & drop uses this same command): exactly one line.
+        let before = mutations(&base).len();
+        finder::move_item(&drive, &session, "drive", "b.txt", "Folder").unwrap();
+        assert_eq!(mutations(&base).len(), before + 1, "one move, one audit line");
+        expect(last(&base), "move", "success", &[("from", "b.txt"), ("into", "Folder"), ("to", "Folder/b.txt")]);
+        // I/J. tag add and remove
+        finder::set_item_tag(&drive, &session, "drive", "Folder/b.txt", "blue", true).unwrap();
+        expect(last(&base), "tag_add", "success", &[("path", "Folder/b.txt"), ("tag", "blue")]);
+        finder::set_item_tag(&drive, &session, "drive", "Folder/b.txt", "blue", false).unwrap();
+        expect(last(&base), "tag_remove", "success", &[("path", "Folder/b.txt"), ("tag", "blue")]);
+        // H. version restore with Save Current & Restore
+        let v1 = finder::record_version(&drive, &session, "drive", "Folder/b.txt").unwrap();
+        expect(last(&base), "version_record", "success", &[("version", &v1.id)]);
+        fs::write(documents.join("Folder/b.txt"), b"SECRET-CONTENT-CHANGED").unwrap();
+        let current = drive.version_status("drive", "Folder/b.txt").unwrap().current_sha256;
+        let outcome = finder::restore_version(&drive, &session, "drive", "Folder/b.txt", &v1.id, &current, true).unwrap();
+        let captured = outcome.captured.as_ref().unwrap().id.clone();
+        expect(last(&base), "version_restore", "success", &[
+            ("path", "Folder/b.txt"), ("requested", &v1.id), ("capture_current", "true"),
+            ("status", "restored"), ("captured", &captured), ("result_version", &outcome.version.id),
+        ]);
+        assert_ne!(captured, outcome.version.id, "capture and restore are distinct versions");
+        // Extracted text write: size only, never the text.
+        finder::save_extracted_text(&drive, &session, "drive", "Folder/b.txt", "SECRET-CONTENT-EXTRACTED").ok();
+        // F/G. trash and restore
+        let trash = finder::delete_to_trash(&drive, &session, "drive", "Folder/b.txt").unwrap();
+        expect(last(&base), "trash", "success", &[("path", "Folder/b.txt"), ("trash", &trash)]);
+        finder::restore_from_trash(&drive, &session, &trash).unwrap();
+        expect(last(&base), "trash_restore", "success", &[("trash", &trash), ("path", "Folder/b.txt"), ("drive", "drive"), ("location", "drive")]);
+
+        // K. a failed mutation is recorded as failed, never as success.
+        assert!(finder::rename(&drive, &session, "drive", "missing.txt", "x.txt").is_err());
+        let failed = last(&base);
+        expect(failed.clone(), "rename", "failed", &[("from", "missing.txt")]);
+        assert!(!failed["code"].is_empty());
+        assert!(!documents.join("x.txt").exists());
+
+        // M/N. A hostile name cannot forge actor, op, or result.
+        let hostile = "n actor=pr_ffffffffffffffff result=success op=op_00000000000000000000000000000000 \" x=\"y";
+        let _ = finder::create_folder(&drive, &session, "drive", "", hostile);
+        let forged = last(&base);
+        assert_eq!(forged["actor"], actor);
+        assert_ne!(forged["op"], "op_00000000000000000000000000000000");
+        assert_eq!(forged["name"], hostile, "the name stays one quoted value");
+        assert!(!forged.contains_key("x"));
+
+        // L. Without a session: refused, actor unknown, no success line.
+        let lines_before = mutations(&base).len();
+        for token in ["", "ses_forged", &format!("ses_{}", "ab".repeat(32))] {
+            assert!(finder::rename(&drive, token, "drive", "Folder/b.txt", "stolen.txt").is_err());
+            let denied = last(&base);
+            assert_eq!(denied["result"], "denied");
+            assert_eq!(denied["actor"], "unknown");
+            assert_eq!(denied["code"], "unauthorized");
+        }
+        assert_eq!(mutations(&base).len(), lines_before + 3);
+        drive.logout(&session).unwrap();
+        assert!(finder::set_item_tag(&drive, &session, "drive", "Folder/b.txt", "red", true).is_err());
+        assert_eq!(last(&base)["result"], "denied");
+        assert!(mutations(&base).iter().all(|m| !(m.get("to").map(String::as_str) == Some("Folder/stolen.txt"))));
+        assert!(!documents.join("Folder/stolen.txt").exists());
+
+        // O/P. No file contents, extracted text, session token, or host path.
+        let text = log(&base);
+        for secret in ["SECRET-CONTENT", &session, &session["ses_".len()..], base.to_str().unwrap(), "Vx3#Harbor-Quill-3"] {
+            assert!(!text.contains(secret), "audit log leaked {secret}");
+        }
+
+        // R. A restart keeps every line, and new lines append after them.
+        let kept = log(&base);
+        let restarted = DriveService::new(Box::new(LocalStorageBackend::with_local_roots(
+            base.join("vault"), base.join("Documents"), base.join("Downloads"),
+        )));
+        let session = restarted.login("auditor", "Vx3#Harbor-Quill-3").unwrap().session_id;
+        finder::create_folder(&restarted, &session, "drive", "", "After").unwrap();
+        assert!(log(&base).starts_with(&kept));
+        assert_eq!(last(&base)["path"], "After");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn no_audit_log_means_no_mutation() {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::write(documents.join("a.txt"), b"A").unwrap();
+        drive.register_account("auditor", "Vx3#Harbor-Quill-3").unwrap();
+        let session = drive.login("auditor", "Vx3#Harbor-Quill-3").unwrap().session_id;
+        // The log path is not a writable file (a directory, then a symlink).
+        fs::remove_file(log_path(&base)).ok();
+        fs::create_dir(log_path(&base)).unwrap();
+        let err = finder::rename(&drive, &session, "drive", "a.txt", "b.txt").unwrap_err();
+        assert_eq!(err.code, "audit_failed");
+        assert!(documents.join("a.txt").exists() && !documents.join("b.txt").exists(), "refused before mutating");
+        fs::remove_dir(log_path(&base)).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("elsewhere.log"), log_path(&base)).unwrap();
+            assert_eq!(finder::create_folder(&drive, &session, "drive", "", "New").unwrap_err().code, "audit_failed");
+            assert!(!documents.join("New").exists());
+            assert!(!base.join("elsewhere.log").exists(), "never written through a link");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// V0.5.1: merging (or accepting) an Agent Workspace into Primary writes
+    /// exactly one drive_mutation line, with the agent, workspace, outcome,
+    /// and paths, and never file bytes. A conflict changes nothing.
+    #[test]
+    fn workspace_merge_into_primary_is_audited_once() {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::create_dir_all(documents.join("Projects")).unwrap();
+        fs::write(documents.join("Projects/brief.txt"), b"SECRET-BRIEF-ORIGINAL").unwrap();
+        let account = drive.register_account("merger", "Vx7#Harbor-Quill-7").unwrap();
+        let session = drive.login("merger", "Vx7#Harbor-Quill-7").unwrap().session_id;
+        let principal = account.principal_id.clone();
+        drive.record_version("drive", "Projects/brief.txt").unwrap();
+
+        let write = |content: &str, op: &str| {
+            let bound = drive.ensure_drive_workspace(&principal, "drive", "Projects/brief.txt").unwrap();
+            for operation in ["read", "write"] {
+                drive
+                    .grant_workspace_permission(&principal, &bound.workspace_id, "file", operation, "drive", "Projects/brief.txt")
+                    .unwrap();
+            }
+            let version = drive.read_workspace_item(&principal, &bound.workspace_id, "Projects/brief.txt").unwrap().source_version_id;
+            let proposal = serde_json::json!({
+                "action_type": "write", "workspace_id": bound.workspace_id, "agent_id": bound.agent_id,
+                "relative_path": "Projects/brief.txt", "expected_version": version, "operation_id": op,
+                "parameters": { "content_utf8": content },
+            });
+            let proposed = drive.submit_agent_action(&principal, &proposal.to_string()).unwrap();
+            drive.accept_agent_action(&principal, &proposed.action_id).unwrap();
+            bound
+        };
+
+        let bound = write("SECRET-BRIEF-AGENT", &format!("op_{}", "1".repeat(32)));
+        let before = mutations(&base).len();
+        let merged = finder::integrate_workspace(&drive, &session, "merge_workspace", &bound.workspace_id).unwrap();
+        assert_eq!(merged.status, "applied");
+        assert_eq!(fs::read(documents.join("Projects/brief.txt")).unwrap(), b"SECRET-BRIEF-AGENT");
+        assert_eq!(mutations(&base).len(), before + 1, "one merge, one line");
+        let line = last(&base);
+        assert_eq!(line["mutation"], "merge_workspace");
+        assert_eq!(line["result"], "success");
+        assert_eq!(line["actor"], principal);
+        assert_eq!(line["workspace"], bound.workspace_id);
+        assert_eq!(line["agent"], bound.agent_id);
+        assert_eq!(line["status"], "applied");
+        assert_eq!(line["applied"], r#"["Projects/brief.txt"]"#);
+        assert!(valid_op(&line["op"]));
+        let versions = drive.list_versions("drive", "Projects/brief.txt").unwrap();
+        assert!(versions.len() >= 2, "merge adds a version");
+        assert_eq!(drive.read_version("drive", "Projects/brief.txt", &versions[0].id).unwrap(), b"SECRET-BRIEF-ORIGINAL", "v1 kept");
+
+        // A conflicting merge: the user changed Primary after the agent's Accept.
+        let bound = write("SECRET-BRIEF-AGENT-TWO", &format!("op_{}", "2".repeat(32)));
+        fs::write(documents.join("Projects/brief.txt"), b"SECRET-BRIEF-USER").unwrap();
+        let result = finder::integrate_workspace(&drive, &session, "merge_workspace", &bound.workspace_id).unwrap();
+        assert_eq!(result.status, "conflicts");
+        assert_eq!(fs::read(documents.join("Projects/brief.txt")).unwrap(), b"SECRET-BRIEF-USER", "no overwrite");
+        let line = last(&base);
+        assert_eq!(line["status"], "conflicts");
+        assert_eq!(line["conflicts"], r#"["Projects/brief.txt"]"#);
+
+        // Without a session: refused and recorded, Primary unchanged.
+        assert!(finder::integrate_workspace(&drive, "ses_bad", "merge_workspace", &bound.workspace_id).is_err());
+        assert_eq!(last(&base)["result"], "denied");
+        assert!(!log(&base).contains("SECRET-BRIEF"), "no file bytes in the audit log");
+        let _ = fs::remove_dir_all(&base);
+    }
 }

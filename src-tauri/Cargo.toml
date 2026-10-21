@@ -24,8 +24,20 @@ tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+argon2 = "0.5"
+getrandom = "0.3"
 dirs = "6"
+libc = "0.2.189"
 lopdf = "0.45.0"
+# DOCX text extraction (V0.6.1): raw-DEFLATE inflate with an output limit and
+# a streaming XML reader. Both were already in the lockfile through Tauri.
+miniz_oxide = "0.8"
+quick-xml = "0.42"
+ureq = "2"
+# Session tokens are wiped from buffers ARXSHIP owns when they are dropped
+# (phase 6.2). Already in the lockfile through other crates.
+zeroize = "1.9"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
@@ -34,3 +46,11 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+# macOS device-owner authentication (Touch ID / Mac login password) for
+# account rescue. Same objc2 family Tauri already uses; no new runtime.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }

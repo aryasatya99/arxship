@@ -1,12 +1,39 @@
+pub mod cache;
 mod commands;
 mod drive;
+pub mod mount;
+mod owner_auth;
+mod password_policy;
+mod document_text;
+mod extract_worker;
+mod open_policy;
+mod native_session;
+mod api_proxy;
+mod remote;
 mod storage;
 
+use tauri::Manager;
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// `Some(exit code)` when this process was started as a document parsing
+/// worker (see `extract_worker`); `main` must then exit without starting
+/// the app.
+pub fn extract_worker_main() -> Option<i32> {
+    extract_worker::main_from_args()
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .manage(commands::PendingNativeDrop::new())
+        .on_webview_event(|webview, event| {
+            if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                webview
+                    .state::<commands::PendingNativeDrop>()
+                    .store(paths.clone());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::initialize_vault,
             commands::list_documents,
@@ -18,12 +45,90 @@ pub fn run() {
             commands::list_trash,
             commands::restore_item,
             commands::search_drive,
+            commands::collect_rag_sources,
+            commands::ask_chat,
+            commands::ask_action_draft,
             commands::get_item_metadata,
             commands::open_item,
             commands::import_document,
             commands::import_document_to_folder,
+            commands::import_native_drop,
             commands::extract_pdf_text,
-            commands::save_extracted_text
+            commands::save_extracted_text,
+            commands::extract_document_text,
+            commands::record_file_version,
+            commands::list_file_versions,
+            commands::read_file_version,
+            commands::item_tags,
+            commands::set_item_tag,
+            commands::drive_tag_map,
+            commands::tagged_drive_items,
+            commands::file_version_status,
+            commands::restore_file_version,
+            commands::register_account,
+            commands::login,
+            commands::rescue_account,
+            commands::recover_with_key,
+            commands::logout,
+            commands::resume_session,
+            commands::claim_legacy_principal,
+            commands::create_fork,
+            commands::list_forks,
+            commands::get_fork,
+            commands::read_fork_item,
+            commands::delete_fork,
+            commands::create_agent,
+            commands::get_agent,
+            commands::drive_workspace_context,
+            commands::drive_workspace_activity,
+            commands::ensure_drive_workspace,
+            commands::create_workspace,
+            commands::get_workspace,
+            commands::grant_workspace_permission,
+            commands::revoke_workspace_permission,
+            commands::list_workspace_permissions,
+            commands::authorize_workspace_operation,
+            commands::read_workspace_item,
+            commands::workspace_item_exists,
+            commands::write_workspace_file,
+            commands::create_workspace_file,
+            commands::create_workspace_folder,
+            commands::delete_workspace_item,
+            commands::rename_workspace_item,
+            commands::move_workspace_item,
+            commands::review_workspace,
+            commands::accept_workspace,
+            commands::reject_workspace,
+            commands::merge_workspace,
+            commands::workspace_merge_preflight,
+            commands::workspace_change_diff,
+            commands::reopen_workspace,
+            commands::close_workspace,
+            commands::submit_agent_action,
+            commands::accept_agent_action,
+            commands::reject_agent_action,
+            commands::create_automation,
+            commands::run_automation,
+            commands::set_automation_enabled,
+            commands::drive_automation_state,
+            commands::run_due_automations,
+            commands::evaluate_change_automations,
+            remote::remote_register,
+            remote::remote_login,
+            remote::remote_logout,
+            remote::remote_create_drive,
+            remote::remote_list_drives,
+            remote::remote_list_directory,
+            remote::remote_stat,
+            remote::remote_read_file,
+            remote::remote_write_file,
+            remote::remote_create_folder,
+            remote::remote_rename,
+            remote::remote_move,
+            remote::remote_delete,
+            remote::remote_list_versions,
+            remote::remote_read_version,
+            remote::remote_restore_version
         ])
         .run(tauri::generate_context!())
         .expect("error while running ARXSHIP");
