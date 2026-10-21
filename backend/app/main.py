@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db, optional_env_setting
-from app.routes.documents import router as documents_router
+from app.routes.documents import MAX_UPLOAD_BYTES, router as documents_router
 from app.routes.public_api import public_error_response, router as public_api_router
 from app.routes.remote_drive import remote_error_response, router as remote_drive_router
 from app.services.remote_drive import RemoteError, current_request_id, reset_request_id, set_request_id
@@ -50,84 +50,55 @@ STILL_INDEXING = (
 NOT_INDEXED = "ARXSHIP could not index these documents, so it has not answered."
 
 
-class ChatBodyLimit:
-    """Refuse an Ask body over the limit with HTTP 413 before the route runs:
-    before parsing, authentication, indexing, or any model call. The body is
-    read up to the limit whether or not Content-Length is sent, then handed
-    on unchanged."""
-
-    def __init__(self, app, limit_bytes: int):
-        self.app = app
-        self.limit = limit_bytes
-
-    async def __call__(self, scope, receive, send):
-        path = scope.get("path", "") if scope["type"] == "http" else ""
-        if path != "/chat" and not path.startswith("/chat/"):
-            await self.app(scope, receive, send)
-            return
-
-        too_large = JSONResponse(status_code=413, content={"detail": CHAT_TOO_LARGE})
-        for name, value in scope.get("headers", []):
-            if name == b"content-length":
-                try:
-                    declared = int(value)
-                except ValueError:
-                    declared = self.limit + 1
-                if declared > self.limit:
-                    await too_large(scope, receive, send)
-                    return
-
-        body = bytearray()
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            body.extend(message.get("body", b""))
-            if len(body) > self.limit:
-                await too_large(scope, receive, send)
-                return
-            if not message.get("more_body", False):
-                break
-
-        delivered = False
-
-        async def replay():
-            nonlocal delivered
-            if not delivered:
-                delivered = True
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
-            return await receive()
-
-        await self.app(scope, replay, send)
+MAX_JSON_BODY_BYTES = MAX_PUBLIC_JSON_BYTES
+UPLOAD_FORM_OVERHEAD_BYTES = 64 * 1024
 
 
-class PublicBodyLimit:
-    """Public API body limits (64 KiB JSON, 32 MiB file PUT) as HTTP 400
-    "Request is too large", before authentication or parsing. Like
-    ChatBodyLimit, the body is read up to the limit whether or not
-    Content-Length is sent, so a chunked body cannot bypass it."""
+def _public_too_large():
+    request_id = current_request_id()
+    return JSONResponse(
+        status_code=400,
+        content={"error": {"code": "invalid_request", "message": "Request is too large", "request_id": request_id}},
+        headers={"X-Request-Id": request_id},
+    )
+
+
+def body_limit_for(method: str, path: str):
+    """(limit in bytes, response factory) for a request body, chosen by
+    path prefix. Each refusal matches what that prefix already returned for
+    an oversized declared Content-Length or file."""
+
+    if path == "/chat" or path.startswith("/chat/"):
+        return MAX_CHAT_BODY_BYTES, lambda: JSONResponse(status_code=413, content={"detail": CHAT_TOO_LARGE})
+    uploading = method == "PUT" and path.endswith("/content")
+    if path.startswith("/api/v1"):
+        return (MAX_PUBLIC_FILE_BYTES if uploading else MAX_PUBLIC_JSON_BYTES), _public_too_large
+    if path.startswith("/remote/"):
+        message = "File is too large" if uploading else "Request is too large"
+        return (MAX_PUBLIC_FILE_BYTES if uploading else MAX_JSON_BODY_BYTES), (
+            lambda: remote_error_response(RemoteError(400, "validation", message)))
+    if path == "/documents/upload":
+        return MAX_UPLOAD_BYTES + UPLOAD_FORM_OVERHEAD_BYTES, (
+            lambda: JSONResponse(status_code=413, content={"detail": "The file is too large."}))
+    return MAX_JSON_BODY_BYTES, lambda: JSONResponse(status_code=413, content={"detail": "Request is too large."})
+
+
+class BodyLimit:
+    """Refuse a request body over its limit before the route runs: before
+    parsing, authentication, or any model call. Bytes are counted from
+    receive(), so a chunked body or one without Content-Length is limited
+    too; on the first byte past the limit the request is refused and the
+    rest is never read. A body within the limit is handed on unchanged."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        path = scope.get("path", "") if scope["type"] == "http" else ""
-        method = scope.get("method", "")
-        if not path.startswith("/api/v1") or method not in {"POST", "PUT", "PATCH"}:
+        if scope["type"] != "http" or scope.get("method") in {"GET", "HEAD", "OPTIONS", "DELETE"}:
             await self.app(scope, receive, send)
             return
 
-        limit = MAX_PUBLIC_FILE_BYTES if method == "PUT" and path.endswith("/content") else MAX_PUBLIC_JSON_BYTES
-
-        async def too_large():
-            request_id = current_request_id()
-            response = JSONResponse(
-                status_code=400,
-                content={"error": {"code": "invalid_request", "message": "Request is too large", "request_id": request_id}},
-                headers={"X-Request-Id": request_id},
-            )
-            await response(scope, receive, send)
-
+        limit, too_large = body_limit_for(scope.get("method", ""), scope.get("path", ""))
         for name, value in scope.get("headers", []):
             if name == b"content-length":
                 try:
@@ -135,18 +106,22 @@ class PublicBodyLimit:
                 except ValueError:
                     declared = limit + 1
                 if declared > limit:
-                    await too_large()
+                    await too_large()(scope, receive, send)
                     return
 
-        body = bytearray()
+        chunks = []
+        size = 0
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
                 return
-            body.extend(message.get("body", b""))
-            if len(body) > limit:
-                await too_large()
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > limit:
+                chunks.clear()
+                await too_large()(scope, receive, send)
                 return
+            chunks.append(chunk)
             if not message.get("more_body", False):
                 break
 
@@ -156,7 +131,9 @@ class PublicBodyLimit:
             nonlocal delivered
             if not delivered:
                 delivered = True
-                return {"type": "http.request", "body": bytes(body), "more_body": False}
+                body = b"".join(chunks)
+                chunks.clear()
+                return {"type": "http.request", "body": body, "more_body": False}
             return await receive()
 
         await self.app(scope, replay, send)
@@ -186,8 +163,7 @@ app = FastAPI(
     ),
 )
 
-app.add_middleware(ChatBodyLimit, limit_bytes=MAX_CHAT_BODY_BYTES)
-app.add_middleware(PublicBodyLimit)
+app.add_middleware(BodyLimit)
 
 app.add_middleware(
     CORSMiddleware,
