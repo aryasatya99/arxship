@@ -1,0 +1,14 @@
+{
+  "name": "@arxship/sdk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local TypeScript client for the ARXSHIP Public API v1. This package is not published.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types test/client.test.ts",
+    "build": "tsc --noEmit -p tsconfig.json"
+  }
+}

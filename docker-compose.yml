@@ -1,33 +1,31 @@
 services:
 
   postgres:
-    image: pgvector/pgvector:pg16
+    image: pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
     container_name: vfs-postgres
     restart: unless-stopped
+    # Credentials come from the git-ignored .env next to this file.
+    # They only initialize an empty data volume; see README for rotation.
     environment:
-      POSTGRES_DB: vfs
-      POSTGRES_USER: vfs
-      POSTGRES_PASSWORD: ***REMOVED***
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    # Loopback only. The database is not reachable from the network.
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U vfs -d vfs"]
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
       timeout: 5s
       retries: 10
 
-  redis:
-    image: redis:7-alpine
-    container_name: vfs-redis
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    command: redis-server --appendonly yes
+# Redis was removed: no ARXSHIP code path uses it.
 
 volumes:
+  # The existing development data. Pinned by name so Compose never
+  # creates a new, empty volume for this project.
   postgres_data:
-  redis_data:
+    external: true
+    name: vfs-ai_postgres_data
