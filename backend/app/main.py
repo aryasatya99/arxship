@@ -386,12 +386,6 @@ async def chat(
             detail=str(error),
         )
 
-    except ValueError as error:
-        raise HTTPException(
-            status_code=404,
-            detail="Ask request could not be completed.",
-        ) from error
-
     except ProviderError as error:
         db.rollback()
         log_failure("POST /chat", 503, error)
