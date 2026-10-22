@@ -3,6 +3,8 @@ use std::sync::Mutex;
 
 use tauri_plugin_dialog::DialogExt;
 
+pub mod backup;
+
 use crate::drive::DriveService;
 use crate::native_session;
 use crate::storage::{
@@ -142,6 +144,18 @@ pub(crate) mod finder {
                 Err(err)
             }
         }
+    }
+
+    /// A whole-vault operation (backup, restore, deleting an old vault):
+    /// session check and one audit line, like every Drive mutation.
+    pub(crate) fn audited_vault<T>(
+        drive: &DriveService,
+        token: &str,
+        mutation: &str,
+        target: Fields,
+        run: impl FnOnce() -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        audited(drive, token, mutation, "drive", target, run, |_| Vec::new())
     }
 
     fn audited<T>(

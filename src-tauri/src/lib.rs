@@ -27,6 +27,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(commands::PendingNativeDrop::new())
+        .manage(commands::backup::BackupTargets::default())
         .on_webview_event(|webview, event| {
             if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
                 webview
@@ -36,6 +37,14 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::initialize_vault,
+            commands::backup::vault_backup_status,
+            commands::backup::choose_backup_destination,
+            commands::backup::start_vault_backup,
+            commands::backup::choose_backup_file,
+            commands::backup::inspect_backup,
+            commands::backup::start_vault_restore,
+            commands::backup::cancel_vault_operation,
+            commands::backup::delete_previous_vault,
             commands::list_documents,
             commands::list_directory,
             commands::create_folder,

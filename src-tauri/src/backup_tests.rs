@@ -731,6 +731,8 @@ fn backup_and_restore_timing() {
         }
     }
     let archive = home.join("timing.arxbackup");
+    // Production cost: scrypt work factor 18, as real backups use.
+    test_hooks::WORK_FACTOR.with(|factor| factor.set(Some(18)));
     let started = Instant::now();
     let summary = backend.create_backup(&archive, PASSWORD).unwrap();
     let backup = started.elapsed();
@@ -748,8 +750,169 @@ fn backup_and_restore_timing() {
         summary.lock_held_us,
         summary.snapshot,
         restore,
-        SCRYPT_WORK_FACTOR
+        test_hooks::WORK_FACTOR.with(|factor| factor.get()).unwrap()
     );
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(target.parent().unwrap());
+}
+
+// ------------------------------------------------- Settings support (M5)
+
+#[test]
+fn the_backup_state_is_recorded_but_never_archived() {
+    let fx = Fixture::new();
+    assert_eq!(fx.backend.backup_state(), None);
+    let archive = fx.archive("state");
+    fx.backend.create_backup(&archive, PASSWORD).unwrap();
+    let state = fx.backend.backup_state().expect("a backup records its state");
+    assert_eq!(state.file_name, "state.arxbackup");
+    let raw = fs::read_to_string(fx.root.join(BACKUP_STATE)).unwrap();
+    assert!(!raw.contains(PASSWORD) && !raw.contains(fx.out.to_str().unwrap()), "only the time and file name: {raw}");
+
+    // A second backup does not carry the first one's note.
+    let second = fx.archive("state-2");
+    fx.backend.create_backup(&second, PASSWORD).unwrap();
+    let (staging, _) = unpack(&second, PASSWORD);
+    assert!(!staging.join(BACKUP_STATE).exists(), "backup-state.json entered the archive");
+    let _ = fs::remove_dir_all(&staging);
+
+    // The restored vault is that backup: its note says so.
+    fx.backend.restore_backup(&second, PASSWORD).unwrap();
+    assert_eq!(fx.backend.backup_state().unwrap().file_name, "state-2.arxbackup");
+}
+
+#[test]
+fn a_restore_is_refused_while_an_agent_action_or_merge_runs() {
+    let r = restorable();
+    let actions = r.fx.root.join("agent-actions/records");
+    fs::create_dir_all(&actions).unwrap();
+    fs::write(actions.join("act_live.json"), br#"{"status":"applying"}"#).unwrap();
+    assert_eq!(code(r.fx.backend.restore_backup(&r.archive, PASSWORD)), "recovery_required");
+    fs::remove_file(actions.join("act_live.json")).unwrap();
+
+    let journal = r.fx.root.join("metadata/merge-journal/records");
+    fs::create_dir_all(&journal).unwrap();
+    fs::write(journal.join("op_live.json"), b"{}").unwrap();
+    assert_eq!(code(r.fx.backend.restore_backup(&r.archive, PASSWORD)), "recovery_required");
+    fs::remove_file(journal.join("op_live.json")).unwrap();
+    assert!(siblings(&r.fx.root).is_empty(), "{:?}", siblings(&r.fx.root));
+    assert!(tree(&r.fx.root).contains_key("documents/Projects/after-backup.txt"), "the vault was replaced");
+}
+
+fn recorded(run: impl FnOnce(&Progress)) -> Vec<ProgressEvent> {
+    let events = std::cell::RefCell::new(Vec::new());
+    let cancel = AtomicBool::new(false);
+    let report = |event: ProgressEvent| events.borrow_mut().push(event);
+    run(&Progress::new(&report, &cancel));
+    events.into_inner()
+}
+
+/// Stage names in order, each once.
+fn stages(events: &[ProgressEvent]) -> Vec<&'static str> {
+    let mut seen = Vec::new();
+    for event in events {
+        if seen.last() != Some(&event.stage) {
+            seen.push(event.stage);
+        }
+    }
+    seen
+}
+
+#[test]
+fn backup_and_restore_report_their_stages_in_order() {
+    let r = restorable();
+    let backup = recorded(|progress| {
+        r.fx.backend.create_backup_with(&r.fx.archive("progress"), PASSWORD, progress).unwrap();
+    });
+    assert_eq!(stages(&backup), ["snapshot", "writing"]);
+    let last = backup.last().unwrap();
+    assert!(last.total > 0 && last.done == last.total, "{last:?}");
+    assert!(backup.iter().all(|event| event.operation == "backup" && event.can_cancel));
+
+    let restore = recorded(|progress| {
+        r.fx.backend.restore_backup_with(&r.archive, PASSWORD, progress).unwrap();
+    });
+    assert_eq!(stages(&restore), ["verifying", "extracting", "checking", "replacing"]);
+    for event in &restore {
+        assert_eq!(event.can_cancel, event.stage != "replacing", "{event:?}");
+        assert!(event.done <= event.total || event.total == 0, "{event:?}");
+    }
+}
+
+#[test]
+fn cancel_before_the_swap_changes_nothing() {
+    for stop_at in ["verifying", "extracting", "checking"] {
+        let r = restorable();
+        let cancel = AtomicBool::new(false);
+        let report = |event: ProgressEvent| {
+            if event.stage == stop_at {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        };
+        let result = r.fx.backend.restore_backup_with(&r.archive, PASSWORD, &Progress::new(&report, &cancel));
+        assert_eq!(code(result), "cancelled", "{stop_at}");
+        assert_eq!(tree(&r.fx.root), r.after_backup, "{stop_at}: the vault changed");
+        assert!(siblings(&r.fx.root).is_empty(), "{stop_at}: {:?}", siblings(&r.fx.root));
+        assert!(r.fx.backend.vault_keychain_holds_a_session(), "{stop_at}: the session was dropped");
+    }
+
+    // Once replacing starts, Cancel no longer stops it.
+    let r = restorable();
+    let cancel = AtomicBool::new(false);
+    let report = |event: ProgressEvent| {
+        if event.stage == "replacing" {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    r.fx.backend.restore_backup_with(&r.archive, PASSWORD, &Progress::new(&report, &cancel)).unwrap();
+    assert_eq!(tree(&r.fx.root), r.at_backup);
+
+    // A cancelled backup leaves no file behind.
+    let fx = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let report = |event: ProgressEvent| {
+        if event.stage == "writing" {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    };
+    let archive = fx.archive("cancelled");
+    assert_eq!(code(fx.backend.create_backup_with(&archive, PASSWORD, &Progress::new(&report, &cancel))), "cancelled");
+    assert!(!archive.exists(), "a cancelled backup left a file");
+    assert_eq!(fx.backend.backup_state(), None);
+}
+
+#[test]
+fn old_vaults_are_listed_and_deleted_only_by_their_name() {
+    let r = restorable();
+    assert!(r.fx.backend.previous_vaults().is_empty());
+    r.fx.backend.restore_backup(&r.archive, PASSWORD).unwrap();
+    let listed = r.fx.backend.previous_vaults();
+    assert_eq!(listed.len(), 1);
+    let old = &listed[0];
+    assert!(old.created_utc.as_deref().is_some_and(|time| time.ends_with('Z')), "{old:?}");
+    assert!(old.bytes > 300_000, "{old:?}");
+
+    let vault_name = r.fx.root.file_name().unwrap().to_str().unwrap().to_string();
+    for wrong in [vault_name.as_str(), "../etc", ".", "", "x.before-restore-1"] {
+        assert_eq!(code(r.fx.backend.delete_previous_vault(wrong)), "not_found", "{wrong:?}");
+    }
+    assert!(r.fx.root.is_dir());
+    r.fx.backend.delete_previous_vault(&old.name).unwrap();
+    assert!(r.fx.backend.previous_vaults().is_empty());
+    assert_eq!(tree(&r.fx.root), r.at_backup, "deleting the old vault touched the vault");
+}
+
+#[test]
+fn the_restore_preview_reads_the_manifest_and_checks_the_password() {
+    let fx = Fixture::new();
+    let archive = fx.archive("preview");
+    let summary = fx.backend.create_backup(&archive, PASSWORD).unwrap();
+    let preview = read_backup_summary(&archive, PASSWORD).unwrap();
+    assert_eq!((preview.files, preview.bytes), (summary.files, summary.bytes));
+    assert_eq!(preview.app_version, env!("CARGO_PKG_VERSION"));
+    assert!(preview.created_utc.ends_with('Z'), "{}", preview.created_utc);
+    assert_eq!(code(read_backup_summary(&archive, "violet-Anchor-7391-drifT")), "wrong_password");
+    let not_a_backup = fx.out.join("x.arxbackup");
+    fs::write(&not_a_backup, b"nope").unwrap();
+    assert_eq!(code(read_backup_summary(&not_a_backup, PASSWORD)), "backup_corrupt");
 }

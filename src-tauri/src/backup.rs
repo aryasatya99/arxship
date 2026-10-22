@@ -32,10 +32,12 @@ use super::{LocalStorageBackend, StorageError};
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const BACKUP_FORMAT: &str = "arxship-vault-backup";
@@ -51,14 +53,17 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 /// Every vault lock (see `vault_lock_file`), outermost first.
 const VAULT_LOCKS: [&str; 6] = ["merge-journal", "agent", "workspace-content", "fork", "primary", "identity"];
 /// Vault-relative paths that never enter a backup.
-const EXCLUDED: [&str; 6] = [
+const EXCLUDED: [&str; 7] = [
     "metadata/identity/sessions",
     "metadata/identity/attempts",
     "metadata/identity/recovery-attempts",
     "metadata/identity/revocations",
     "metadata/locks",
     "metadata/merge-journal",
+    // When this vault was last backed up; per vault, and restore writes it.
+    BACKUP_STATE,
 ];
+const BACKUP_STATE: &str = "metadata/backup-state.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
@@ -117,6 +122,71 @@ pub struct RestoreSummary {
     pub previous: Option<String>,
 }
 
+/// When this vault was last backed up (`metadata/backup-state.json`): the
+/// UTC time and the file name only. Never in an archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupState {
+    pub last_backup_utc: String,
+    pub file_name: String,
+}
+
+/// An old vault kept beside this one by a restore.
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviousVault {
+    pub name: String,
+    pub created_utc: Option<String>,
+    pub bytes: u64,
+}
+
+/// One progress step for the window, in stage order. Backup: `snapshot`,
+/// `writing`. Restore: `verifying`, `extracting`, `checking`, `replacing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgressEvent {
+    pub operation: &'static str,
+    pub stage: &'static str,
+    pub done: u64,
+    pub total: u64,
+    /// False from the moment a restore starts replacing the vault.
+    pub can_cancel: bool,
+}
+
+/// Progress reports and the Cancel flag. Cancel is honoured at every step
+/// of a backup, and of a restore until it starts replacing the vault.
+pub struct Progress<'a> {
+    report: &'a dyn Fn(ProgressEvent),
+    cancel: &'a AtomicBool,
+    last: Cell<Option<(&'static str, Instant)>>,
+}
+
+impl<'a> Progress<'a> {
+    pub fn new(report: &'a dyn Fn(ProgressEvent), cancel: &'a AtomicBool) -> Self {
+        Self { report, cancel, last: Cell::new(None) }
+    }
+
+    fn stage(&self, operation: &'static str, stage: &'static str, done: u64, total: u64) {
+        self.last.set(Some((stage, Instant::now())));
+        (self.report)(ProgressEvent { operation, stage, done, total, can_cancel: stage != "replacing" });
+    }
+
+    /// At most about ten reports a second, plus the first and last of a stage.
+    fn bytes(&self, operation: &'static str, stage: &'static str, done: u64, total: u64) {
+        let due = match self.last.get() {
+            Some((last, at)) => last != stage || done >= total || at.elapsed().as_millis() >= 100,
+            None => true,
+        };
+        if due {
+            self.stage(operation, stage, done, total);
+        }
+    }
+
+    fn check(&self) -> Result<(), StorageError> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(StorageError::new("cancelled", "Cancelled. Nothing was changed."));
+        }
+        Ok(())
+    }
+}
+
 /// The backup password: the account password policy, and never a recovery key.
 pub fn check_backup_password(password: &str) -> Result<(), StorageError> {
     crate::password_policy::check(password, "")?;
@@ -140,7 +210,14 @@ fn snapshot_unavailable() -> StorageError {
 impl LocalStorageBackend {
     /// Write an encrypted backup of this vault to `destination` (a new
     /// `.arxbackup` file outside the vault).
+    /// Without progress or Cancel (tests).
+    #[cfg(test)]
     pub fn create_backup(&self, destination: &Path, password: &str) -> Result<BackupSummary, StorageError> {
+        let cancel = AtomicBool::new(false);
+        self.create_backup_with(destination, password, &Progress::new(&|_| {}, &cancel))
+    }
+
+    pub fn create_backup_with(&self, destination: &Path, password: &str, progress: &Progress) -> Result<BackupSummary, StorageError> {
         check_backup_password(password)?;
         let vault = self.vault_root()?;
         let destination = new_destination(destination, &vault)?;
@@ -151,6 +228,8 @@ impl LocalStorageBackend {
         }
         let snapshot_root = staging.path.join(VAULT_PREFIX);
 
+        progress.check()?;
+        progress.stage("backup", "snapshot", 0, 0);
         let (lock_wait_us, lock_held_us, snapshot) = self.snapshot_into(&vault, &snapshot_root)?;
         refuse_unfinished_recovery(&snapshot_root)?;
         for excluded in EXCLUDED {
@@ -167,10 +246,12 @@ impl LocalStorageBackend {
             entries,
         };
         let (files, bytes) = totals(&manifest.entries);
-        if let Err(err) = write_archive(&destination, password, &snapshot_root, &manifest) {
+        if let Err(err) = write_archive_with(&destination, password, &snapshot_root, &manifest, progress) {
             let _ = fs::remove_file(&destination);
             return Err(err);
         }
+        let file_name = destination.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+        write_backup_state(&vault, &BackupState { last_backup_utc: manifest.created_utc.clone(), file_name });
         Ok(BackupSummary { files, bytes, lock_wait_us, lock_held_us, snapshot })
     }
 
@@ -198,9 +279,21 @@ impl LocalStorageBackend {
 
     /// Replace this vault with the backup's. The old vault is kept beside it
     /// as `<vault>.before-restore-<UTC>`; the Keychain session is forgotten.
+    /// Without progress or Cancel (tests).
+    #[cfg(test)]
     pub fn restore_backup(&self, archive: &Path, password: &str) -> Result<RestoreSummary, StorageError> {
-        let verified = read_archive(archive, password, None)?;
+        let cancel = AtomicBool::new(false);
+        self.restore_backup_with(archive, password, &Progress::new(&|_| {}, &cancel))
+    }
+
+    pub fn restore_backup_with(&self, archive: &Path, password: &str, progress: &Progress) -> Result<RestoreSummary, StorageError> {
+        progress.stage("restore", "verifying", 0, 0);
+        let verified = read_archive_with(archive, password, None, progress, "verifying")?;
         let place = Place::of(&self.vault_root)?;
+        let vault = place.vault();
+        if fs::symlink_metadata(&vault).is_ok() {
+            refuse_unfinished_recovery(&vault)?;
+        }
         if fs::symlink_metadata(place.journal()).is_ok() {
             return Err(StorageError::new(
                 "recovery_required",
@@ -208,17 +301,19 @@ impl LocalStorageBackend {
             ));
         }
         check_free_space(&place.parent, verified.bytes)?;
+        progress.check()?;
 
         let mut staging = Staging::create(&place, "restore")?;
-        read_archive(archive, password, Some(&staging.path))?;
+        read_archive_with(archive, password, Some(&staging.path), progress, "extracting")?;
         // Every file was handed to the disk; one full sync makes them durable
         // before the swap can make them the vault.
         File::open(&staging.path)
             .and_then(|folder| folder.sync_all())
             .map_err(|_| StorageError::io("Failed to save the unpacked vault"))?;
         crash_point(&mut staging, "after_extract")?;
+        // The last moment Cancel is honoured.
+        progress.check()?;
 
-        let vault = place.vault();
         let previous = match fs::symlink_metadata(&vault) {
             Ok(_) => Some(place.previous_name()),
             Err(_) => None,
@@ -227,6 +322,11 @@ impl LocalStorageBackend {
             Some(_) => self.vault_locks()?,
             None => Vec::new(),
         };
+        // Checked again under the locks: nothing may start meanwhile.
+        if previous.is_some() {
+            refuse_unfinished_recovery(&vault)?;
+        }
+        progress.stage("restore", "replacing", 0, 0);
         let journal = RestoreJournal { staging: staging.name.clone(), previous: previous.clone() };
         write_journal(&place, &journal)?;
         crash_point(&mut staging, "after_journal")?;
@@ -256,7 +356,56 @@ impl LocalStorageBackend {
         self.clear_vault_keychain();
         fs::remove_file(place.journal()).map_err(|_| StorageError::io("Failed to finish the restore"))?;
         sync_dir(&place.parent);
+        // The restored vault is exactly that backup.
+        let file_name = archive.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+        write_backup_state(&vault, &BackupState { last_backup_utc: verified.created_utc.clone(), file_name });
         Ok(RestoreSummary { files: verified.files, bytes: verified.bytes, previous })
+    }
+
+    /// Whether `folder` is on the vault's disk: a backup there does not
+    /// survive losing this Mac (Settings warns).
+    pub fn is_on_vault_volume(&self, folder: &Path) -> bool {
+        self.vault_root().map(|vault| same_volume(&vault, folder)).unwrap_or(false)
+    }
+
+    /// When this vault was last backed up, if ever.
+    pub fn backup_state(&self) -> Option<BackupState> {
+        let vault = self.vault_root().ok()?;
+        serde_json::from_slice(&fs::read(vault.join(BACKUP_STATE)).ok()?).ok()
+    }
+
+    /// Old vaults kept beside this one by restores, newest first.
+    pub fn previous_vaults(&self) -> Vec<PreviousVault> {
+        let Ok(place) = Place::of(&self.vault_root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PreviousVault> = fs::read_dir(&place.parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                let is_dir = fs::symlink_metadata(entry.path()).ok()?.is_dir();
+                (place.is_previous_name(&name) && is_dir).then(|| PreviousVault {
+                    created_utc: previous_time(&name, &place.name),
+                    bytes: tree_bytes(&entry.path()),
+                    name,
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| b.name.cmp(&a.name));
+        found
+    }
+
+    /// Permanently delete one old vault kept by a restore.
+    pub fn delete_previous_vault(&self, name: &str) -> Result<(), StorageError> {
+        let place = Place::of(&self.vault_root)?;
+        let path = place.parent.join(name);
+        let is_dir = fs::symlink_metadata(&path).map(|meta| meta.is_dir()).unwrap_or(false);
+        if !place.is_previous_name(name) || !is_dir {
+            return Err(StorageError::not_found("That old vault does not exist"));
+        }
+        fs::remove_dir_all(&path).map_err(|_| StorageError::io("Failed to delete the old vault"))
     }
 
     /// At startup: finish or undo a restore cut off during the swap, so the
@@ -327,6 +476,7 @@ impl LocalStorageBackend {
 
 /// Check an archive: password, every chunk's authentication, the manifest,
 /// and every entry's kind, size, and hash. Nothing is written.
+#[cfg(test)]
 pub fn verify_backup(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
     read_archive(path, password, None)
 }
@@ -466,6 +616,37 @@ fn hand_to_disk(file: &File) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Best effort: a finished backup is not undone because its note failed.
+fn write_backup_state(vault: &Path, state: &BackupState) {
+    let Ok(bytes) = serde_json::to_vec(state) else { return };
+    let target = vault.join(BACKUP_STATE);
+    let temporary = target.with_extension("json.tmp");
+    if fs::write(&temporary, bytes).is_ok() && fs::rename(&temporary, &target).is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+/// `<vault>.before-restore-20261022T101500Z[-n]` → `2026-10-22T10:15:00Z`.
+fn previous_time(name: &str, vault: &str) -> Option<String> {
+    let stamp = name.strip_prefix(&format!("{vault}.before-restore-"))?.get(..16)?;
+    let parsed = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").ok()?;
+    Some(parsed.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+}
+
+/// Bytes of the regular files under `root`, links not followed.
+fn tree_bytes(root: &Path) -> u64 {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| match fs::symlink_metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => tree_bytes(&entry.path()),
+            Ok(meta) if meta.is_file() => meta.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
 fn sync_dir(dir: &Path) {
     if let Ok(dir) = File::open(dir) {
         let _ = dir.sync_all();
@@ -593,7 +774,7 @@ fn remove_if_present(path: &Path) -> Result<(), StorageError> {
 fn refuse_unfinished_recovery(snapshot: &Path) -> Result<(), StorageError> {
     let pending = || StorageError::new(
         "recovery_required",
-        "Finish the interrupted merge or agent action first: open ARXSHIP, then back up again.",
+        "An agent action or merge is still running or was interrupted. Let it finish (open ARXSHIP again if needed), then try again.",
     );
     let journal = snapshot.join("metadata/merge-journal/records");
     if fs::read_dir(&journal).map(|mut entries| entries.next().is_some()).unwrap_or(false) {
@@ -730,11 +911,30 @@ const SCRYPT_WORK_FACTOR: u8 = 10;
 
 fn recipient(password: &str) -> age::scrypt::Recipient {
     let mut recipient = age::scrypt::Recipient::new(SecretString::from(password.to_string()));
+    #[cfg(test)]
+    if let Some(work_factor) = test_hooks::WORK_FACTOR.with(|factor| factor.get()) {
+        recipient.set_work_factor(work_factor);
+        return recipient;
+    }
     recipient.set_work_factor(SCRYPT_WORK_FACTOR);
     recipient
 }
 
+#[cfg(test)]
 fn write_archive(destination: &Path, password: &str, snapshot: &Path, manifest: &BackupManifest) -> Result<(), StorageError> {
+    let cancel = AtomicBool::new(false);
+    write_archive_with(destination, password, snapshot, manifest, &Progress::new(&|_| {}, &cancel))
+}
+
+fn write_archive_with(
+    destination: &Path,
+    password: &str,
+    snapshot: &Path,
+    manifest: &BackupManifest,
+    progress: &Progress,
+) -> Result<(), StorageError> {
+    let (_, total) = totals(&manifest.entries);
+    let mut done = 0u64;
     let failed = |_| StorageError::io("Failed to write the backup");
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -759,6 +959,7 @@ fn write_archive(destination: &Path, password: &str, snapshot: &Path, manifest: 
     tar.append_data(&mut header, MANIFEST_NAME, json.as_slice()).map_err(failed)?;
 
     for entry in &manifest.entries {
+        progress.check()?;
         let name = format!("{VAULT_PREFIX}/{}", entry.path());
         let source = snapshot.join(entry.path());
         let mut header = tar::Header::new_gnu();
@@ -777,6 +978,8 @@ fn write_archive(destination: &Path, password: &str, snapshot: &Path, manifest: 
                 // manifest's, so a changed file would fail the archive here.
                 let reader = File::open(&source).map_err(failed)?.take(*size);
                 tar.append_data(&mut header, &name, reader).map_err(failed)?;
+                done += size;
+                progress.bytes("backup", "writing", done, total);
             }
             ManifestEntry::Symlink { target, .. } => {
                 header.set_entry_type(tar::EntryType::Symlink);
@@ -818,61 +1021,32 @@ fn checked_manifest(manifest: &BackupManifest) -> Result<BTreeMap<&str, &Manifes
 /// Decrypt and check an archive. With `unpack_to` (an empty private folder),
 /// the vault entries are also written there, never through a link, and the
 /// result is compared with the manifest once more.
+#[cfg(test)]
 fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
-    let file = File::open(path).map_err(|_| StorageError::not_found("The backup file does not exist"))?;
-    let decryptor = age::Decryptor::new(BufReader::new(file)).map_err(|err| match err {
-        age::DecryptError::Io(_) | age::DecryptError::InvalidHeader | age::DecryptError::UnknownFormat => {
-            StorageError::new("backup_corrupt", "This is not an ARXSHIP backup, or it is damaged.")
-        }
-        _ => corrupt(),
-    })?;
-    if !decryptor.is_scrypt() {
-        return Err(StorageError::new("backup_corrupt", "This is not an ARXSHIP backup."));
-    }
-    let identity = age::scrypt::Identity::new(SecretString::from(password.to_string()));
-    let plain = decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
-        .map_err(|err| match err {
-            age::DecryptError::DecryptionFailed
-            | age::DecryptError::KeyDecryptionFailed
-            | age::DecryptError::NoMatchingKeys => StorageError::new("wrong_password", "The password does not open this backup."),
-            age::DecryptError::ExcessiveWork { .. } => StorageError::new("backup_corrupt", "The backup asks for too much work to open."),
-            _ => corrupt(),
-        })?;
+    let cancel = AtomicBool::new(false);
+    read_archive_with(path, password, unpack_to, &Progress::new(&|_| {}, &cancel), "verifying")
+}
 
-    let mut archive = tar::Archive::new(plain);
+fn read_archive_with(
+    path: &Path,
+    password: &str,
+    unpack_to: Option<&Path>,
+    progress: &Progress,
+    stage: &'static str,
+) -> Result<VerifiedBackup, StorageError> {
+    let mut archive = tar::Archive::new(decrypt(path, password)?);
     let mut entries = archive.entries().map_err(|_| corrupt())?;
-
-    let manifest: BackupManifest = {
-        let mut first = entries.next().ok_or_else(corrupt)?.map_err(|_| corrupt())?;
-        if first.path_bytes().as_ref() != MANIFEST_NAME.as_bytes() || first.size() > MAX_MANIFEST_BYTES {
-            return Err(corrupt());
-        }
-        let mut json = Vec::new();
-        first.read_to_end(&mut json).map_err(|_| corrupt())?;
-        let header: serde_json::Value = serde_json::from_slice(&json).map_err(|_| corrupt())?;
-        if header["format"] != BACKUP_FORMAT {
-            return Err(StorageError::new("backup_corrupt", "This is not an ARXSHIP backup."));
-        }
-        match header["format_version"].as_u64() {
-            Some(version) if version > u64::from(BACKUP_FORMAT_VERSION) => {
-                return Err(StorageError::new(
-                    "unsupported_version",
-                    "This backup was made by a newer ARXSHIP. Update ARXSHIP to open it.",
-                ));
-            }
-            Some(version) if version >= 1 => {}
-            _ => return Err(corrupt()),
-        }
-        serde_json::from_value(header).map_err(|_| corrupt())?
-    };
+    let manifest = parse_manifest(entries.next())?;
 
     let mut expected = checked_manifest(&manifest)?;
+    let (_, total) = totals(&manifest.entries);
+    let mut done = 0u64;
     // Folders this archive has produced so far: an entry needs its parent here.
     let mut folders: BTreeSet<String> = BTreeSet::from([String::new()]);
     let unpack_failed = |_| StorageError::io("Failed to unpack the backup");
 
     for entry in entries {
+        progress.check()?;
         let mut entry = entry.map_err(|_| corrupt())?;
         let name = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| corrupt())?;
         let relative = name.strip_prefix(&format!("{VAULT_PREFIX}/")).ok_or_else(corrupt)?.to_string();
@@ -909,6 +1083,8 @@ fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result
                 if read != *size || &hash != sha256 {
                     return Err(corrupt());
                 }
+                done += size;
+                progress.bytes("restore", stage, done, total);
             }
             (ManifestEntry::Symlink { target, .. }, tar::EntryType::Symlink) => {
                 let link = entry.link_name_bytes().ok_or_else(corrupt)?;
@@ -932,6 +1108,8 @@ fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result
 
     // Before anything uses the unpacked tree: it is exactly the manifest.
     if let Some(root) = unpack_to {
+        progress.check()?;
+        progress.stage("restore", "checking", 0, 0);
         let unpacked: BTreeSet<ManifestEntry> = manifest_entries(root).map_err(|_| corrupt())?.into_iter().collect();
         let listed: BTreeSet<ManifestEntry> = manifest.entries.iter().cloned().collect();
         if unpacked != listed {
@@ -939,15 +1117,78 @@ fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result
         }
     }
 
+    Ok(summary_of(manifest))
+}
+
+/// The decrypted stream of an archive, or why it does not open.
+fn decrypt(path: &Path, password: &str) -> Result<age::stream::StreamReader<BufReader<File>>, StorageError> {
+    let file = File::open(path).map_err(|_| StorageError::not_found("The backup file does not exist"))?;
+    let decryptor = age::Decryptor::new(BufReader::new(file)).map_err(|err| match err {
+        age::DecryptError::Io(_) | age::DecryptError::InvalidHeader | age::DecryptError::UnknownFormat => {
+            StorageError::new("backup_corrupt", "This is not an ARXSHIP backup, or it is damaged.")
+        }
+        _ => corrupt(),
+    })?;
+    if !decryptor.is_scrypt() {
+        return Err(StorageError::new("backup_corrupt", "This is not an ARXSHIP backup."));
+    }
+    let identity = age::scrypt::Identity::new(SecretString::from(password.to_string()));
+    decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .map_err(|err| match err {
+            age::DecryptError::DecryptionFailed
+            | age::DecryptError::KeyDecryptionFailed
+            | age::DecryptError::NoMatchingKeys => StorageError::new("wrong_password", "The password does not open this backup."),
+            age::DecryptError::ExcessiveWork { .. } => StorageError::new("backup_corrupt", "The backup asks for too much work to open."),
+            _ => corrupt(),
+        })
+}
+
+/// The first tar entry, which must be the manifest of a known format.
+fn parse_manifest<R: Read>(first: Option<io::Result<tar::Entry<'_, R>>>) -> Result<BackupManifest, StorageError> {
+    let mut first = first.ok_or_else(corrupt)?.map_err(|_| corrupt())?;
+    if first.path_bytes().as_ref() != MANIFEST_NAME.as_bytes() || first.size() > MAX_MANIFEST_BYTES {
+        return Err(corrupt());
+    }
+    let mut json = Vec::new();
+    first.read_to_end(&mut json).map_err(|_| corrupt())?;
+    let header: serde_json::Value = serde_json::from_slice(&json).map_err(|_| corrupt())?;
+    if header["format"] != BACKUP_FORMAT {
+        return Err(StorageError::new("backup_corrupt", "This is not an ARXSHIP backup."));
+    }
+    match header["format_version"].as_u64() {
+        Some(version) if version > u64::from(BACKUP_FORMAT_VERSION) => {
+            return Err(StorageError::new(
+                "unsupported_version",
+                "This backup was made by a newer ARXSHIP. Update ARXSHIP to open it.",
+            ));
+        }
+        Some(version) if version >= 1 => {}
+        _ => return Err(corrupt()),
+    }
+    let manifest: BackupManifest = serde_json::from_value(header).map_err(|_| corrupt())?;
+    checked_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn summary_of(manifest: BackupManifest) -> VerifiedBackup {
     let (files, bytes) = totals(&manifest.entries);
-    Ok(VerifiedBackup {
+    VerifiedBackup {
         format_version: manifest.format_version,
         app_version: manifest.app_version,
         created_utc: manifest.created_utc,
         embedding_model: manifest.embedding_model,
         files,
         bytes,
-    })
+    }
+}
+
+/// For the Restore preview: the password opens the archive and its manifest
+/// reads. Restore still verifies every entry before it changes anything.
+pub fn read_backup_summary(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
+    let mut archive = tar::Archive::new(decrypt(path, password)?);
+    let mut entries = archive.entries().map_err(|_| corrupt())?;
+    Ok(summary_of(parse_manifest(entries.next())?))
 }
 
 /// Read through, writing every byte to `out` as well.
@@ -996,6 +1237,8 @@ mod test_hooks {
         pub static FREE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
         /// Unpack fails, as on a full disk, after this many bytes.
         pub static WRITE_BUDGET: Cell<Option<u64>> = const { Cell::new(None) };
+        /// The scrypt work factor for new archives (timing at production cost).
+        pub static WORK_FACTOR: Cell<Option<u8>> = const { Cell::new(None) };
         /// End the restore here, as a crash would.
         pub static CRASH_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
     }

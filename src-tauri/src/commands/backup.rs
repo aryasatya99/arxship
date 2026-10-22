@@ -1,0 +1,249 @@
+// Settings → Backup (backup M5). The window never names a file: Rust opens
+// the save and open dialogs and keeps the chosen paths here; the window gets
+// file names, sizes, and progress events (`vault-backup-progress`) only.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
+
+use super::finder;
+use crate::drive::DriveService;
+use crate::native_session;
+use crate::storage::{
+    read_backup_summary, BackupSummary, LocalStorageBackend, PreviousVault, Progress, ProgressEvent, RestoreSummary,
+    StorageError, VerifiedBackup,
+};
+
+pub const PROGRESS_EVENT: &str = "vault-backup-progress";
+
+/// Paths chosen in the native dialogs, and the running operation's Cancel.
+#[derive(Default)]
+pub struct BackupTargets {
+    destination: Mutex<Option<PathBuf>>,
+    source: Mutex<Option<PathBuf>>,
+    cancel: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+}
+
+#[derive(Serialize)]
+pub struct BackupStatus {
+    pub last_backup_utc: Option<String>,
+    pub file_name: Option<String>,
+    pub previous: Vec<PreviousVault>,
+}
+
+#[derive(Serialize)]
+pub struct BackupTarget {
+    pub file_name: String,
+    /// The backup would sit on the vault's own disk.
+    pub same_volume: bool,
+}
+
+#[tauri::command]
+pub fn vault_backup_status() -> Result<BackupStatus, StorageError> {
+    native_session::authorized(&native_session::ACTIVE, |token| {
+        DriveService::local()?.principal_for_session(token)?;
+        let vault = LocalStorageBackend::new()?;
+        let state = vault.backup_state();
+        Ok(BackupStatus {
+            last_backup_utc: state.as_ref().map(|state| state.last_backup_utc.clone()),
+            file_name: state.map(|state| state.file_name),
+            previous: vault.previous_vaults(),
+        })
+    })
+}
+
+/// The save dialog, in the folder used last. Nothing is written yet.
+#[tauri::command]
+pub async fn choose_backup_destination(
+    app: tauri::AppHandle,
+    targets: tauri::State<'_, BackupTargets>,
+) -> Result<Option<BackupTarget>, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "backup", "drive", Vec::new())?;
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_file_name(format!("ARXSHIP-{}.arxbackup", chrono::Local::now().format("%Y-%m-%d")))
+        .add_filter("ARXSHIP backup", &["arxbackup"]);
+    if let Some(folder) = last_folder(&app).or_else(|| dirs::document_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_save_file() else {
+        return Ok(None);
+    };
+    let mut path = picked.into_path().map_err(|_| StorageError::invalid_path("Choose a file on this Mac"))?;
+    if path.extension().and_then(|ext| ext.to_str()) != Some("arxbackup") {
+        path.set_extension("arxbackup");
+    }
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
+    let vault = LocalStorageBackend::new()?;
+    let same_volume = path.parent().is_some_and(|folder| vault.is_on_vault_volume(folder));
+    *targets.destination.lock().unwrap() = Some(path);
+    Ok(Some(BackupTarget { file_name, same_volume }))
+}
+
+#[tauri::command]
+pub async fn start_vault_backup(
+    app: tauri::AppHandle,
+    targets: tauri::State<'_, BackupTargets>,
+    password: String,
+) -> Result<BackupSummary, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    let destination = targets
+        .destination
+        .lock()
+        .unwrap()
+        .take()
+        .ok_or_else(|| StorageError::invalid_path("Choose where to save the backup first"))?;
+    let (cancel, running) = begin(&targets)?;
+    let emitter = app.clone();
+    let folder = destination.parent().map(Path::to_path_buf);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _running = Running(running);
+        let report = move |event: ProgressEvent| {
+            let _ = emitter.emit(PROGRESS_EVENT, &event);
+        };
+        let progress = Progress::new(&report, &cancel);
+        let drive = DriveService::local()?;
+        finder::audited_vault(&drive, &token, "backup", vec![("file", finder::quoted(&file_label(&destination)))], || {
+            LocalStorageBackend::new()?.create_backup_with(&destination, &password, &progress)
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The backup did not finish"))?;
+    if result.is_ok() {
+        if let Some(folder) = folder {
+            remember_folder(&app, &folder);
+        }
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn choose_backup_file(
+    app: tauri::AppHandle,
+    targets: tauri::State<'_, BackupTargets>,
+) -> Result<Option<String>, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
+    let mut dialog = app.dialog().file().add_filter("ARXSHIP backup", &["arxbackup"]);
+    if let Some(folder) = last_folder(&app).or_else(|| dirs::document_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_pick_file() else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|_| StorageError::invalid_path("Choose a file on this Mac"))?;
+    let file_name = file_label(&path);
+    *targets.source.lock().unwrap() = Some(path);
+    Ok(Some(file_name))
+}
+
+/// The Restore preview: the password opens the chosen backup; its date,
+/// size, and app version. Nothing changes.
+#[tauri::command]
+pub async fn inspect_backup(
+    targets: tauri::State<'_, BackupTargets>,
+    password: String,
+) -> Result<VerifiedBackup, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
+    let source = targets.source.lock().unwrap().clone().ok_or_else(|| StorageError::invalid_path("Choose a backup first"))?;
+    tauri::async_runtime::spawn_blocking(move || read_backup_summary(&source, &password))
+        .await
+        .map_err(|_| StorageError::io("The backup could not be read"))?
+}
+
+/// Replace the vault with the chosen backup. On success this window is
+/// signed out: the restored vault has no sessions.
+#[tauri::command]
+pub async fn start_vault_restore(
+    app: tauri::AppHandle,
+    targets: tauri::State<'_, BackupTargets>,
+    password: String,
+) -> Result<RestoreSummary, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    let source = targets.source.lock().unwrap().take().ok_or_else(|| StorageError::invalid_path("Choose a backup first"))?;
+    let (cancel, running) = begin(&targets)?;
+    let session = token.to_string();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _running = Running(running);
+        let report = move |event: ProgressEvent| {
+            let _ = app.emit(PROGRESS_EVENT, &event);
+        };
+        let progress = Progress::new(&report, &cancel);
+        let drive = DriveService::local()?;
+        finder::audited_vault(&drive, &session, "restore", vec![("file", finder::quoted(&file_label(&source)))], || {
+            LocalStorageBackend::new()?.restore_backup_with(&source, &password, &progress)
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The restore did not finish"))?;
+    if result.is_ok() {
+        // The old session belongs to the old vault: forget it here too.
+        native_session::end_after_refusal(&native_session::ACTIVE, &token);
+    }
+    result
+}
+
+/// Ask the running backup or restore to stop. A restore that has started
+/// replacing the vault finishes regardless.
+#[tauri::command]
+pub fn cancel_vault_operation(targets: tauri::State<'_, BackupTargets>) {
+    targets.cancel.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+pub fn delete_previous_vault(name: String) -> Result<(), StorageError> {
+    native_session::authorized(&native_session::ACTIVE, |token| {
+        let drive = DriveService::local()?;
+        finder::audited_vault(&drive, token, "delete_old_vault", vec![("name", finder::quoted(&name))], || {
+            LocalStorageBackend::new()?.delete_previous_vault(&name)
+        })
+    })
+}
+
+/// One operation at a time; a fresh Cancel flag for it.
+fn begin(targets: &BackupTargets) -> Result<(Arc<AtomicBool>, Arc<AtomicBool>), StorageError> {
+    if targets.running.swap(true, Ordering::SeqCst) {
+        return Err(StorageError::new("busy", "A backup or restore is already running."));
+    }
+    targets.cancel.store(false, Ordering::SeqCst);
+    Ok((targets.cancel.clone(), targets.running.clone()))
+}
+
+struct Running(Arc<AtomicBool>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string()
+}
+
+/// The folder of the last backup, per Mac (app config, not the vault).
+fn prefs_file(app: &tauri::AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_config_dir().ok()?.join("backup-prefs.json"))
+}
+
+fn last_folder(app: &tauri::AppHandle) -> Option<PathBuf> {
+    let prefs: serde_json::Value = serde_json::from_slice(&std::fs::read(prefs_file(app)?).ok()?).ok()?;
+    let folder = PathBuf::from(prefs["last_folder"].as_str()?);
+    folder.is_dir().then_some(folder)
+}
+
+fn remember_folder(app: &tauri::AppHandle, folder: &Path) {
+    let Some(file) = prefs_file(app) else { return };
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(file, serde_json::json!({ "last_folder": folder }).to_string());
+}
