@@ -882,6 +882,21 @@ pub async fn ask_action_draft(payload: serde_json::Value) -> Result<crate::api_p
     ask_api(crate::api_proxy::ApiRoute::ActionProposal, payload).await
 }
 
+/// Settings → Clean up search index, step 1: how many Ask index rows
+/// belong to accounts this vault no longer has. Deletes nothing.
+#[tauri::command]
+pub async fn index_orphans_count() -> Result<crate::api_proxy::ApiReply, StorageError> {
+    ask_api(crate::api_proxy::ApiRoute::IndexOrphansCount, serde_json::json!({})).await
+}
+
+/// Step 2, after the user confirmed those counts: the API deletes exactly
+/// them, or nothing if the index changed meanwhile.
+#[tauri::command]
+pub async fn index_orphans_cleanup(users: u64, documents: u64, chunks: u64) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    let expected = serde_json::json!({ "users": users, "documents": documents, "chunks": chunks });
+    ask_api(crate::api_proxy::ApiRoute::IndexOrphansCleanup, expected).await
+}
+
 async fn ask_api(
     route: crate::api_proxy::ApiRoute,
     payload: serde_json::Value,

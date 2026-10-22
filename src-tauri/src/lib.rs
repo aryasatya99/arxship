@@ -45,6 +45,8 @@ pub fn run() {
             commands::backup::start_vault_restore,
             commands::backup::cancel_vault_operation,
             commands::backup::delete_previous_vault,
+            commands::index_orphans_count,
+            commands::index_orphans_cleanup,
             commands::list_documents,
             commands::list_directory,
             commands::create_folder,

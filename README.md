@@ -339,7 +339,7 @@ Steps 4–7 (folder, import, Ask, for a `.txt`) run automatically in `backend/te
 - Settings shows "Last backup: …" and a reminder when the last backup is more than 7 days old, or there is none.
 - Without ARXSHIP: `AGE_PASSPHRASE=… age -d -j batchpass backup.arxbackup | tar x` (age 1.3+), or `age -d` and type the password.
 
-What the app does not back up: the Postgres data described below. A restore does not remove rows in Postgres for accounts that only existed after the backup; see Known limitations.
+What the app does not back up: the Postgres data described below. After a restore, Ask's index may still hold documents of accounts that only existed after the backup; ARXSHIP offers to remove them once you sign in again, and Settings → **Clean up search index…** counts and removes them on request (see Known limitations #11).
 
 **Operator copies.** Beyond the in-app backup, an operator may also keep:
 
@@ -384,7 +384,7 @@ Deleting the home folder `ARXSHIP-Vault`, or removing the Docker volume with a c
 8. A native macOS filesystem mount is not part of this alpha. Provisioning for that mount remains blocked.
 9. On 2026-10-20, `cargo check` reported six unused-code warnings: five in `src-tauri/src/remote.rs` and one in `src-tauri/src/native_session.rs`. They do not block the window.
 10. Automation is not a Finder workflow. The Inspector can show the last automation state. It cannot create or run one.
-11. The in-app backup covers the vault only, not Postgres. After restoring an older backup, Postgres keeps the Ask index rows (including text excerpts) of accounts created after that backup; nobody can reach them, but they are not deleted.
+11. The in-app backup covers the vault only, not Postgres. After restoring an older backup, Postgres can keep Ask index rows (including text excerpts) of accounts created after that backup. Nobody can reach them. They are removed only when you choose to: after the restore, signing in again offers it, and Settings → Clean up search index… does it at any time. Both show the counts first and remove exactly those rows (users, documents, document chunks of accounts the vault no longer has); remote drive tables and other users are never touched, and if the vault's accounts cannot all be read nothing is removed.
 
 Local recovery of an agent mutation is single-vault behavior for that operation record. It is not a distributed exactly-once guarantee.
 

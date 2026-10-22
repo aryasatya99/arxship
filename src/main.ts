@@ -5,7 +5,11 @@ import {
   backupFormView,
   deleteOldVaultMessage,
   formatBytes as formatBackupBytes,
+  hasOrphans,
+  indexReplyError,
+  isOrphanCounts,
   lastBackupText,
+  orphanConfirmMessage,
   previewMarkup,
   previousVaultsMarkup,
   progressView,
@@ -13,6 +17,7 @@ import {
   type BackupPreview,
   type BackupProgress,
   type BackupStatus,
+  type ApiReply as IndexReply,
   type BackupTarget,
 } from "./backup.ts";
 import {
@@ -5459,6 +5464,10 @@ async function submitAccount(): Promise<void> {
     signIn(session);
     accountMessage("");
     closeAccountPanel();
+    if (offerIndexCleanupAfterSignIn) {
+      offerIndexCleanupAfterSignIn = false;
+      void cleanUpSearchIndex("after-restore");
+    }
   } catch (error) {
     accountMessage(errorText(error));
   }
@@ -5556,6 +5565,7 @@ let backupTarget: BackupTarget | null = null;
 /** Held only between Open Backup and Replace Vault, then cleared. */
 let restorePassword = "";
 let backupOperationRunning = false;
+let offerIndexCleanupAfterSignIn = false;
 let stopBackupProgress: UnlistenFn | null = null;
 
 function showSettingsView(view: SettingsView): void {
@@ -5818,12 +5828,62 @@ async function runRestore(): Promise<void> {
     closeSettingsPanel();
     // The restored vault has no sessions: back to sign-in.
     endSession("locked");
+    // After the next sign-in, offer to clean the index of accounts the
+    // restored vault no longer has (counted first, then confirmed).
+    offerIndexCleanupAfterSignIn = true;
     openAccountPanel();
     accountMessage("The vault was restored. Sign in with an account from the backup.");
   } catch (error) {
     endBackupProgress();
     showBackupResult(wasCancelled(error) ? "Restore cancelled. The vault was not changed." : errorText(error));
     void refreshBackupStatus();
+  }
+}
+
+/**
+ * Count Ask index rows of accounts this vault no longer has, show the
+ * count, and remove exactly those only after the user confirms. Offered
+ * after a restore (once signed in again) and from Settings; never automatic.
+ */
+async function cleanUpSearchIndex(context: "settings" | "after-restore"): Promise<void> {
+  const say = (text: string) => {
+    settingsText("#index-cleanup-message", text);
+    // After a restore the Settings sheet is closed: report in the status line.
+    if (context === "after-restore" && text && statusEl) statusEl.textContent = text;
+  };
+  say(context === "settings" ? "Counting…" : "");
+  let counted: IndexReply;
+  try {
+    counted = await invoke<IndexReply>("index_orphans_count");
+  } catch (error) {
+    if (context === "settings") say(errorText(error));
+    return;
+  }
+  const problem = indexReplyError(counted);
+  if (problem || !isOrphanCounts(counted.body)) {
+    if (context === "settings") say(problem ?? "The search index answered unexpectedly.");
+    return;
+  }
+  const counts = counted.body;
+  if (!hasOrphans(counts)) {
+    if (context === "settings") say("The search index has nothing to clean up.");
+    return;
+  }
+  say("");
+  const confirmed = await buildDialog({
+    title: context === "after-restore" ? "Clean up the search index after the restore?" : "Clean up the search index?",
+    message: orphanConfirmMessage(counts),
+    confirmLabel: "Clean Up",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  try {
+    const reply = await invoke<IndexReply>("index_orphans_cleanup", { ...counts });
+    const failure = indexReplyError(reply);
+    say(failure ?? `Removed ${counts.documents} ${counts.documents === 1 ? "document" : "documents"} from the search index.`);
+  } catch (error) {
+    say(errorText(error));
   }
 }
 
@@ -5862,6 +5922,7 @@ function setupSettings(): void {
     button.textContent = "Cancelling…";
     void invoke("cancel_vault_operation");
   });
+  document.querySelector("#index-cleanup")?.addEventListener("click", () => void cleanUpSearchIndex("settings"));
   document.querySelector("#backup-old-vaults")?.addEventListener("click", (event) => {
     const button = (event.target as Element).closest<HTMLButtonElement>("[data-old-vault]");
     if (button) void deleteOldVault(Number(button.dataset.oldVault));

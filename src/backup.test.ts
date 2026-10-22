@@ -5,7 +5,11 @@ import {
   daysSince,
   deleteOldVaultMessage,
   formatBytes,
+  hasOrphans,
+  indexReplyError,
+  isOrphanCounts,
   lastBackupText,
+  orphanConfirmMessage,
   looksLikeRecoveryKey,
   PASSWORD_ACKNOWLEDGEMENT,
   previewMarkup,
@@ -114,6 +118,26 @@ test("old vaults list with a permanent delete", () => {
   const message = deleteOldVaultMessage(vault);
   assert(message.includes("permanently") && message.includes("cannot be undone"), message);
   assert(formatBytes(999) === "999 bytes" && formatBytes(1_500) === "1.5 KB" && formatBytes(250_000_000) === "250 MB", "sizes");
+});
+
+test("the index cleanup shows counts first and explains what is left alone", () => {
+  const counts = { users: 1, documents: 2, chunks: 5 };
+  assert(isOrphanCounts(counts) && hasOrphans(counts), "counts");
+  assert(!hasOrphans({ users: 0, documents: 0, chunks: 0 }), "nothing to clean");
+  for (const bad of [null, {}, { users: -1, documents: 0, chunks: 0 }, { users: 1.5, documents: 0, chunks: 0 }, { users: "1", documents: 0, chunks: 0 }]) {
+    assert(!isOrphanCounts(bad), `accepted ${JSON.stringify(bad)}`);
+  }
+  const message = orphanConfirmMessage(counts);
+  assert(message.includes("2 documents (5 indexed passages) from 1 account this vault no longer has"), message);
+  assert(message.includes("not touched") && message.includes("cannot be undone"), message);
+  assert(orphanConfirmMessage({ users: 1, documents: 1, chunks: 1 }).includes("1 document (1 indexed passage) from 1 account"), "singular");
+});
+
+test("index replies: refusals are shown as the API words them", () => {
+  assert(indexReplyError({ status: 200, body: {} }) === null, "ok");
+  assert(indexReplyError({ status: 409, body: { detail: "The vault's accounts cannot be read." } }) === "The vault's accounts cannot be read.", "409");
+  assert(indexReplyError({ status: 401, body: null })?.includes("Sign in again") === true, "401");
+  assert(indexReplyError({ status: 503, body: null })?.includes("Start the ARXSHIP API") === true, "down");
 });
 
 console.log(`${passed} passed`);

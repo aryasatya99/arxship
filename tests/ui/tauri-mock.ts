@@ -34,6 +34,9 @@ export function installTauriMock(): void {
     pauseBackupAt: "writing" as string | null,
     pauseRestoreAt: "replacing" as string | null,
     restorePassword: "harbor-Lamp-5826-quiet",
+    orphans: { users: 1, documents: 2, chunks: 5 },
+    /** Answer the index calls as the API does when the vault cannot be read. */
+    vaultUnreadable: false,
   };
 
   const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
@@ -84,6 +87,19 @@ export function installTauriMock(): void {
       return null;
     },
     logout: () => null,
+    login: (args) => ({ username: String(args.username), expires_unix: Math.floor(Date.now() / 1000) + 3600 }),
+    index_orphans_count: () =>
+      state.vaultUnreadable
+        ? { status: 409, body: { detail: "The vault's accounts cannot be read." } }
+        : { status: 200, body: state.orphans },
+    index_orphans_cleanup: (args) => {
+      const expected = state.orphans;
+      if (args.users !== expected.users || args.documents !== expected.documents || args.chunks !== expected.chunks) {
+        return { status: 409, body: { detail: "The search index changed. Count again before cleaning up." } };
+      }
+      state.orphans = { users: 0, documents: 0, chunks: 0 };
+      return { status: 200, body: { deleted: expected } };
+    },
     "plugin:event|listen": (args) => {
       const id = nextId++;
       listeners.push({ event: String(args.event), handler: Number(args.handler), id });

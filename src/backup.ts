@@ -208,3 +208,48 @@ export function backupFormView(form: {
     warning: form.target.same_volume ? SAME_VOLUME_WARNING : null,
   };
 }
+
+// ------------------------------------------- Clean up search index (Ask)
+
+/** Ask index rows of accounts this vault no longer has (after a restore). */
+export type OrphanCounts = { users: number; documents: number; chunks: number };
+export type ApiReply = { status: number; body: unknown };
+
+export function isOrphanCounts(value: unknown): value is OrphanCounts {
+  if (typeof value !== "object" || value === null) return false;
+  const counts = value as Record<string, unknown>;
+  return ["users", "documents", "chunks"].every(
+    (key) => typeof counts[key] === "number" && Number.isInteger(counts[key]) && (counts[key] as number) >= 0,
+  );
+}
+
+export function hasOrphans(counts: OrphanCounts): boolean {
+  return counts.users > 0 || counts.documents > 0 || counts.chunks > 0;
+}
+
+function plural(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? one : many}`;
+}
+
+export function orphanSummary(counts: OrphanCounts): string {
+  return (
+    `${plural(counts.documents, "document", "documents")} (${plural(counts.chunks, "indexed passage", "indexed passages")}) ` +
+    `from ${plural(counts.users, "account", "accounts")} this vault no longer has`
+  );
+}
+
+export function orphanConfirmMessage(counts: OrphanCounts): string {
+  return (
+    `Remove ${orphanSummary(counts)} from the search index? ` +
+    "Files in the vault and remote drives are not touched. This cannot be undone."
+  );
+}
+
+/** What went wrong with a count or cleanup reply, or null if it is usable. */
+export function indexReplyError(reply: ApiReply): string | null {
+  if (reply.status >= 200 && reply.status < 300) return null;
+  const detail = (reply.body as { detail?: unknown } | null)?.detail;
+  if (reply.status === 409 && typeof detail === "string") return detail;
+  if (reply.status === 401) return "Sign in again to clean up the search index.";
+  return "The search index cannot be checked right now. Start the ARXSHIP API and try again.";
+}

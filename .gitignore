@@ -48,3 +48,4 @@ backend/.testdb/
 # Playwright output
 test-results/
 playwright-report/
+blob-report/

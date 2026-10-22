@@ -18,6 +18,9 @@ pub const API_BASE: &str = "http://127.0.0.1:8000";
 pub enum ApiRoute {
     Chat,
     ActionProposal,
+    /// Settings → Clean up search index: the dry run, then the cleanup.
+    IndexOrphansCount,
+    IndexOrphansCleanup,
 }
 
 impl ApiRoute {
@@ -25,6 +28,8 @@ impl ApiRoute {
         match self {
             Self::Chat => "/chat",
             Self::ActionProposal => "/chat/action-proposal",
+            Self::IndexOrphansCount => "/index/orphans/count",
+            Self::IndexOrphansCleanup => "/index/orphans/cleanup",
         }
     }
 
@@ -33,6 +38,7 @@ impl ApiRoute {
         match self {
             Self::Chat => Duration::from_secs(300),
             Self::ActionProposal => Duration::from_secs(35),
+            Self::IndexOrphansCount | Self::IndexOrphansCleanup => Duration::from_secs(60),
         }
     }
 }
@@ -197,6 +203,10 @@ mod tests {
     fn the_api_address_is_fixed() {
         assert_eq!(API_BASE, "http://127.0.0.1:8000");
         assert_eq!((ApiRoute::Chat.path(), ApiRoute::ActionProposal.path()), ("/chat", "/chat/action-proposal"));
+        let api = include_str!("../../backend/app/main.py");
+        for route in [ApiRoute::IndexOrphansCount, ApiRoute::IndexOrphansCleanup] {
+            assert!(api.contains(&format!("@app.post(\"{}\"", route.path())), "{} is not an API route", route.path());
+        }
     }
 
     // ---- Phase 6.3: Ask replies in flight across sign-out, switch, expiry ----

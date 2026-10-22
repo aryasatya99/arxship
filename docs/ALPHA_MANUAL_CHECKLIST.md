@@ -27,6 +27,7 @@ Hanya hal yang tidak bisa diuji otomatis: jendela app, login asli, Keychain macO
 | 19 | **Restore…** → pilih file tadi → password salah, lalu benar | Salah: "The password does not open this backup."; benar: ringkasan (tanggal, jumlah file, ukuran, versi) | ☐ |
 | 20 | Centang persetujuan → **Replace Vault** | Progress 4 langkah; di langkah "Replacing the vault" tombol Cancel dan × mati; lalu jendela kembali ke Sign in | ☐ |
 | 21 | Sign in lagi | `qa-setelah-backup.txt` tidak ada (vault = isi backup); Settings → Earlier vaults menampilkan vault lama dengan tanggal dan ukuran | ☐ |
+| 21b | (Kalau ada akun yang dibuat setelah backup dan pernah memakai Ask) | Setelah login muncul tawaran "Clean up the search index after the restore?" dengan jumlah dokumen; Settings → **Clean up search index…** menunjukkan jumlah yang sama sebelum menghapus | ☐ |
 | 22 | **Delete…** pada vault lama | Konfirmasi menyebut "permanently" dan "cannot be undone"; setelah dihapus daftar kosong | ☐ |
 
 **Bersihkan:** pindahkan folder `QA-<tanggal>` ke Trash dan hapus file `.arxbackup` uji. Akun uji boleh tetap ada.

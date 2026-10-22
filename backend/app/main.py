@@ -22,6 +22,7 @@ from app.services.rag_scope import LogicalSource, ScopeError, normalize_context,
 from app.services.ai_providers.base import ProviderUnavailable
 from app.services.embedding_service import SEARCH_UNAVAILABLE
 from app.services.failure_log import log_failure
+from app.services.index_cleanup import CountsChanged, VaultUnreadable, clean_orphans, count_orphans
 from app.services.rag_service import answer_with_rag
 
 MAX_PUBLIC_JSON_BYTES = 64 * 1024
@@ -262,6 +263,38 @@ class ActionProposalRequest(BaseModel):
     expected_version: str = ""
     provider: str | None = None
     sources: list[str] = Field(default_factory=list)
+
+
+class IndexCleanupRequest(BaseModel):
+    """The dry run's counts: a cleanup deletes exactly these, or nothing."""
+
+    users: int = Field(ge=0)
+    documents: int = Field(ge=0)
+    chunks: int = Field(ge=0)
+
+
+@app.post("/index/orphans/count", include_in_schema=False)
+def index_orphans_count(principal: Principal = Depends(require_session), db: Session = Depends(get_db)):
+    """Dry run: Ask index rows of accounts this vault no longer has."""
+
+    try:
+        return count_orphans(db, principal)
+    except VaultUnreadable as failure:
+        raise HTTPException(status_code=409, detail=str(failure)) from failure
+
+
+@app.post("/index/orphans/cleanup", include_in_schema=False)
+def index_orphans_cleanup(
+    request: IndexCleanupRequest,
+    principal: Principal = Depends(require_session),
+    db: Session = Depends(get_db),
+):
+    """Delete the rows the dry run counted. Never remote_* or other users."""
+
+    try:
+        return {"deleted": clean_orphans(db, principal, request.model_dump())}
+    except (VaultUnreadable, CountsChanged) as failure:
+        raise HTTPException(status_code=409, detail=str(failure)) from failure
 
 
 @app.get("/ai/providers", include_in_schema=False)
