@@ -149,10 +149,10 @@ impl LocalStorageBackend {
         }
         let waited = waiting.elapsed().as_micros();
         let held = Instant::now();
-        let snapshot = if clone_tree(vault, staging) {
+        let snapshot = if !force_copy() && clone_tree(vault, staging) {
             "apfs_clone"
         } else {
-            copy_tree(vault, staging, Path::new(""))?;
+            copy_tree(vault, staging)?;
             "copy"
         };
         drop(locks);
@@ -237,33 +237,43 @@ fn clone_tree(_source: &Path, _destination: &Path) -> bool {
     false
 }
 
+// Tests run the plain-copy path on macOS too (it is the only path on Linux).
+#[cfg(test)]
+thread_local! {
+    static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn force_copy() -> bool {
+    FORCE_COPY.with(|force| force.get())
+}
+
+#[cfg(not(test))]
+fn force_copy() -> bool {
+    false
+}
+
 /// Plain copy: folders, regular files, and symlinks (as links, never
-/// followed). Excluded paths are skipped. Other file types are left out.
-fn copy_tree(source: &Path, destination: &Path, relative: &Path) -> Result<(), StorageError> {
+/// followed). Other file types are left out. Nothing is skipped here: the
+/// recovery check reads the merge journal from the copy, exactly as from a
+/// clone, and the excluded paths are removed afterwards in both cases.
+fn copy_tree(source: &Path, destination: &Path) -> Result<(), StorageError> {
     let failed = |_| StorageError::io("Failed to copy the vault");
     fs::create_dir(destination).map_err(failed)?;
     for entry in fs::read_dir(source).map_err(failed)? {
         let entry = entry.map_err(failed)?;
-        let child = relative.join(entry.file_name());
-        if is_excluded(&child) {
-            continue;
-        }
         let kind = entry.file_type().map_err(failed)?;
         let target = destination.join(entry.file_name());
         if kind.is_symlink() {
             #[cfg(unix)]
             std::os::unix::fs::symlink(fs::read_link(entry.path()).map_err(failed)?, &target).map_err(failed)?;
         } else if kind.is_dir() {
-            copy_tree(&entry.path(), &target, &child)?;
+            copy_tree(&entry.path(), &target)?;
         } else if kind.is_file() {
             fs::copy(entry.path(), &target).map_err(failed)?;
         }
     }
     Ok(())
-}
-
-fn is_excluded(relative: &Path) -> bool {
-    EXCLUDED.iter().any(|excluded| relative == Path::new(excluded))
 }
 
 fn remove_if_present(path: &Path) -> Result<(), StorageError> {

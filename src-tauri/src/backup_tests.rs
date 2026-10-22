@@ -69,6 +69,10 @@ impl Drop for Fixture {
     }
 }
 
+fn is_excluded(relative: &Path) -> bool {
+    EXCLUDED.iter().any(|excluded| relative == Path::new(excluded))
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Node {
     Dir,
@@ -114,12 +118,16 @@ fn code<T: std::fmt::Debug>(result: Result<T, StorageError>) -> &'static str {
 
 #[test]
 fn a_backup_round_trips_byte_identical() {
+    both_snapshots(round_trips_byte_identical);
+}
+
+fn round_trips_byte_identical() {
     let fx = Fixture::new();
     let archive = fx.archive("full");
     let summary = fx.backend.create_backup(&archive, PASSWORD).unwrap();
     assert!(summary.files >= 5, "{summary:?}");
-    #[cfg(target_os = "macos")]
-    assert_eq!(summary.snapshot, "apfs_clone");
+    let cloned = cfg!(target_os = "macos") && !force_copy();
+    assert_eq!(summary.snapshot, if cloned { "apfs_clone" } else { "copy" });
 
     let verified = verify_backup(&archive, PASSWORD).unwrap();
     assert_eq!((verified.files, verified.bytes), (summary.files, summary.bytes));
@@ -139,6 +147,10 @@ fn a_backup_round_trips_byte_identical() {
 
 #[test]
 fn sessions_attempts_and_locks_stay_out_of_the_backup() {
+    both_snapshots(sessions_attempts_and_locks_stay_out);
+}
+
+fn sessions_attempts_and_locks_stay_out() {
     let fx = Fixture::new();
     let identity = fx.root.join("metadata/identity");
     for kept_out in ["sessions", "attempts"] {
@@ -156,8 +168,22 @@ fn sessions_attempts_and_locks_stay_out_of_the_backup() {
     let _ = fs::remove_dir_all(&staging);
 }
 
+/// Run `body` once with the APFS clone (where available) and once with the
+/// plain copy, the only snapshot on Linux.
+fn both_snapshots(body: impl Fn()) {
+    for copy in [false, true] {
+        FORCE_COPY.with(|force| force.set(copy));
+        body();
+    }
+    FORCE_COPY.with(|force| force.set(false));
+}
+
 #[test]
 fn an_unfinished_merge_or_agent_action_is_refused() {
+    both_snapshots(unfinished_merge_or_agent_action_is_refused);
+}
+
+fn unfinished_merge_or_agent_action_is_refused() {
     let fx = Fixture::new();
     let journal = fx.root.join("metadata/merge-journal/records");
     fs::create_dir_all(&journal).unwrap();
@@ -353,7 +379,7 @@ fn lock_time_on_a_larger_vault() {
     let total = started.elapsed();
     let copy_target = scratch("large-copy").join("vault");
     let copying = Instant::now();
-    copy_tree(&root, &copy_target, Path::new("")).unwrap();
+    copy_tree(&root, &copy_target).unwrap();
     let copy = copying.elapsed();
     println!(
         "{} files, {} MB: locks held {} µs ({}), whole backup {:?}; a plain copy would hold them {:?}",
