@@ -102,7 +102,9 @@ for suite in $SUITES; do
         cargo)
             DETAIL="cargo test --lib" run_simple cargo "$ROOT/src-tauri" cargo test --lib
             result="$(grep -m1 '^test result:' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*/\2 lulus, \3 gagal, \4 ignored/')"
-            [ -n "$result" ] && ROWS[${#ROWS[@]}-1]="$(echo "${ROWS[${#ROWS[@]}-1]}" | sed "s/cargo test --lib */$(printf '%-46s' "$result")/")" ;;
+            [ -n "$result" ] && ROWS[${#ROWS[@]}-1]="$(echo "${ROWS[${#ROWS[@]}-1]}" | sed "s/cargo test --lib */$(printf '%-46s' "$result")/")"
+            # Ignored tests are named with their reason, never counted as passed.
+            grep -E '^test .* \.\.\. ignored' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test (.*) \.\.\. ignored,? ?(.*)$/  SKIPPED \1: \2/' ;;
         *) echo "unknown suite: $suite" >&2; record "$suite" FAIL "suite tidak dikenal" 0 ;;
     esac
 done
