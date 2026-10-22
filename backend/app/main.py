@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -19,8 +19,7 @@ from app.services.ai_providers import ProviderError, get_provider, provider_stat
 from app.services.arxship_session import Principal, principal_user, require_session
 from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
-from app.services.ai_providers.base import ProviderUnavailable
-from app.services.embedding_service import SEARCH_UNAVAILABLE
+from app.services.ask_stream import NOT_INDEXED, STILL_INDEXING, AskPlan, ask_events, early_answer, ndjson
 from app.services.failure_log import log_failure
 from app.services.index_cleanup import CountsChanged, VaultUnreadable, clean_orphans, count_orphans
 from app.services.rag_service import answer_with_rag
@@ -44,11 +43,6 @@ def _chat_body_limit() -> int:
 
 MAX_CHAT_BODY_BYTES = _chat_body_limit()
 CHAT_TOO_LARGE = "The request is too large. Ask about a smaller folder or a single file."
-STILL_INDEXING = (
-    "ARXSHIP is still indexing these documents and has not answered yet. "
-    "Ask again to continue."
-)
-NOT_INDEXED = "ARXSHIP could not index these documents, so it has not answered."
 
 
 MAX_JSON_BODY_BYTES = MAX_PUBLIC_JSON_BYTES
@@ -333,6 +327,52 @@ async def action_proposal(
     return {"model_output": model_output}
 
 
+def plan_ask(request: ChatRequest, principal: Principal) -> AskPlan:
+    """Every check that needs no database or model: a failure here is an
+    HTTP status, before any event. Raises ScopeError."""
+
+    # Ask always names a context. Requests without one (whole-index RAG
+    # or email-keyed conversation history) cannot be scoped: refuse them.
+    if request.context is None:
+        raise ScopeError("Ask ARXSHIP requires a context")
+    provider = get_provider(request.provider)
+    context = normalize_context(request.context.scope, request.context.location, request.context.relative_path)
+    sources = [
+        validate_source(
+            LogicalSource(
+                location=source.location,
+                relative_path=source.relative_path,
+                filename=source.filename,
+                file_type=source.file_type,
+                source_type=source.source_type,
+                text=source.text,
+            ),
+            context,
+        )
+        for source in request.sources
+    ]
+    keys = [(source.location, source.relative_path) for source in sources]
+    if len(set(keys)) != len(keys):
+        raise ScopeError("A source is listed twice")
+    return AskPlan(principal=principal, prompt=request.prompt, provider=provider, context=context, sources=sources)
+
+
+@app.post("/chat/stream", include_in_schema=False)
+async def chat_stream(request: ChatRequest, principal: Principal = Depends(require_session)):
+    """Ask ARXSHIP with progress events (NDJSON; see ask_stream). The
+    answer arrives whole, through the same firewall as POST /chat."""
+
+    try:
+        plan = plan_ask(request, principal)
+    except ScopeError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return StreamingResponse(
+        ndjson(ask_events(plan)),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/chat", include_in_schema=False)
 async def chat(
     request: ChatRequest,
@@ -387,17 +427,12 @@ async def chat(
         current = report.current_digests()
         indexing = report.summary()
 
-        if not current and not indexing["complete"]:
-            for document in report.documents:
-                if document.code in {"embedding_unavailable", "embedding_unsupported", "embedding_model_missing"}:
-                    # HTTP 503 as before M1, with the embedder's own fixed
-                    # message: down, needs an update, or needs its model.
-                    if isinstance(document.error, ProviderUnavailable):
-                        raise document.error
-                    raise ProviderUnavailable(SEARCH_UNAVAILABLE)
+        # An embedder that is down is HTTP 503 (raised), as before M1.
+        fixed = early_answer(report)
+        if fixed is not None:
             return {
                 "user_id": user.id,
-                "response": STILL_INDEXING if indexing["pending"] else NOT_INDEXED,
+                "response": fixed,
                 "sources": [],
                 "scope": context.scope,
                 "location": context.location,
