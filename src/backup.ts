@@ -253,3 +253,4 @@ export function indexReplyError(reply: ApiReply): string | null {
   if (reply.status === 401) return "Sign in again to clean up the search index.";
   return "The search index cannot be checked right now. Start the ARXSHIP API and try again.";
 }
+// ci paths-filter probe (PR ini ditutup tanpa merge)
