@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# A newer push to the same branch cancels the older run (saves minutes).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      # Same image as docker-compose.yml. Port 55433: test_guard refuses 5432.
+      postgres:
+        image: pgvector/pgvector:pg16@sha256:7b822b0aac60967beb1ea5e576b8602c94c300a157d187f385ae3e0da199b90a
+        env:
+          POSTGRES_DB: arxship_test
+          POSTGRES_USER: arxship_test_owner
+          POSTGRES_PASSWORD: ci-owner-dummy
+        ports:
+          - 55433:5432
+        options: >-
+          --health-cmd "pg_isready -U arxship_test_owner -d arxship_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      # Dummy credentials for a throwaway CI database, not secrets.
+      ARXSHIP_TEST_DATABASE_URL: postgresql+psycopg://arxship_app:ci-app-dummy@127.0.0.1:55433/arxship_test
+      ARXSHIP_TEST_MIGRATION_DATABASE_URL: postgresql+psycopg://arxship_test_owner:ci-owner-dummy@127.0.0.1:55433/arxship_test
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: backend/requirements.lock
+      - run: pip install -r backend/requirements.lock
+      - name: Roles, privileges, and migrations (through test_guard)
+        run: python backend/scripts/provision_test_db.py
+      - name: Backend tests (Ollama tests are SKIPPED, not passed)
+        run: scripts/test_all.sh --only backend
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - run: scripts/test_all.sh --only frontend,sdk,tsc
+
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tauri system libraries (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+      # tauri-build embeds ../dist at compile time.
+      - run: npm ci && npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: scripts/test_all.sh --only cargo

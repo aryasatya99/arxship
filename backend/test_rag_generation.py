@@ -1,6 +1,7 @@
 """Scoped generation end to end with local Ollama (no cloud provider)."""
 
 import test_guard as _guard  # first: refuses any database but the test one
+_guard.require_ollama("nomic-embed-text", "qwen3:4b")
 
 import asyncio
 

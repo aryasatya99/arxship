@@ -7,6 +7,7 @@ removed at the end.
 """
 
 import test_guard as _guard  # first: refuses any database but the test one
+_guard.require_ollama("nomic-embed-text")
 
 import json
 import secrets as stdlib_secrets

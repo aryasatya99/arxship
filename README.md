@@ -100,17 +100,15 @@ backend/scripts/setup_test_db.sh
 
 It starts a separate container `arxship-test-pg` (same pgvector image) on `127.0.0.1:55433` with its own volume `arxship-test-pg-data`, creates the database `arxship_test` with an owner role and the app role `arxship_app` with the same privileges as in development, and runs `alembic upgrade head`. Random passwords go to `backend/.testdb/` (git-ignored, mode 0600). Running it again is safe: it starts the container and applies new migrations.
 
-Run the tests from `backend`:
+Run every suite (backend, frontend, SDK, `tsc`, `cargo test --lib`) from the repository root. It starts the test container when it is stopped, prints one table, and exits non-zero when a suite fails:
 
 ```sh
-source .testdb/env.sh
-for t in $(git ls-files 'test_*.py'); do
-  [ "$t" = test_guard.py ] && continue
-  ./.venv/bin/python3.14 "$t" > /dev/null || echo "FAILED $t"
-done
+npm run test:all            # or: scripts/test_all.sh
+npm run test:quick          # everything but cargo
+scripts/test_all.sh --only backend
 ```
 
-`test_embedding` and `test_rag_generation` also need Ollama with `nomic-embed-text` and `qwen3:4b`.
+`test_ai_security`, `test_embedding`, `test_ingestion`, `test_p2_auth`, and `test_rag` need Ollama with `nomic-embed-text`; `test_rag_generation` also needs `qwen3:4b`. Without them each prints `SKIPPED: butuh Ollama` and the table counts it as skipped, not passed. CI (`.github/workflows/ci.yml`, Ubuntu) runs the same script with a Postgres service container, so these six are skipped there.
 
 To start over, remove the test database and run the setup again: `docker rm -f arxship-test-pg && docker volume rm arxship-test-pg-data && rm -r backend/.testdb`.
 

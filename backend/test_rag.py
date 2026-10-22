@@ -1,6 +1,7 @@
 """Retrieval fails closed: no scope is refused, never "all documents"."""
 
 import test_guard as _guard  # first: refuses any database but the test one
+_guard.require_ollama("nomic-embed-text")
 
 import asyncio
 

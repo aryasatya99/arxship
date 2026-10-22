@@ -11,11 +11,13 @@ Set up the test database with backend/scripts/setup_test_db.sh.
 """
 
 import atexit
+import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -88,6 +90,25 @@ def require_test_database() -> None:
         os.environ["ARXSHIP_VAULT_ROOT"] = scratch
     elif Path(vault).expanduser().resolve() == real_vault:
         refuse("ARXSHIP_VAULT_ROOT points at the real vault ~/ARXSHIP-Vault.")
+
+
+SKIPPED = 77  # exit code scripts/test_all.sh reports as SKIPPED, not passed
+
+
+def require_ollama(*models: str) -> None:
+    """Skip the script, loudly, unless local Ollama answers and has `models`."""
+    base = os.environ.get("OLLAMA_BASE_URL", "").strip().rstrip("/") or "http://localhost:11434"
+    try:
+        with urllib.request.urlopen(f"{base}/api/tags", timeout=3) as response:
+            installed = {model.get("name", "") for model in json.load(response).get("models", [])}
+    except (OSError, ValueError):
+        print(f"SKIPPED: butuh Ollama ({base} tidak menjawab)")
+        sys.exit(SKIPPED)
+    names = installed | {name.removesuffix(":latest") for name in installed}
+    missing = [model for model in models if model not in names]
+    if missing:
+        print(f"SKIPPED: butuh Ollama dengan model {', '.join(missing)}")
+        sys.exit(SKIPPED)
 
 
 require_test_database()
