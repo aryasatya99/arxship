@@ -5,6 +5,8 @@ fake embedder (no model is called), a scratch vault, and a recording model.
 Rows are created for synthetic users and removed by cleanup().
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 import hashlib
 import threading

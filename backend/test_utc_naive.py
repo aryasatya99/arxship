@@ -5,6 +5,8 @@ naive UTC; only the deprecated call goes. Defaults are called with
 DeprecationWarning as an error. No rows are written.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path

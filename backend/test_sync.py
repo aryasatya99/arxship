@@ -1,5 +1,7 @@
 """Drive sync feed. SQLite only. File bytes stay in the provider, not in the change row."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import tempfile
 from pathlib import Path
 

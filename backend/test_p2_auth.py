@@ -6,6 +6,8 @@ Uses a scratch vault (never ~/ARXSHIP-Vault), the dev database, and local
 Ollama embeddings; rows created here are removed at the end.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 import json
 import secrets

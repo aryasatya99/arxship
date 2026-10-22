@@ -1,5 +1,7 @@
 """Remote Drive API tests. They use SQLite and do not touch RAG tables."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import json
 import tempfile
 from pathlib import Path

@@ -1,5 +1,7 @@
 """Byte-range reads. SQLite and an in-memory provider. No cloud credentials."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import hashlib
 import tempfile
 from pathlib import Path

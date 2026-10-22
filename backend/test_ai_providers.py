@@ -1,5 +1,7 @@
 """Multi-provider Ask: registry, availability, sanitization, scoped RAG."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 import json
 import os

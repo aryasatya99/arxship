@@ -1,5 +1,7 @@
 """Test-only: synthetic DB users and logical sources, removed by cleanup()."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import secrets
 
 from sqlalchemy import text

@@ -7,6 +7,8 @@ cleanup do.
 Run: .venv/bin/python test_index_duplicate_report.py
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import ast
 import json
 import os

@@ -9,6 +9,8 @@ store), and local network tests against a mock HTTP server on 127.0.0.1
 Run: .venv/bin/python test_index_limits.py
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 import json
 import os

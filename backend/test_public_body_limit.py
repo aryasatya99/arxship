@@ -6,6 +6,8 @@ before authentication or parsing. Small chunked bodies still reach the route.
 No rows or files are created.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 from fastapi.testclient import TestClient
 
 from app import main

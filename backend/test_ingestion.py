@@ -1,5 +1,7 @@
 """Every indexed chunk passes the one redaction boundary (chunk_text)."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 
 from app.services.document_service import chunk_text

@@ -1,3 +1,5 @@
+import test_guard as _guard  # first: refuses any database but the test one
+
 from app.services.rag_scope import (
     AskContext,
     LogicalSource,

@@ -6,6 +6,8 @@ vault only (never ~/ARXSHIP-Vault), no database, no network, no provider.
 Run: .venv/bin/python test_session_revocation.py
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import hashlib
 import json
 import os

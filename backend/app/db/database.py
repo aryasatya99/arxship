@@ -15,7 +15,8 @@ def optional_env_setting(name: str) -> str:
     if value:
         return value
 
-    if ENV_FILE.is_file():
+    # Test processes (backend/test_guard.py) never read .env.
+    if ENV_FILE.is_file() and os.environ.get("ARXSHIP_NO_DOTENV") != "1":
         for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
             key, sep, raw = line.partition("=")
             if sep and key.strip() == name and not line.lstrip().startswith("#"):

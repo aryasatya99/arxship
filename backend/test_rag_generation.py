@@ -1,5 +1,7 @@
 """Scoped generation end to end with local Ollama (no cloud provider)."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 
 from app.db.database import SessionLocal

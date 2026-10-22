@@ -1,5 +1,7 @@
 """Public /api/v1 contract tests. SQLite only. They do not touch RAG tables."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import json
 import tempfile
 from pathlib import Path

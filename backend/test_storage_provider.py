@@ -1,5 +1,7 @@
 """Storage provider tests. SQLite and an in-memory S3 stand-in. No cloud credentials."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import hashlib
 import tempfile
 from pathlib import Path

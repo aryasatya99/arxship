@@ -1,5 +1,7 @@
 """Retrieval fails closed: no scope is refused, never "all documents"."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import asyncio
 
 from app.db.database import SessionLocal

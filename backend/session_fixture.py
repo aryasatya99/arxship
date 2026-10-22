@@ -2,6 +2,8 @@
 desktop app writes (see identity.rs SessionRecord; pinned by the Rust test
 `session_record_contract_matches_the_api`). Never touches ~/ARXSHIP-Vault."""
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import hashlib
 import json
 import os

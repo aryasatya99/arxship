@@ -6,6 +6,8 @@ scratch vault (never ~/ARXSHIP-Vault) and the dev database; rows created here
 are removed.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import logging
 import secrets
 

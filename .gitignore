@@ -41,3 +41,6 @@ src-tauri/macos-fskit/build/
 # Claude Code (lokal, jangan di-commit)
 .claude/
 CLAUDE.md
+
+# Test database credentials (backend/scripts/setup_test_db.sh)
+backend/.testdb/

@@ -8,6 +8,8 @@ nothing listens on, set before the app is imported. Uses a scratch vault
 (never ~/ARXSHIP-Vault) and the dev database; rows created here are removed.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import os
 
 os.environ["OLLAMA_BASE_URL"] = "http://127.0.0.1:9"

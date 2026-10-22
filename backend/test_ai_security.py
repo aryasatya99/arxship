@@ -6,6 +6,8 @@ Uses the dev database and local Ollama embeddings; rows created here are
 removed at the end.
 """
 
+import test_guard as _guard  # first: refuses any database but the test one
+
 import json
 import secrets as stdlib_secrets
 
