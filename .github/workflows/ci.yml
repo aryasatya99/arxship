@@ -169,7 +169,9 @@ jobs:
         with:
           packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
           version: ${{ steps.image.outputs.version }}
-      - run: sudo ldconfig
+      # A cache hit restores files without running package scripts.
+      - name: Refresh the shared library cache
+        run: sudo ldconfig
       - uses: actions/setup-node@v5
         with:
           node-version: "26"
