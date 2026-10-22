@@ -960,6 +960,46 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Quick start steps 4-7 in a scratch vault: create a folder, import a
+    /// .txt, collect what Ask sends. A .txt is read directly (extraction is for
+    /// PDF and DOCX). With ARXSHIP_E2E_SOURCES_OUT set, the sources are also
+    /// written there for backend/test_ask_e2e.py.
+    #[test]
+    fn ask_e2e_sources_come_from_a_scratch_vault() {
+        const FACT: &str = "Kode proyek ARXSHIP E2E adalah ORCHID-7342.";
+        let root = test_root();
+        let service = DriveService::new(Box::new(LocalStorageBackend::with_root(root.clone())));
+        service.backend.initialize().unwrap();
+
+        service.create_folder("drive", "", "E2E").unwrap();
+        let outside = root.with_extension("src");
+        fs::create_dir(&outside).unwrap();
+        let source = outside.join("fakta.txt");
+        fs::write(&source, format!("Catatan uji.\n{FACT}\n")).unwrap();
+        service.import_file("drive", source.to_str().unwrap(), "E2E").unwrap();
+        assert!(service.metadata("drive", "E2E/fakta.txt").is_ok());
+        assert_code(service.extract_document("drive", "E2E/fakta.txt"), "unsupported");
+
+        let sources = service.collect_rag_sources("drive", "E2E/fakta.txt", "file").unwrap();
+        assert_eq!(sources.len(), 1);
+        let only = &sources[0];
+        assert_eq!((only.location.as_str(), only.relative_path.as_str()), ("drive", "E2E/fakta.txt"));
+        assert_eq!(only.source_type, "plain_text");
+        assert!(only.text.contains(FACT));
+
+        let payload = serde_json::json!({ "fact": FACT, "sources": sources.iter().map(|source| serde_json::json!({
+            "location": source.location, "relative_path": source.relative_path, "filename": source.filename,
+            "file_type": source.file_type, "source_type": source.source_type, "text": source.text,
+        })).collect::<Vec<_>>() });
+        let text = payload.to_string();
+        assert!(!text.contains(root.to_str().unwrap()) && !text.contains("/Users/"), "a host path left the vault");
+        if let Some(out) = std::env::var_os("ARXSHIP_E2E_SOURCES_OUT") {
+            fs::write(out, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+        }
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     #[ignore = "reads the real ARXSHIP Drive and writes the Step 10.1 markers"]
     fn ask_e2e_collects_controlled_drive_markers() {
