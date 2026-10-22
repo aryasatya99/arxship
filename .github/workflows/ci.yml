@@ -113,28 +113,32 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Chromium and its system libraries come with the image, so nothing is
+    # fetched from apt. The tag must equal @playwright/test in package.json;
+    # the first step fails the job when they drift apart.
+    container:
+      image: mcr.microsoft.com/playwright:v1.64.0-noble
     steps:
       - uses: actions/checkout@v5
+      - name: Playwright image matches package.json
+        run: |
+          want="$(node -p "require('./package.json').devDependencies['@playwright/test']")"
+          if ! grep -q "image: mcr.microsoft.com/playwright:v${want}-noble$" .github/workflows/ci.yml; then
+            echo "::error::package.json has @playwright/test ${want}, but the ui container is not mcr.microsoft.com/playwright:v${want}-noble. Update the image tag in .github/workflows/ci.yml."
+            exit 1
+          fi
       - uses: actions/setup-node@v5
         with:
           node-version: "26"
           cache: npm
       - run: npm ci
-      - name: Playwright version
-        id: playwright
-        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
-      # The browser download is cached per Playwright version; the system
-      # libraries it needs are installed every run (apt).
-      - uses: actions/cache@v4
-        id: browsers
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
-      - name: Chromium (download on a cache miss)
-        if: steps.browsers.outputs.cache-hit != 'true'
-        run: npx playwright install chromium
-      - name: Chromium system libraries
-        run: npx playwright install-deps chromium
+      # A missing browser makes the ui suite SKIPPED, which would pass CI.
+      - name: Image has the browser this Playwright expects
+        run: |
+          node -e "require('fs').accessSync(require('playwright-core').chromium.executablePath())" || {
+            echo "::error::Chromium for the installed Playwright is not in the image; the image tag and package-lock.json disagree."
+            exit 1
+          }
       - name: Window tests (Tauri IPC mocked)
         run: scripts/test_all.sh --only ui
 
@@ -145,11 +149,27 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
-      - name: Tauri system libraries (Linux)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+      # A stalled mirror is retried or fails fast instead of hanging.
+      - name: apt retries and timeouts
+        run: printf 'Acquire::Retries "3";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' | sudo tee /etc/apt/apt.conf.d/80-ci-retries
+      # On a cache miss the action below would curl | bash an unpinned
+      # apt-fast installer; this shim makes it use plain apt-get instead.
+      - name: apt-fast shim
+        run: printf '#!/bin/sh\nexec apt-get "$@"\n' | sudo tee /usr/local/bin/apt-fast && sudo chmod +x /usr/local/bin/apt-fast
+      - name: Runner image
+        id: image
+        run: echo "version=${ImageOS}-${ImageVersion}" >> "$GITHUB_OUTPUT"
+      - name: apt package lists
+        timeout-minutes: 3
+        run: sudo apt-get update
+      # Cached per package list and runner image version.
+      - name: Tauri system libraries (Linux, cached)
+        timeout-minutes: 8
+        uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
+        with:
+          packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
+          version: ${{ steps.image.outputs.version }}
+      - run: sudo ldconfig
       - uses: actions/setup-node@v5
         with:
           node-version: "26"
