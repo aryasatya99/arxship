@@ -100,13 +100,15 @@ backend/scripts/setup_test_db.sh
 
 It starts a separate container `arxship-test-pg` (same pgvector image) on `127.0.0.1:55433` with its own volume `arxship-test-pg-data`, creates the database `arxship_test` with an owner role and the app role `arxship_app` with the same privileges as in development, and runs `alembic upgrade head`. Random passwords go to `backend/.testdb/` (git-ignored, mode 0600). Running it again is safe: it starts the container and applies new migrations.
 
-Run every suite (backend, frontend, SDK, `tsc`, `cargo test --lib`) from the repository root. It starts the test container when it is stopped, prints one table, and exits non-zero when a suite fails:
+Run every suite (backend, frontend, the window in Playwright, SDK, `tsc`, `cargo test --lib`, and the linters) from the repository root. It starts the test container when it is stopped, prints one table, and exits non-zero when a suite fails:
 
 ```sh
 npm run test:all            # or: scripts/test_all.sh
-npm run test:quick          # everything but cargo
+npm run test:quick          # everything but cargo and clippy
 scripts/test_all.sh --only backend
 ```
+
+The linters, with pinned versions: ESLint (`eslint.config.js`: the recommended JavaScript and typescript-eslint rules), Ruff for the backend (`backend/ruff.toml`, installed from `backend/requirements-dev.lock`: `pip install -r backend/requirements-dev.lock`), and Clippy, where correctness and suspicious lints fail the suite and the rest only show in its log.
 
 `test_ai_security`, `test_embedding`, `test_ingestion`, `test_p2_auth`, and `test_rag` need Ollama with `nomic-embed-text`; `test_rag_generation` also needs `qwen3:4b`. Without them each prints `SKIPPED: butuh Ollama` and the table counts it as skipped, not passed. CI (`.github/workflows/ci.yml`, Ubuntu) runs the same script with a Postgres service container, so these six are skipped there.
 

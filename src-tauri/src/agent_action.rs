@@ -1489,14 +1489,14 @@ fn advance_if_due(
 fn run_checked(
     backend: &LocalStorageBackend,
     principal_id: &str,
-    mut automation: &mut AutomationInfo,
+    automation: &mut AutomationInfo,
     operation_id: &str,
     trigger_event_id: &str,
 ) -> Result<AgentActionInfo, StorageError> {
     if !capability_allows(&automation.capabilities, &automation.action_type) {
         return refuse_automation(
             backend,
-            &mut automation,
+            automation,
             "unauthorized",
             "Automation scope does not allow this action",
             trigger_event_id,
@@ -1511,7 +1511,7 @@ fn run_checked(
     ) {
         return refuse_automation(
             backend,
-            &mut automation,
+            automation,
             err.code,
             "Workspace is not available",
             trigger_event_id,
@@ -1523,7 +1523,7 @@ fn run_checked(
         Err(err) => {
             return refuse_automation(
                 backend,
-                &mut automation,
+                automation,
                 err.code,
                 "Workspace is not available",
                 trigger_event_id,
@@ -1534,7 +1534,7 @@ fn run_checked(
     if workspace.status != "active" {
         return refuse_automation(
             backend,
-            &mut automation,
+            automation,
             "unauthorized",
             "Workspace is not open for changes",
             trigger_event_id,
@@ -1549,7 +1549,7 @@ fn run_checked(
             Err(err) => {
                 return refuse_automation(
                     backend,
-                    &mut automation,
+                    automation,
                     err.code,
                     "Operation id is invalid",
                     trigger_event_id,
@@ -1557,12 +1557,12 @@ fn run_checked(
             }
         }
     };
-    let proposal_json = match automation_proposal_json(&automation, &operation_id) {
+    let proposal_json = match automation_proposal_json(automation, &operation_id) {
         Ok(json) => json,
         Err(err) => {
             return refuse_automation(
                 backend,
-                &mut automation,
+                automation,
                 err.code,
                 "Automation cannot run",
                 trigger_event_id,
@@ -1574,7 +1574,7 @@ fn run_checked(
         principal_id,
         &proposal_json,
         &automation.automation_id,
-        &trigger_event_id,
+        trigger_event_id,
     );
     let remembered = remembered_action(backend, &operation_id);
     let (status, action_id) = match &result {
@@ -1590,7 +1590,7 @@ fn run_checked(
     automation.last_action_id = action_id;
     automation.last_status = status;
     automation.updated_unix = now_unix();
-    let _ = backend.with_agent_mutation(|backend| write_automation(backend, &automation));
+    let _ = backend.with_agent_mutation(|backend| write_automation(backend, automation));
     result
 }
 
@@ -2610,7 +2610,7 @@ pub(super) fn take_mutation_apply_count(action_id: &str) -> u64 {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let before = applies.len();
         applies.retain(|id| id != action_id);
-        return (before - applies.len()) as u64;
+        (before - applies.len()) as u64
     }
     #[cfg(not(test))]
     {
@@ -3303,15 +3303,14 @@ fn commit_guarded_mutation(
                             }
                         };
 
-                        if info.status == "prepared" {
-                            if cas_status(backend, action_id, "prepared", |info| {
+                        if info.status == "prepared"
+                            && cas_status(backend, action_id, "prepared", |info| {
                                 info.status = "applying".to_string();
                             })?
                             .is_none()
                             {
                                 continue;
                             }
-                        }
 
                         let proposal = proposal_from_record(&info)?;
                         note_workspace_apply(action_id);

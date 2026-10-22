@@ -124,6 +124,30 @@ def test_failed_reindex_keeps_the_previous_index_exactly():
     assert state(owner, path)[1] == ["REPLACEMENT-4444 done"]
 
 
+def test_an_embedder_that_returns_too_few_vectors_publishes_nothing():
+    """Every chunk has its vector, or the document is not published: a
+    short answer from the embedder must not store a document with chunks
+    silently missing."""
+    owner = user("short")
+    path = f"Research/short-{RUN}.txt"
+    index(owner, path, "SHORT-BEFORE-1111")
+    before = state(owner, path)
+
+    async def one_short(chunks, **_limits):
+        return [await fake_embedding(chunk) for chunk in chunks][:-1]
+
+    document_service.create_embeddings = one_short
+    try:
+        index(owner, path, "SHORT-AFTER-2222 " + ("delta " * 600))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("a document with missing chunk vectors was accepted")
+    finally:
+        document_service.create_embeddings = fake_embeddings
+    assert state(owner, path) == before, "a partly embedded document was published"
+
+
 def test_a_failed_first_index_leaves_no_document_row():
     owner = user("first")
     path = f"Research/new-{RUN}.txt"

@@ -1323,10 +1323,10 @@ function buildDriveGridItem(
     extractButton.className = "extract-button";
     extractButton.textContent = "Extract";
 
-    extractButton.addEventListener("click", async (event) => {
+    extractButton.addEventListener("click", (event) => {
       event.stopPropagation();
 
-      await extractPdf(itemData);
+      void extractPdf(itemData);
     });
 
     item.appendChild(extractButton);
@@ -3964,7 +3964,8 @@ async function askArxship(prompt: string) {
     // Stopped or replaced: the card already says so, or is gone.
     if (!askCoordinator.end(id) || end.cancelled) return;
 
-    const data = (end.body && typeof end.body === "object" ? end.body : {}) as Record<string, any>;
+    const data = (end.body && typeof end.body === "object" ? end.body : {}) as Record<string, unknown>;
+    const detail = typeof data.detail === "string" ? data.detail : "";
 
     if (end.status === 401) {
       // The API refused the session; Rust has already forgotten it.
@@ -3976,7 +3977,7 @@ async function askArxship(prompt: string) {
     if (end.status === 503) {
       showAskMessage(
         loading,
-        providerFailureMessage(askedProvider, providerStatuses, String(data.detail ?? "")),
+        providerFailureMessage(askedProvider, providerStatuses, detail),
       );
       void refreshProviders();
       return;
@@ -3988,7 +3989,7 @@ async function askArxship(prompt: string) {
     }
 
     if (end.status !== 200) {
-      throw new Error(data.detail || `HTTP ${end.status}`);
+      throw new Error(detail || `HTTP ${end.status}`);
     }
 
     void refreshProviders();

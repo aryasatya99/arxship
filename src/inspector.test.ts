@@ -146,7 +146,7 @@ const HOSTILE_NAMES = [
   "probe.<MARK>INJECTED",
   "x.<IMG SRC=X ONERROR=ALERT(1)>",
   "x.<img src=x onerror=alert(1)>",
-  "x.<script>alert(1)<\/script>",
+  "x.<script>alert(1)</script>",
   "x.<SCRIPT>&#X61;LERT(1)</SCRIPT>",
   'x." onmouseover="alert(1)',
   "x.' onfocus='alert(1)' autofocus='",

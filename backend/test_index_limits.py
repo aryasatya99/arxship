@@ -1060,14 +1060,14 @@ def cosine_ranking_ignores_vector_length():
         return [x / n for x in v]
 
     def cosine_distance(a, b):
-        return 1 - sum(x * y for x, y in zip(a, b)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
+        return 1 - sum(x * y for x, y in zip(a, b, strict=True)) / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b)))
 
     unit_docs = [unit(d) for d in docs]
     for query_vector in (query, unit(query), [x * 21.36 for x in unit(query)]):
         distances = [cosine_distance(query_vector, d) for d in unit_docs]
         reference = [cosine_distance(unit(query), d) for d in unit_docs]
         assert sorted(range(50), key=distances.__getitem__) == sorted(range(50), key=reference.__getitem__)
-        assert max(abs(x - y) for x, y in zip(distances, reference)) < 1e-12
+        assert max(abs(x - y) for x, y in zip(distances, reference, strict=True)) < 1e-12
 
 # ---- /chat wiring (no database): only current documents reach retrieval ----
 

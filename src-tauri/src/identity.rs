@@ -782,10 +782,7 @@ impl LocalStorageBackend {
     }
 
     fn session_view(&self, session_token: &str) -> Result<AuthSession, StorageError> {
-        let record = match self.read_session(session_token) {
-            Ok(record) => record,
-            Err(err) => return Err(err),
-        };
+        let record = self.read_session(session_token)?;
 
         // Signed out, though cleanup did not finish: never usable again.
         if self.is_revoked(&record.session_hash) {

@@ -1608,8 +1608,7 @@ mod tests {
         assert_eq!(
             drive
                 .create_fork("pr_0000000000000001", "drive", "notes.txt", "")
-                .err()
-                .expect("fork")
+                .expect_err("fork")
                 .code,
             "unsupported"
         );

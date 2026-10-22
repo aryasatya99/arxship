@@ -9,6 +9,11 @@
  * `window.__mock.releaseAsk()`. Like Rust, a newer question or
  * `ask_cancel` stops the one in flight, unless `state.askKeepsSending`
  * (to prove the window drops a replaced question's events itself).
+ *
+ * ARXSHIP Drive is a small in-memory tree (`state.drive`, folder path ->
+ * children). `state.listDelay[path]` and `state.searchDelay[query]` slow a
+ * listing or a search down (milliseconds); `state.failNext[command]` makes
+ * that command's next call throw the given Rust error.
  */
 export function installTauriMock(): void {
   type Call = { cmd: string; args: Record<string, unknown> };
@@ -49,7 +54,49 @@ export function installTauriMock(): void {
     vaultUnreadable: false,
     askScripts: [] as AskStep[][],
     askKeepsSending: false,
+    drive: null as unknown,
+    failNext: null as unknown,
+    listDelay: null as unknown,
+    searchDelay: null as unknown,
   };
+  type Entry = { name: string; kind: "folder" | "file"; size_bytes: number };
+  const drive: Record<string, Entry[]> = {
+    "": [
+      { name: "Projects", kind: "folder", size_bytes: 0 },
+      { name: "Notes", kind: "folder", size_bytes: 0 },
+      { name: "readme.txt", kind: "file", size_bytes: 120 },
+    ],
+    Projects: [
+      { name: "brief.txt", kind: "file", size_bytes: 300 },
+      { name: "plan.md", kind: "file", size_bytes: 512 },
+    ],
+    Notes: [{ name: "todo.txt", kind: "file", size_bytes: 40 }],
+  };
+  const trash: { name: string; location: string; original_path: string; kind: "folder" | "file"; size_bytes: number; modified_unix: number }[] = [];
+  const failNext: Record<string, { code: string; message: string }> = {};
+  const listDelay: Record<string, number> = {};
+  const searchDelay: Record<string, number> = {};
+  const join = (parent: string, name: string) => (parent ? `${parent}/${name}` : name);
+  const parentOf = (path: string) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
+  const baseName = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+  const toItem = (parent: string, entry: Entry) => ({
+    name: entry.name,
+    relative_path: join(parent, entry.name),
+    kind: entry.kind,
+    size_bytes: entry.size_bytes,
+    extension: entry.kind === "file" && entry.name.includes(".") ? entry.name.slice(entry.name.lastIndexOf(".") + 1) : "",
+    modified_unix: Math.floor(now / 1000) - 3600,
+    created_unix: Math.floor(now / 1000) - 7200,
+  });
+  const failing = (command: string) => {
+    const error = failNext[command];
+    if (error) {
+      delete failNext[command];
+      throw error;
+    }
+  };
+  const findEntry = (path: string) => (drive[parentOf(path)] ?? []).find((entry) => entry.name === baseName(path));
+  Object.assign(state, { drive, failNext, listDelay, searchDelay });
   const stopAsk = (run: AskRun) => {
     run.cancelled = true;
     run.release?.();
@@ -116,6 +163,78 @@ export function installTauriMock(): void {
       }
       state.orphans = { users: 0, documents: 0, chunks: 0 };
       return { status: 200, body: { deleted: expected } };
+    },
+    list_directory: async (args) => {
+      failing("list_directory");
+      const path = String(args.relativePath ?? "");
+      if (args.location !== "drive") return [];
+      await sleep(listDelay[path] ?? 0);
+      return (drive[path] ?? []).map((entry) => toItem(path, entry));
+    },
+    // Rust always answers with a map (no tags yet: an empty one).
+    drive_tag_map: () => ({}),
+    open_item: (args) => {
+      const path = String(args.relativePath ?? "");
+      const entry = findEntry(path);
+      if (!entry) throw { code: "not_found", message: "Item not found" };
+      return { action: entry.kind === "folder" ? "navigate" : "opened", relative_path: path };
+    },
+    get_item_metadata: (args) => {
+      const path = String(args.relativePath ?? "");
+      const entry = findEntry(path);
+      if (!entry) throw { code: "not_found", message: "Item not found" };
+      return toItem(parentOf(path), entry);
+    },
+    create_folder: (args) => {
+      failing("create_folder");
+      const parent = String(args.relativePath ?? "");
+      const name = String(args.name);
+      const children = (drive[parent] ??= []);
+      if (children.some((entry) => entry.name === name)) throw { code: "already_exists", message: "An item with this name already exists" };
+      children.push({ name, kind: "folder", size_bytes: 0 });
+      drive[join(parent, name)] = [];
+      return join(parent, name);
+    },
+    rename_item: (args) => {
+      failing("rename_item");
+      const path = String(args.relativePath);
+      const entry = findEntry(path);
+      if (!entry) throw { code: "not_found", message: "Item not found" };
+      const next = join(parentOf(path), String(args.newName));
+      if (drive[path]) {
+        drive[next] = drive[path];
+        delete drive[path];
+      }
+      entry.name = String(args.newName);
+      return next;
+    },
+    delete_item: (args) => {
+      failing("delete_item");
+      const path = String(args.relativePath);
+      const entry = findEntry(path);
+      if (!entry) throw { code: "not_found", message: "Item not found" };
+      drive[parentOf(path)] = drive[parentOf(path)].filter((other) => other !== entry);
+      // Like Rust: the item's own name, made unique only on a clash.
+      let trashName = entry.name;
+      for (let n = 2; trash.some((other) => other.name === trashName); n += 1) trashName = `${entry.name} ${n}`;
+      trash.push({ name: trashName, location: "drive", original_path: path, kind: entry.kind, size_bytes: entry.size_bytes, modified_unix: Math.floor(now / 1000) });
+      return path;
+    },
+    list_trash: () => trash.slice(),
+    restore_item: (args) => {
+      failing("restore_item");
+      const index = trash.findIndex((entry) => entry.name === args.trashName);
+      if (index < 0) throw { code: "not_found", message: "Item not found in Trash" };
+      const [entry] = trash.splice(index, 1);
+      (drive[parentOf(entry.original_path)] ??= []).push({ name: baseName(entry.original_path), kind: entry.kind, size_bytes: entry.size_bytes });
+      return entry.original_path;
+    },
+    search_drive: async (args) => {
+      failing("search_drive");
+      const query = String(args.query).toLowerCase();
+      await sleep(searchDelay[query] ?? 0);
+      return Object.entries(drive).flatMap(([parent, entries]) =>
+        entries.filter((entry) => entry.name.toLowerCase().includes(query)).map((entry) => toItem(parent, entry)));
     },
     collect_rag_sources: () => [
       { location: "drive", relative_path: "Projects/brief.txt", filename: "brief.txt", file_type: "txt", source_type: "plain_text", text: "The reference is AR-1." },

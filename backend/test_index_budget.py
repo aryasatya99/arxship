@@ -16,7 +16,8 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.db.database import SessionLocal, engine
-from app.main import NOT_INDEXED, STILL_INDEXING, app
+from app.main import app
+from app.services.ask_stream import NOT_INDEXED, STILL_INDEXING
 from app.services import ai_providers, document_service, rag_service
 from app.services.ai_providers import AIProvider, Availability
 from app.services.ai_providers.base import CHAT, STRUCTURED, ProviderUnavailable
@@ -357,7 +358,7 @@ def test_concurrent_indexing_publishes_one_consistent_version():
         # requests finish embedding and then wait to publish at once.
         holder = engine.connect()
         holder.execute(text("SELECT pg_advisory_lock(:k)"), {"k": key})
-        threads = [threading.Thread(target=worker, args=(label, body)) for label, body in zip("xy", bodies)]
+        threads = [threading.Thread(target=worker, args=(label, body)) for label, body in zip("xy", bodies, strict=True)]
         for thread in threads:
             thread.start()
         deadline = time.monotonic() + 10

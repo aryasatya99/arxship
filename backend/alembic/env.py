@@ -23,7 +23,7 @@ config.set_main_option(
     "sqlalchemy.url",
     env_setting("MIGRATION_DATABASE_URL").replace("%", "%%"),
 )
-from app.models import User
+import app.models  # noqa: F401  registers every model on Base.metadata
 
 target_metadata = Base.metadata
 

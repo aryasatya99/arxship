@@ -68,6 +68,8 @@ export function applyAskEvent(state: AskStreamState, event: AskEvent): AskStream
       return { ...state, error: { code: String(event.code), message: String(event.message) } };
     case "done":
       return { ...state, done: true };
+    case "heartbeat":
+      return state;
     default:
       return state;
   }

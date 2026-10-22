@@ -204,7 +204,8 @@ impl ContentCache {
 
     fn lock_entry(&self, name: &str) -> io::Result<File> {
         let path = self.root.join(format!("{name}.lock"));
-        let file = OpenOptions::new().create(true).read(true).write(true).open(path)?;
+        // A lock file: its contents are never used, so never truncated.
+        let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path)?;
         #[cfg(unix)]
         {
             let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };

@@ -70,7 +70,7 @@ pub async fn choose_backup_destination(
         .file()
         .set_file_name(format!("ARXSHIP-{}.arxbackup", chrono::Local::now().format("%Y-%m-%d")))
         .add_filter("ARXSHIP backup", &["arxbackup"]);
-    if let Some(folder) = last_folder(&app).or_else(|| dirs::document_dir()) {
+    if let Some(folder) = last_folder(&app).or_else(dirs::document_dir) {
         dialog = dialog.set_directory(folder);
     }
     let Some(picked) = dialog.blocking_save_file() else {
@@ -132,7 +132,7 @@ pub async fn choose_backup_file(
     let token = native_session::ACTIVE.token()?;
     finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
     let mut dialog = app.dialog().file().add_filter("ARXSHIP backup", &["arxbackup"]);
-    if let Some(folder) = last_folder(&app).or_else(|| dirs::document_dir()) {
+    if let Some(folder) = last_folder(&app).or_else(dirs::document_dir) {
         dialog = dialog.set_directory(folder);
     }
     let Some(picked) = dialog.blocking_pick_file() else {

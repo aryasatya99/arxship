@@ -1,0 +1,25 @@
+# Ruff for the backend (scripts/test_all.sh, suite "ruff"; pinned in
+# requirements-dev.lock): pyflakes and the import/syntax errors of the
+# default set, plus flake8-bugbear for likely bugs.
+target-version = "py314"
+extend-exclude = [".venv", "var", "storage"]
+
+[lint]
+select = ["E4", "E7", "E9", "F", "B"]
+# B904 (raise ... from inside except) is a style choice here: the API
+# re-raises with fixed messages on purpose.
+ignore = ["B904"]
+
+[lint.flake8-bugbear]
+# FastAPI's dependency markers in default arguments are not shared state.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header", "fastapi.Body", "fastapi.File", "fastapi.Form", "fastapi.Path"]
+
+[lint.pyflakes]
+# Imported for its side effect: it refuses any database but the test one.
+allowed-unused-imports = ["test_guard"]
+
+[lint.per-file-ignores]
+# Tests import test_guard (and set the environment) before anything from app.
+# Their closures in loops are called within the same iteration (B023).
+"test_*.py" = ["E402", "B023"]
+"alembic/env.py" = ["E402"]

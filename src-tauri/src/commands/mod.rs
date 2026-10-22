@@ -1574,7 +1574,7 @@ mod tests {
             denied(finder::move_item(&drive, token, "drive", "a.txt", "Folder"), "move / drag and drop");
             denied(finder::delete_to_trash(&drive, token, "drive", "a.txt"), "trash");
             denied(finder::restore_from_trash(&drive, token, &trash), "trash restore");
-            denied(finder::import_files(&drive, token, "drive", "", &[outside.clone()]), "import / native drop");
+            denied(finder::import_files(&drive, token, "drive", "", std::slice::from_ref(&outside)), "import / native drop");
             denied(finder::save_extracted_text(&drive, token, "drive", "a.txt", "x"), "save extracted text");
             denied(finder::preview_document_text(&drive, token, "drive", "a.txt"), "legacy extract preview");
             denied(finder::record_version(&drive, token, "drive", "a.txt"), "record version");
@@ -1608,7 +1608,7 @@ mod tests {
         finder::rename(&drive, &session, "drive", "a.txt", "b.txt").unwrap();
         finder::move_item(&drive, &session, "drive", "b.txt", "Folder").unwrap();
         assert_eq!(drive.item_tags("drive", "Folder/b.txt").unwrap(), vec!["red", "blue"]);
-        let imported = finder::import_files(&drive, &session, "drive", "New", &[outside.clone()]).unwrap();
+        let imported = finder::import_files(&drive, &session, "drive", "New", std::slice::from_ref(&outside)).unwrap();
         assert_eq!(imported.len(), 1);
         finder::delete_to_trash(&drive, &session, "drive", "Folder/b.txt").unwrap();
         assert_eq!(fs::read(&outside).unwrap(), b"OUTSIDE");
@@ -2840,7 +2840,7 @@ mod audit_tests {
         finder::create_folder(&drive, &session, "drive", "", "Reports").unwrap();
         expect(last(&base), "create_folder", "success", &[("path", "Reports"), ("drive", "drive"), ("location", "drive")]);
         // B. import
-        let imported = finder::import_files(&drive, &session, "drive", "Reports", &[outside.clone()]).unwrap();
+        let imported = finder::import_files(&drive, &session, "drive", "Reports", std::slice::from_ref(&outside)).unwrap();
         expect(last(&base), "import", "success", &[("into", "Reports"), ("paths", &serde_json::to_string(&imported).unwrap())]);
         // C. rename
         finder::rename(&drive, &session, "drive", "a.txt", "b.txt").unwrap();

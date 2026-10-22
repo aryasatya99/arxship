@@ -222,6 +222,7 @@ pub const OTHER_LOCAL_PRINCIPAL_ID: &str = "pr_0000000000000002";
 const LOCAL_PRINCIPAL_KIND: &str = "local";
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 struct ForkOwner {
     #[serde(default)]
     principal_id: String,
@@ -229,14 +230,6 @@ struct ForkOwner {
     principal_kind: String,
 }
 
-impl Default for ForkOwner {
-    fn default() -> Self {
-        Self {
-            principal_id: String::new(),
-            principal_kind: String::new(),
-        }
-    }
-}
 
 enum ForkAction {
     Create,
@@ -3493,6 +3486,8 @@ impl LocalStorageBackend {
             .read(true)
             .write(true)
             .create(true)
+            // Only the kernel lock matters; the file is never truncated.
+            .truncate(false)
             .open(&path)
             .map_err(|_| StorageError::io("Failed to lock vault"))?;
         let metadata = self.ensure_vault_child("metadata")?;
@@ -3555,10 +3550,7 @@ impl LocalStorageBackend {
             });
         }
 
-        let file = match self.acquire_vault_lock("primary") {
-            Ok(file) => file,
-            Err(err) => return Err(err),
-        };
+        let file = self.acquire_vault_lock("primary")?;
         let local = PRIMARY_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6479,7 +6471,7 @@ impl LocalStorageBackend {
         if !conflicts.is_empty() {
             actions.clear();
         } else {
-            actions.sort_by_key(|action| Self::action_rank(action));
+            actions.sort_by_key(Self::action_rank);
         }
 
         Ok((actions, conflicts, seen))
@@ -9212,7 +9204,7 @@ impl StorageBackend for LocalStorageBackend {
             });
         }
 
-        items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        items.sort_by_key(|a| a.name.to_lowercase());
 
         Ok(items)
     }
@@ -11019,15 +11011,15 @@ mod tests {
 
         let trash_name = backend.list_trash().unwrap()[0].name.clone();
         let manifest_path = vault.root.join("trash").join(".manifest.json");
-        let mut permissions = fs::metadata(&manifest_path).unwrap().permissions();
+        let original = fs::metadata(&manifest_path).unwrap().permissions();
+        let mut permissions = original.clone();
         permissions.set_readonly(true);
         fs::set_permissions(&manifest_path, permissions).unwrap();
 
         let result = backend.restore_from_trash(&trash_name);
 
-        let mut permissions = fs::metadata(&manifest_path).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(&manifest_path, permissions).unwrap();
+        // Back to exactly what it was (not "writable by everyone").
+        fs::set_permissions(&manifest_path, original).unwrap();
 
         assert!(
             result.is_err(),
@@ -11165,7 +11157,7 @@ mod tests {
                 .as_nanos()
         ));
         fs::create_dir(&directory).unwrap();
-        let rejected = backend.import_dropped_files("drive", "Finance", &[directory.clone()]);
+        let rejected = backend.import_dropped_files("drive", "Finance", std::slice::from_ref(&directory));
         assert_code(rejected, "not_a_file");
         let _ = fs::remove_dir(&directory);
 
@@ -11176,7 +11168,7 @@ mod tests {
             .all(|item| item.name != directory.file_name().unwrap().to_string_lossy()));
 
         assert_code(
-            backend.import_dropped_files("recents", "", &[alpha.clone()]),
+            backend.import_dropped_files("recents", "", std::slice::from_ref(&alpha)),
             "unsupported",
         );
         assert_code(
@@ -13061,7 +13053,7 @@ mod tests {
             .join(&hash);
         let parked = blob.with_extension("real");
         fs::rename(&blob, &parked).unwrap();
-        symlink(&outside.join("secret.txt"), &blob).unwrap();
+        symlink(outside.join("secret.txt"), &blob).unwrap();
         let error = backend
             .read_version("drive", "Docs/kept.txt", "v1")
             .unwrap_err();
@@ -13250,7 +13242,7 @@ mod tests {
         );
 
         symlink(
-            &outside.join("secret.txt"),
+            outside.join("secret.txt"),
             backend.documents_path().join("escaped.txt"),
         )
         .unwrap();
@@ -15095,14 +15087,13 @@ mod tests {
             .read_workspace_item(LOCAL_PRINCIPAL_ID, &workspace_id, "Documents/Project/a.txt")
             .unwrap();
         assert_eq!(file.bytes, b"a");
-        assert!(backend
+        assert!(!backend
             .workspace_item_exists(
                 LOCAL_PRINCIPAL_ID,
                 &workspace_id,
                 "Documents/Project/missing.txt",
             )
-            .unwrap()
-            == false);
+            .unwrap());
         assert_code(
             backend.read_workspace_item(
                 LOCAL_PRINCIPAL_ID,
@@ -20404,7 +20395,7 @@ mod tests {
         // The new password and the new key work; bob's session is untouched.
         assert_eq!(backend.login("alice", ALICE_PW2).unwrap().principal_id, alice.principal_id);
         assert_eq!(backend.principal_for_session(&bob_session.session_id).unwrap(), bob.principal_id);
-        assert_eq!(backend.keychain_token_for_test().is_some(), true);
+        assert!(backend.keychain_token_for_test().is_some());
         assert_eq!(backend.get_fork(&alice.principal_id, &fork.fork_id).unwrap().fork_id, fork.fork_id);
         assert_eq!(backend.get_workspace(&alice.principal_id, &workspace.workspace_id).unwrap().workspace_id, workspace.workspace_id);
         let again = backend.recover_with_key("alice", &reset.recovery_key, ALICE_PW3).unwrap();
@@ -21321,9 +21312,8 @@ mod tests {
         assert_eq!(backend.read_version("drive", "moved.txt", "v1").unwrap(), b"SOURCE");
         assert_code(backend.list_versions("drive", "source.txt"), "not_found");
         let history = fs::read(backend.version_record_path("drive", "moved.txt").unwrap()).unwrap();
-        assert_eq!(
-            fs::read(backend.version_record_path("drive", "source.txt").unwrap()).is_ok(),
-            false
+        assert!(
+            !fs::read(backend.version_record_path("drive", "source.txt").unwrap()).is_ok()
         );
         assert!(String::from_utf8_lossy(&history).contains("\"relative_path\": \"moved.txt\""));
     }
@@ -23024,7 +23014,7 @@ mod tests {
             .accept_agent_action(LOCAL_PRINCIPAL_ID, &proposed.action_id)
             .unwrap();
         assert!(backend.documents_path().join(&logical).exists());
-        assert_eq!(action_count(&vault.root) > 0, true);
+        assert!(action_count(&vault.root) > 0);
         let audit = fs::read_to_string(vault.root.join("metadata/identity/audit.log")).unwrap();
         assert!(!audit.contains("delete all files"));
     }
@@ -23330,9 +23320,7 @@ mod tests {
         assert_code(
             backend.create_automation(
                 LOCAL_PRINCIPAL_ID,
-                &format!(
-                    r#"{{"trigger":"manual","enabled":true,"capabilities":["read"],"action":{{"action_type":"read","resource_id":"/etc/passwd","expected_version":"","parameters":{{}},"shell":"rm"}}}}"#
-                ),
+                &r#"{"trigger":"manual","enabled":true,"capabilities":["read"],"action":{"action_type":"read","resource_id":"/etc/passwd","expected_version":"","parameters":{},"shell":"rm"}}"#.to_string(),
             ),
             "invalid_name",
         );
@@ -25091,7 +25079,7 @@ mod tests {
         assert!(!ran[0].reused);
         let operation_id =
             super::agent_action::trigger_operation_id(&automation.automation_id, &first.event_id);
-        assert_eq!(ran[0].action_id.is_empty(), false);
+        assert!(!ran[0].action_id.is_empty());
         let record = idempotency_file(&vault.root, &operation_id);
         assert!(record.contains("\"status\": \"completed\""));
         assert!(record.contains(&format!("\"event_id\": \"{}\"", first.event_id)));
@@ -26522,8 +26510,8 @@ mod tests {
         let bound = backend
             .ensure_drive_workspace(LOCAL_PRINCIPAL_ID, "drive", logical)
             .unwrap();
-        grant(&backend, &bound.workspace_id, "file", "read", logical).unwrap();
-        grant(&backend, &bound.workspace_id, "file", "write", logical).unwrap();
+        grant(backend, &bound.workspace_id, "file", "read", logical).unwrap();
+        grant(backend, &bound.workspace_id, "file", "write", logical).unwrap();
         let seen = backend
             .read_workspace_item(LOCAL_PRINCIPAL_ID, &bound.workspace_id, logical)
             .unwrap();
@@ -27338,11 +27326,9 @@ mod tests {
             fs::read(backend.documents_path().join("Reports/final.md")).unwrap(),
             b"DO-NOT-COPY-BYTES"
         );
-        assert!(backend
+        assert!(!backend
             .list_versions("drive", "Reports/final.md")
-            .unwrap()
-            .len()
-            >= 1);
+            .unwrap().is_empty());
         let first_action = after.entries[0].action_id.clone();
         let refreshed = backend
             .ensure_drive_workspace(LOCAL_PRINCIPAL_ID, "drive", "Reports/final.md")

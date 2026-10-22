@@ -11,4 +11,6 @@ __all__ = [
     "Message",
     "Document",
     "DocumentChunk",
+    "RemoteDrive",
+    "RemoteUser",
 ]

@@ -177,7 +177,7 @@ fn is_common(skeleton: &str, common: &HashSet<String>) -> bool {
     }
     let chars: Vec<char> = skeleton.chars().collect();
     (1..chars.len()).any(|size| {
-        chars.len() % size == 0
+        chars.len().is_multiple_of(size)
             && chars.chunks(size).all(|chunk| chunk == &chars[..size])
             && common.contains(&chars[..size].iter().collect::<String>())
     })

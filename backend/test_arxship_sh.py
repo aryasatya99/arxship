@@ -60,8 +60,8 @@ LEAKS = ["ab12ab12", "SflKxwRJ", "SYNTHETICKEY", "SYNTHETICOPENAI", "A1b2C3d4E5"
 def synthetic_log() -> str:
     return "\n".join([
         f"2026-10-23T10:00:00+0700 INFO uvicorn.access: 127.0.0.1:5000 - \"GET /remote/drives/abc/files/Projects%2Fbrief.txt?token={SECRETS['session']} HTTP/1.1\" 200",
-        f"2026-10-23T10:00:01+0700 INFO uvicorn.access: 127.0.0.1:5000 - \"POST /chat/stream HTTP/1.1\" 200",
-        f"2026-10-23T10:00:02+0700 WARNING arxship.api: POST /chat failed with 503: ProviderUnavailable | at main.py:412:chat > rag_service.py:88:generate",
+        "2026-10-23T10:00:01+0700 INFO uvicorn.access: 127.0.0.1:5000 - \"POST /chat/stream HTTP/1.1\" 200",
+        "2026-10-23T10:00:02+0700 WARNING arxship.api: POST /chat failed with 503: ProviderUnavailable | at main.py:412:chat > rag_service.py:88:generate",
         f"Authorization: {SECRETS['bearer']}",
         f"keys {SECRETS['anthropic']} {SECRETS['openai']} {SECRETS['github']} {SECRETS['aws']} {SECRETS['google']}",
         f"connect {SECRETS['dburl']} with {SECRETS['password']} and {SECRETS['json_password']}, {SECRETS['recovery']}",
@@ -70,7 +70,7 @@ def synthetic_log() -> str:
         f"opened \"{SECRETS['document_name']}\" and {SECRETS['pdf']}",
         f"ERROR:  duplicate key at INSERT VALUES ({SECRETS['sql_text']})",
         SECRETS["detail"],
-        f"STATEMENT:  INSERT INTO documents VALUES ('secret')",
+        "STATEMENT:  INSERT INTO documents VALUES ('secret')",
         f"digest {SECRETS['hex']} hash {SECRETS['argon']}",
         SECRETS["pem"],
         f"user {USER} did it, session {SECRETS['session']}",

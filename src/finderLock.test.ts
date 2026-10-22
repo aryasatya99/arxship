@@ -28,6 +28,8 @@ function check(name: string, run: () => void): void {
     run();
     checks += 1;
   } catch (error) {
+    // The message names the check; the test's own failure is all it carries.
+    // eslint-disable-next-line preserve-caught-error -- tsconfig's lib predates Error cause
     throw new Error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
   }
 }

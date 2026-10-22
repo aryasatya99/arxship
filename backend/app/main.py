@@ -19,7 +19,7 @@ from app.services.ai_providers import ProviderError, get_provider, provider_stat
 from app.services.arxship_session import Principal, principal_user, require_session
 from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
-from app.services.ask_stream import NOT_INDEXED, STILL_INDEXING, AskPlan, ask_events, early_answer, ndjson
+from app.services.ask_stream import AskPlan, ask_events, early_answer, ndjson
 from app.services.failure_log import log_failure
 from app.services.index_cleanup import CountsChanged, VaultUnreadable, clean_orphans, count_orphans
 from app.services.rag_service import answer_with_rag

@@ -181,7 +181,7 @@ def build_report(connection, *, salt: bytes | None = None, classify=None) -> dic
         snapshot = snapshot_identifier(db)
         columns = ("id", "user_id", "location", "relative_path", "file_path", "content_hash",
                    "index_fingerprint", "embedding_model_digest")
-        rows = [dict(zip(columns, values)) for values in db.execute(text(QUERIES["documents"])).all()]
+        rows = [dict(zip(columns, values, strict=True)) for values in db.execute(text(QUERIES["documents"])).all()]
         stats = {values[0]: values[1:] for values in db.execute(text(QUERIES["chunk_stats"])).all()}
         proof = {
             "transaction_read_only": _one(db, "read_only_state") == "on",

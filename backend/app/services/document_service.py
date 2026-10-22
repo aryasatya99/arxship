@@ -479,7 +479,8 @@ async def index_sources(
                     timeout=limits.call_timeout_seconds,
                     attempts=limits.attempts,
                 )
-                embedded.extend(zip(batch, vectors))
+                # Every chunk has its vector, or nothing is published.
+                embedded.extend(zip(batch, vectors, strict=True))
                 report.embedded_chunks += len(batch)
         except EmbeddingDeadline as error:
             entry.state, entry.code, entry.retryable, entry.error = FAILED, "indexing_timed_out", True, error

@@ -91,6 +91,12 @@ impl VirtualMountBackend {
     }
 }
 
+impl Default for VirtualMountBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MountBackend for VirtualMountBackend {
     fn kind(&self) -> &'static str {
         "virtual"

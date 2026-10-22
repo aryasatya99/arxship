@@ -1,0 +1,2 @@
+# Development tools for the backend (CI and scripts/test_all.sh). Pinned.
+ruff==0.17.0

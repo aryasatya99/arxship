@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Run every ARXSHIP test suite and print one summary table.
 #
-#   scripts/test_all.sh                 backend, frontend, ui, sdk, tsc, cargo
-#   scripts/test_all.sh --quick         everything but cargo (MacBook Air)
+#   scripts/test_all.sh                 backend, frontend, ui, sdk, tsc, cargo, eslint, ruff, clippy
+#   scripts/test_all.sh --quick         everything but cargo and clippy (MacBook Air)
 #   scripts/test_all.sh --only backend  one suite (comma-separated for several)
 #
 # Backend tests only ever reach the test database (backend/test_guard.py).
@@ -14,10 +14,10 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SUITES="backend frontend ui sdk tsc cargo"
+SUITES="backend frontend ui sdk tsc cargo eslint ruff clippy"
 while [ $# -gt 0 ]; do
     case "$1" in
-        --quick) SUITES="backend frontend ui sdk tsc" ;;
+        --quick) SUITES="backend frontend ui sdk tsc eslint ruff" ;;
         --only) shift; SUITES="$(echo "${1:-}" | tr ',' ' ')" ;;
         -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -115,6 +115,14 @@ for suite in $SUITES; do
         ui) run_ui ;;
         sdk) DETAIL="sdk/test" run_simple sdk "$ROOT/sdk" npm test --silent ;;
         tsc) DETAIL="tsc --noEmit" run_simple tsc "$ROOT" npm run -s typecheck ;;
+        eslint) DETAIL="eslint ." run_simple eslint "$ROOT" npx eslint . ;;
+        ruff)
+            py="$ROOT/backend/.venv/bin/python"
+            [ -x "$py" ] || py="$(command -v python3)"
+            DETAIL="ruff check (backend/ruff.toml)" run_simple ruff "$ROOT/backend" "$py" -m ruff check . --no-cache ;;
+        # Correctness and suspicious lints fail; the rest are shown in the log only.
+        clippy) DETAIL="clippy -D correctness,suspicious" run_simple clippy "$ROOT/src-tauri" \
+            cargo clippy --lib --tests -- -D clippy::correctness -D clippy::suspicious ;;
         cargo)
             DETAIL="cargo test --lib" run_simple cargo "$ROOT/src-tauri" cargo test --lib
             result="$(grep -m1 '^test result:' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*/\2 lulus, \3 gagal, \4 ignored/')"
