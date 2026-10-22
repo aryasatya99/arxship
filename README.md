@@ -127,7 +127,7 @@ What was checked on 2026-10-22: migrations from empty to `e3b9f6c27a14` on the t
 
 # First-time setup
 
-Open this project directory locally. Do not add a Git remote.
+Open this project directory locally. The repository has one Git remote, `origin`, a PRIVATE GitHub repository. Keep it private. Its history must not contain secrets (passwords, keys, tokens, `.env` values) or AI-assistant attribution (for example `Co-Authored-By` trailers). Check a commit for both before you push it.
 
 From the repository root:
 
