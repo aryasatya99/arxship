@@ -892,6 +892,8 @@ mod tests {
         assert!(native.contains("session.begin(Zeroizing::new(auth.session_id))"), "the issued buffer moves in, no copy");
         let proxy = include_str!("api_proxy.rs");
         assert!(proxy.contains("let authorization = zeroize::Zeroizing::new(format!(\"Bearer {}\", token.as_str()));"));
+        let stream = include_str!("ask_stream.rs");
+        assert!(stream.contains("let request = Zeroizing::new(format!("), "ask_stream: the request head");
         let remote = include_str!("remote.rs");
         for held in [
             "active: Mutex<Option<Zeroizing<String>>>",

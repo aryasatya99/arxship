@@ -52,7 +52,7 @@ check("every private read goes through the guarded call", () => {
 check("a refused session locks the window", () => {
   const wrapper = body("function invoke<T>(command: string");
   assert(wrapper.includes('sessionCall(() => auth, () => endSession("expired")'), "a refusal of the current session expires it (rules in authState.sessionCall)");
-  assert(/response\.status === 401\) \{\s*\/\/[^\n]*\n\s*endSession\("expired"\)/.test(source), "Ask 401 expires the session");
+  assert(/end\.status === 401\) \{\s*\/\/[^\n]*\n\s*endSession\("expired"\)/.test(source), "Ask 401 expires the session");
 });
 
 check("startup restores the session before listing anything", () => {
@@ -131,13 +131,17 @@ check("Ask checks sign-in before collecting sources", () => {
   const gate = ask.indexOf("if (!canReadPrivate(auth)) {");
   assert(gate > 0 && gate < ask.indexOf('"collect_rag_sources"'), "gate before collection");
   assert(ask.slice(gate, gate + 120).includes("showAskMessage(loading, ASK_SIGN_IN)"), "sign-in message");
-  assert(/whileSignedIn\(\s*invoke<ApiReply>\(request\.command, \{ payload: request\.payload \}\),\s*askEpoch,\s*\)/.test(ask), "late answers dropped");
+  assert(/whileSignedIn\(\s*invoke<StreamEnd>\(request\.command, \{ payload: request\.payload, id, onEvent: channel \}\),\s*askEpoch,\s*\)/.test(ask), "late answers dropped");
+  // Streaming M2: an event of an ended session, or of a replaced question, is dropped.
+  assert(ask.includes("if (!askCoordinator.isActive(id) || auth.epoch !== askEpoch) return;"), "late events dropped");
   assert(!ask.includes("fetch("), "Ask goes through Rust, not the window's fetch");
   // V0.6.2 M1: what the answer could not use is shown as text, and a
   // too-large question has its own message.
-  assert(ask.includes("const notice = indexingNotice(data.indexing);") && ask.includes("note.textContent = notice;"), "indexing notice as text");
-  const tooLarge = ask.indexOf("if (response.status === 413) {");
-  assert(tooLarge > 0 && tooLarge < ask.indexOf("if (!response.ok) {") && ask.slice(tooLarge, tooLarge + 120).includes("ASK_TOO_LARGE"), "413 message");
+  const card = body("function renderAskStream");
+  assert(card.includes("const notice = indexingNotice(state.indexing);") && card.includes('element("p", "ai-indexing-note", notice)'), "indexing notice as text");
+  assert(card.includes("node.textContent = text;") && !card.includes("innerHTML"), "the card is text only");
+  const tooLarge = ask.indexOf("if (end.status === 413) {");
+  assert(tooLarge > 0 && tooLarge < ask.indexOf("if (end.status !== 200) {") && ask.slice(tooLarge, tooLarge + 120).includes("ASK_TOO_LARGE"), "413 message");
   const action = body("async function submitClassifiedAction");
   assert(action.includes("if (auth.epoch !== actionEpoch) return;"), "no proposal after sign-out");
   // Phase 6.3: a submit that returns after a sign-out or switch paints no card.

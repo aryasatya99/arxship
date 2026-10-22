@@ -1559,6 +1559,47 @@ input {
   border-top: 1px solid var(--border);
 }
 
+.ai-answer {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.ai-phases {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ai-phase {
+  color: var(--text-tertiary);
+}
+
+.ai-phase[data-state="current"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.ai-phase[data-state="done"]::before {
+  content: "✓ ";
+  color: #7d5af1;
+}
+
+.ai-stream-problem {
+  margin: 6px 0 0;
+  color: var(--text);
+}
+
+.ai-stop {
+  margin-top: 8px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--window-bg);
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
 /* ---------- Scrollbars ---------- */
 
 ::-webkit-scrollbar {

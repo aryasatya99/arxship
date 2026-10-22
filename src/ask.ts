@@ -247,11 +247,13 @@ export function askContextChips(context: AskContext): string[] {
 
 /** The ARXSHIP AI routes are called by Rust with its own session (phase 6):
  *  the window sends only the payload. Without a session there is no call. */
+export type AskCommand = "ask_chat" | "ask_chat_stream" | "ask_action_draft";
+
 export function askRequest<T>(
-  command: "ask_chat" | "ask_action_draft",
+  command: AskCommand,
   signedIn: boolean,
   payload: T,
-): { command: "ask_chat" | "ask_action_draft"; payload: T } | { error: string } {
+): { command: AskCommand; payload: T } | { error: string } {
   if (!signedIn) return { error: ASK_SIGN_IN };
   return { command, payload };
 }

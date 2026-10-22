@@ -1,0 +1,140 @@
+import { test, expect, type Page } from "@playwright/test";
+import { installTauriMock } from "./tauri-mock";
+
+// Ask ARXSHIP with progress (streaming M2). Rust is mocked: each question
+// plays a script of events through the Tauri channel.
+const SHOTS = "test-results/ui/screenshots";
+
+const phase = (name: string) => ({ event: { type: "phase", phase: name } });
+const sources = { event: { type: "sources", sources: [{ location: "drive", relative_path: "Projects/brief.txt" }] } };
+const answer = (text: string) => ({ event: { type: "answer", text, indexing: { complete: true, current: 1, pending: 0, failed: 0, documents: [] } } });
+const done = { event: { type: "done" } };
+const pause = { pause: true };
+
+async function start(page: Page, scripts: unknown[][], keepsSending = false): Promise<void> {
+  await page.addInitScript(installTauriMock);
+  await page.goto("/");
+  await expect(page.locator("#account-button")).toHaveText("naufal", { timeout: 10_000 });
+  await page.evaluate(([scripts, keepsSending]) => {
+    const mock = (window as any).__mock;
+    mock.state.askScripts = scripts;
+    mock.state.askKeepsSending = keepsSending;
+  }, [scripts, keepsSending] as const);
+  await page.click("#ask-button");
+  await expect(page.locator("#ai-panel")).toHaveClass(/visible/);
+}
+
+async function ask(page: Page, question: string): Promise<void> {
+  await page.fill("#ai-input", question);
+  await page.click("#ai-send");
+}
+
+const card = (page: Page) => page.locator("#ai-result");
+const step = (page: Page, name: string) => card(page).locator(`.ai-phase[data-phase="${name}"]`);
+const calls = (page: Page, cmd: string) =>
+  page.evaluate((name) => (window as any).__mock.calls.filter((call: any) => call.cmd === name).map((call: any) => call.args), cmd);
+const releaseAsk = (page: Page) => page.evaluate(() => (window as any).__mock.releaseAsk());
+const askPaused = (page: Page) => page.waitForFunction(() => (window as any).__mock.askPaused());
+
+test("phases show in order, then the whole answer with its sources", async ({ page }) => {
+  await start(page, [[phase("indexing"), pause, phase("searching"), sources, phase("generating"), pause, answer("The reference is AR-1. [Source 1]"), done]]);
+  await ask(page, "What is the reference?");
+
+  await askPaused(page);
+  await expect(step(page, "indexing")).toHaveAttribute("data-state", "current");
+  await expect(step(page, "searching")).toHaveAttribute("data-state", "pending");
+  await expect(step(page, "generating")).toHaveAttribute("data-state", "pending");
+  await expect(page.locator("#ai-stop")).toBeVisible();
+  await page.screenshot({ path: `${SHOTS}/9-ask-indexing.png` });
+
+  await releaseAsk(page);
+  await expect(step(page, "generating")).toHaveAttribute("data-state", "current");
+  await expect(step(page, "indexing")).toHaveAttribute("data-state", "done");
+  await expect(step(page, "searching")).toHaveAttribute("data-state", "done");
+  await expect(card(page).locator(".ai-sources")).toContainText("Projects/brief.txt");
+  await page.screenshot({ path: `${SHOTS}/10-ask-generating.png` });
+
+  await releaseAsk(page);
+  await expect(card(page).locator(".ai-answer")).toHaveText("The reference is AR-1. [Source 1]");
+  await expect(card(page)).toContainText("Answered by");
+  await expect(page.locator("#ai-stop")).toHaveCount(0);
+  expect((await calls(page, "ask_chat_stream"))[0].payload.prompt).toBe("What is the reference?");
+});
+
+test("Stop cancels the question and nothing that arrives later is shown", async ({ page }) => {
+  await start(page, [[phase("indexing"), phase("searching"), sources, phase("generating"), pause, answer("Too late."), done]], true);
+  await ask(page, "What is the reference?");
+  await askPaused(page);
+  await page.click("#ai-stop");
+
+  await expect(card(page).locator(".ai-stream-problem")).toHaveText("Stopped.");
+  await expect(page.locator("#ai-stop")).toHaveCount(0);
+  const id = (await calls(page, "ask_chat_stream"))[0].id;
+  expect(await calls(page, "ask_cancel")).toEqual([{ id }]);
+
+  await releaseAsk(page);
+  await page.waitForTimeout(150);
+  await expect(card(page)).not.toContainText("Too late.");
+  await expect(card(page).locator(".ai-stream-problem")).toHaveText("Stopped.");
+});
+
+test("an error mid-stream says the answer stopped and keeps what was shown", async ({ page }) => {
+  await start(page, [[
+    phase("indexing"), phase("searching"), sources, phase("generating"),
+    { event: { type: "error", code: "provider_unavailable", message: "Ollama Local is unavailable." } },
+  ]]);
+  await ask(page, "What is the reference?");
+
+  await expect(card(page).locator(".ai-stream-problem")).toHaveText("Answer stopped. Ollama Local is unavailable.");
+  await expect(step(page, "generating")).toHaveAttribute("data-state", "current");
+  await expect(card(page).locator(".ai-sources")).toContainText("Projects/brief.txt");
+  await expect(card(page).locator(".ai-answer")).toHaveCount(0);
+  await expect(page.locator("#ai-stop")).toHaveCount(0);
+  await page.screenshot({ path: `${SHOTS}/11-ask-error.png` });
+});
+
+test("a second question cancels the first, whose late events never show", async ({ page }) => {
+  await start(page, [
+    [phase("indexing"), pause, phase("searching"), sources, phase("generating"), answer("FIRST ANSWER"), done],
+    [phase("indexing"), phase("searching"), sources, phase("generating"), answer("SECOND ANSWER"), done],
+  ], true);
+  await ask(page, "First question?");
+  await askPaused(page);
+  await expect(page.locator("#ai-input")).toBeEnabled();
+
+  await ask(page, "Second question?");
+  await expect(card(page).locator(".ai-answer")).toHaveText("SECOND ANSWER");
+  const [first, second] = await calls(page, "ask_chat_stream");
+  expect(second.id).not.toBe(first.id);
+  expect(await calls(page, "ask_cancel")).toEqual([{ id: first.id }]);
+
+  // The first question goes on sending (as if Rust had not stopped it): the window drops it.
+  await releaseAsk(page);
+  await page.waitForTimeout(150);
+  await expect(page.locator("#ai-result")).toHaveCount(1);
+  await expect(card(page).locator(".ai-answer")).toHaveText("SECOND ANSWER");
+  await expect(page.locator("#ai-question")).toHaveText("Second question?");
+  await expect(page.locator(".ai-panel")).not.toContainText("FIRST ANSWER");
+});
+
+test("answer and source text are shown as text, never as HTML", async ({ page }) => {
+  const html = `<img src=x onerror="window.__pwned=1"><b>bold</b>`;
+  await start(page, [[
+    phase("indexing"), phase("searching"),
+    { event: { type: "sources", sources: [{ location: "drive", relative_path: `<script>window.__pwned=2</script>.txt` }] } },
+    phase("generating"), answer(html), done,
+  ]]);
+  await ask(page, "What is the reference?");
+
+  await expect(card(page).locator(".ai-answer")).toHaveText(html);
+  await expect(card(page).locator("img, b, script")).toHaveCount(0);
+  await expect(card(page).locator(".ai-sources")).toContainText("<script>window.__pwned=2</script>.txt");
+  expect(await page.evaluate(() => (window as any).__pwned)).toBeUndefined();
+});
+
+test("a refusal before the stream keeps its message (too large)", async ({ page }) => {
+  await start(page, [[{ refuse: { status: 413, body: { detail: "too large" } } }]]);
+  await ask(page, "What is the reference?");
+  await expect(card(page)).toContainText("Too much text in this scope for one question.");
+  await expect(page.locator("#ai-stop")).toHaveCount(0);
+});

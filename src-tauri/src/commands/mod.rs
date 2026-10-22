@@ -876,6 +876,35 @@ pub async fn ask_chat(payload: serde_json::Value) -> Result<crate::api_proxy::Ap
     ask_api(crate::api_proxy::ApiRoute::Chat, payload).await
 }
 
+/// Ask ARXSHIP with progress (streaming M2): each checked event of the
+/// API's stream reaches the window through `on_event`. A newer question
+/// cancels this one. Runs off the main thread.
+#[tauri::command]
+pub async fn ask_chat_stream(
+    payload: serde_json::Value,
+    id: u64,
+    on_event: tauri::ipc::Channel<crate::ask_stream::AskEvent>,
+) -> Result<crate::ask_stream::StreamEnd, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::ask_stream::stream(
+            &native_session::ACTIVE,
+            crate::api_proxy::API_BASE,
+            id,
+            &payload,
+            crate::ask_stream::Limits::DEFAULT,
+            &mut |event| on_event.send(event).is_ok(),
+        )
+    })
+    .await
+    .map_err(|_| StorageError::io("ARXSHIP API is not reachable"))?
+}
+
+/// Stop: cancels question `id` if it is still the one in flight.
+#[tauri::command]
+pub fn ask_cancel(id: u64) -> bool {
+    crate::ask_stream::cancel(id)
+}
+
 /// The optional model draft of an agent action proposal (phase 6).
 #[tauri::command]
 pub async fn ask_action_draft(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
@@ -982,6 +1011,8 @@ pub fn login(username: String, password: String) -> Result<native_session::Sessi
 /// Sign out the native session (phase 6): no token crosses from the window.
 #[tauri::command]
 pub fn logout() -> Result<(), StorageError> {
+    // A question in flight belongs to this session: stop it now.
+    crate::ask_stream::cancel_active();
     native_session::sign_out(&native_session::ACTIVE, &DriveService::local()?)
 }
 

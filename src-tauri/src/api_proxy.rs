@@ -51,7 +51,7 @@ pub struct ApiReply {
 }
 
 const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024;
-const UNREACHABLE: &str = "ARXSHIP API is not reachable";
+pub(crate) const UNREACHABLE: &str = "ARXSHIP API is not reachable";
 
 /// The API's default Ask body limit (backend `MAX_CHAT_BODY_BYTES`, 32 MiB;
 /// V0.6.2 M1). A larger request would only be refused there with HTTP 413,
@@ -59,7 +59,7 @@ const UNREACHABLE: &str = "ARXSHIP API is not reachable";
 /// stays the authority: if it is configured lower, it still refuses.
 pub const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 /// The API's own 413 text (backend `CHAT_TOO_LARGE`).
-const REQUEST_TOO_LARGE: &str = "The request is too large. Ask about a smaller folder or a single file.";
+pub(crate) const REQUEST_TOO_LARGE: &str = "The request is too large. Ask about a smaller folder or a single file.";
 
 /// POST `payload` to `route` with the active session. No session: refused
 /// without a request. A body over `MAX_REQUEST_BYTES`: the API's 413,

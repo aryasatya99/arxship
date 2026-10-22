@@ -3,6 +3,12 @@
  * answered from `window.__mock`; events reach `listen()` handlers through
  * `window.__mock.emit`. A progress run can pause at a step until the test
  * calls `window.__mock.release()`.
+ *
+ * Ask streaming: `ask_chat_stream` plays `state.askScripts[n]` for the n-th
+ * question through its Tauri channel. A `{ pause: true }` step waits for
+ * `window.__mock.releaseAsk()`. Like Rust, a newer question or
+ * `ask_cancel` stops the one in flight, unless `state.askKeepsSending`
+ * (to prove the window drops a replaced question's events itself).
  */
 export function installTauriMock(): void {
   type Call = { cmd: string; args: Record<string, unknown> };
@@ -12,6 +18,10 @@ export function installTauriMock(): void {
   let release: (() => void) | null = null;
   let cancelled = false;
   const calls: Call[] = [];
+  type AskStep = { event: unknown } | { pause: true } | { sleep: number } | { refuse: { status: number; body: unknown } };
+  type AskRun = { id: number; cancelled: boolean; release: (() => void) | null };
+  const askRuns: AskRun[] = [];
+  let askCount = 0;
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   const day = 24 * 60 * 60 * 1000;
   const now = Date.now();
@@ -37,6 +47,13 @@ export function installTauriMock(): void {
     orphans: { users: 1, documents: 2, chunks: 5 },
     /** Answer the index calls as the API does when the vault cannot be read. */
     vaultUnreadable: false,
+    askScripts: [] as AskStep[][],
+    askKeepsSending: false,
+  };
+  const stopAsk = (run: AskRun) => {
+    run.cancelled = true;
+    run.release?.();
+    run.release = null;
   };
 
   const commands: Record<string, (args: Record<string, unknown>) => unknown> = {
@@ -100,6 +117,33 @@ export function installTauriMock(): void {
       state.orphans = { users: 0, documents: 0, chunks: 0 };
       return { status: 200, body: { deleted: expected } };
     },
+    collect_rag_sources: () => [
+      { location: "drive", relative_path: "Projects/brief.txt", filename: "brief.txt", file_type: "txt", source_type: "plain_text", text: "The reference is AR-1." },
+    ],
+    drive_workspace_context: () => ({ resources: [] }),
+    ask_chat_stream: async (args) => {
+      const run: AskRun = { id: Number(args.id), cancelled: false, release: null };
+      // Like Rust: one question in flight; a newer one stops the older.
+      for (const other of askRuns) if (!other.cancelled) stopAsk(other);
+      askRuns.push(run);
+      const channel = args.onEvent as { id: number };
+      const script = state.askScripts[askCount++] ?? [];
+      let index = 0;
+      const send = (message: unknown) => callbacks.get(channel.id)?.({ index: index++, message });
+      for (const step of script) {
+        if (run.cancelled && !state.askKeepsSending) break;
+        if ("pause" in step) await new Promise<void>((resolve) => (run.release = resolve));
+        else if ("sleep" in step) await sleep(step.sleep);
+        else if ("refuse" in step) return { ...step.refuse, cancelled: false };
+        else send(step.event);
+      }
+      return run.cancelled ? { status: 0, body: null, cancelled: true } : { status: 200, body: null, cancelled: false };
+    },
+    ask_cancel: (args) => {
+      const run = askRuns.find((entry) => entry.id === Number(args.id) && !entry.cancelled);
+      if (run) stopAsk(run);
+      return Boolean(run);
+    },
     "plugin:event|listen": (args) => {
       const id = nextId++;
       listeners.push({ event: String(args.event), handler: Number(args.handler), id });
@@ -144,6 +188,14 @@ export function installTauriMock(): void {
         release = null;
       },
       paused: () => release !== null,
+      /** Let every paused question go on (a cancelled one, too). */
+      releaseAsk: () => {
+        for (const run of askRuns) {
+          run.release?.();
+          run.release = null;
+        }
+      },
+      askPaused: () => askRuns.some((run) => run.release !== null),
     },
   });
 }

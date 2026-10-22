@@ -1,4 +1,4 @@
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   backupBanner,
@@ -179,6 +179,19 @@ import {
   type AskScope,
   type RagSource,
 } from "./ask.ts";
+import {
+  applyAskEvent,
+  askStreamOver,
+  askStreamProblem,
+  createAskCoordinator,
+  initialAskStream,
+  phaseSteps,
+  sourcePlace,
+  stopAskStream,
+  type AskEvent,
+  type AskStreamState,
+  type StreamEnd,
+} from "./askStream.ts";
 import {
   chooseProvider,
   parseProviders,
@@ -3114,6 +3127,62 @@ function hideContextMenu() {
     ?.classList.remove("visible");
 }
 
+const askCoordinator = createAskCoordinator();
+
+/** The answer card while a question streams (M2): text only, never HTML. */
+function renderAskStream(card: HTMLElement, state: AskStreamState, provider: ProviderId, onStop: () => void): void {
+  const element = (tag: string, className: string, text = "") => {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = text;
+    return node;
+  };
+  const parts: Node[] = [element("div", "ai-result-label", "ARXSHIP")];
+
+  if (state.answer !== null) {
+    parts.push(element("p", "ai-answer", state.answer));
+  } else {
+    const steps = element("ol", "ai-phases");
+    for (const step of phaseSteps(state)) {
+      const item = element("li", "ai-phase", step.label);
+      item.dataset.phase = step.phase;
+      item.dataset.state = step.state;
+      steps.appendChild(item);
+    }
+    parts.push(steps);
+  }
+
+  const problem = askStreamProblem(state);
+  if (problem) parts.push(element("p", "ai-stream-problem", problem));
+
+  if (state.answer !== null && state.done) {
+    parts.push(element("div", "ai-answered-by", `Answered by ${providerName(provider, providerStatuses)}`));
+    // V0.6.2 M1: say which documents the answer could not use yet.
+    const notice = indexingNotice(state.indexing);
+    if (notice) parts.push(element("p", "ai-indexing-note", notice));
+  }
+
+  if (state.sources.length > 0) {
+    const sources = element("div", "ai-sources");
+    sources.appendChild(element("div", "ai-result-label", "Sources"));
+    for (const source of state.sources.slice(0, 8)) {
+      // Logical names only: a Drive path, or "Documents / …" for other places.
+      sources.appendChild(element("p", "", sourcePlace(source)));
+    }
+    parts.push(sources);
+  }
+
+  if (!askStreamOver(state)) {
+    const stop = element("button", "ai-stop", "Stop") as HTMLButtonElement;
+    stop.id = "ai-stop";
+    stop.type = "button";
+    stop.addEventListener("click", onStop);
+    parts.push(stop);
+  }
+
+  card.replaceChildren(...parts);
+}
+
 function showAskMessage(loading: HTMLElement, message: string): void {
   loading.innerHTML = `
     <div class="ai-result-label">ARXSHIP</div>
@@ -3757,6 +3826,10 @@ async function askArxship(prompt: string) {
   if (input) input.disabled = true;
   if (sendButton) sendButton.disabled = true;
 
+  // One question in flight: this one replaces (and stops) any earlier one.
+  const { id, previous } = askCoordinator.start();
+  if (previous !== null) void tauriInvoke("ask_cancel", { id: previous }).catch(() => {});
+
   document.querySelector("#ai-result")?.remove();
   document.querySelector("#ai-question")?.remove();
 
@@ -3853,29 +3926,50 @@ async function askArxship(prompt: string) {
       throw new Error(payload.error);
     }
 
-    // Rust sends the question with its own session (phase 6).
-    const request = askRequest("ask_chat", canReadPrivate(auth), payload);
+    // Rust sends the question with its own session (phase 6), and hands
+    // back one checked event at a time (streaming M2).
+    const request = askRequest("ask_chat_stream", canReadPrivate(auth), payload);
 
     if ("error" in request) {
       showAskMessage(loading, request.error);
       return;
     }
 
-    const reply = await whileSignedIn(
-      invoke<ApiReply>(request.command, { payload: request.payload }),
+    let state = initialAskStream();
+    const repaint = () => renderAskStream(loading, state, askedProvider, () => {
+      if (!askCoordinator.end(id)) return;
+      state = stopAskStream(state);
+      repaint();
+      void tauriInvoke("ask_cancel", { id }).catch(() => {});
+    });
+    const channel = new Channel<AskEvent>();
+    channel.onmessage = (event) => {
+      if (!askCoordinator.isActive(id) || auth.epoch !== askEpoch) return;
+      state = applyAskEvent(state, event);
+      repaint();
+    };
+    repaint();
+    // A new question may be asked while this one runs; it replaces this one.
+    if (input) input.disabled = false;
+    if (sendButton) sendButton.disabled = false;
+
+    const end = await whileSignedIn(
+      invoke<StreamEnd>(request.command, { payload: request.payload, id, onEvent: channel }),
       askEpoch,
     );
-    const data = (reply.body && typeof reply.body === "object" ? reply.body : {}) as Record<string, any>;
-    const response = { status: reply.status, ok: reply.status >= 200 && reply.status < 300 };
+    // Stopped or replaced: the card already says so, or is gone.
+    if (!askCoordinator.end(id) || end.cancelled) return;
 
-    if (response.status === 401) {
+    const data = (end.body && typeof end.body === "object" ? end.body : {}) as Record<string, any>;
+
+    if (end.status === 401) {
       // The API refused the session; Rust has already forgotten it.
       endSession("expired");
       showAskMessage(loading, ASK_SIGN_IN);
       return;
     }
 
-    if (response.status === 503) {
+    if (end.status === 503) {
       showAskMessage(
         loading,
         providerFailureMessage(askedProvider, providerStatuses, String(data.detail ?? "")),
@@ -3884,70 +3978,19 @@ async function askArxship(prompt: string) {
       return;
     }
 
-    if (response.status === 413) {
+    if (end.status === 413) {
       showAskMessage(loading, ASK_TOO_LARGE);
       return;
     }
 
-    if (!response.ok) {
-      throw new Error(
-        data.detail || `HTTP ${response.status}`,
-      );
+    if (end.status !== 200) {
+      throw new Error(data.detail || `HTTP ${end.status}`);
     }
 
-    const answer = String(
-      data.response ?? "No response.",
-    );
-
-    loading.innerHTML = `
-      <div class="ai-result-label">ARXSHIP</div>
-      <p>${escapeHtml(answer).replace(/\n/g, "<br>")}</p>
-      <div class="ai-answered-by">Answered by ${escapeHtml(providerName(askedProvider, providerStatuses))}</div>
-    `;
-
-    // V0.6.2 M1: say which documents the answer could not use yet.
-    const notice = indexingNotice(data.indexing);
-    if (notice) {
-      const note = document.createElement("p");
-      note.className = "ai-indexing-note";
-      note.textContent = notice;
-      loading.appendChild(note);
-    }
     void refreshProviders();
-
-    if (
-      Array.isArray(data.sources) &&
-      data.sources.length > 0
-    ) {
-      const sources = document.createElement("div");
-
-      sources.className = "ai-sources";
-
-      const lines = data.sources.slice(0, 8).map((source: {
-        filename?: string;
-        location?: string;
-        relative_path?: string;
-      }) => {
-        // Logical names only: a Drive path, or "Documents / …" for other places.
-        const path = source.relative_path || source.filename || "Document";
-        const places: Record<string, string> = {
-          documents: "Documents",
-          downloads: "Downloads",
-          "this-mac": "This Mac",
-        };
-        const prefix = source.location ? places[source.location] : undefined;
-        const place = prefix ? `${prefix} / ${path}` : path;
-        return `<p>${escapeHtml(place)}</p>`;
-      });
-
-      sources.innerHTML = `
-        <div class="ai-result-label">Sources</div>
-        ${lines.join("")}
-      `;
-
-      loading.appendChild(sources);
-    }
   } catch (error) {
+    // A question replaced by a newer one has no card left to paint.
+    if (!loading.isConnected) return;
     console.error("[ARXSHIP] RAG error:", error);
 
     const backendDown = error instanceof TypeError || apiUnreachable(error);

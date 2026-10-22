@@ -9,6 +9,7 @@ mod extract_worker;
 mod open_policy;
 mod native_session;
 mod api_proxy;
+mod ask_stream;
 mod remote;
 mod storage;
 
@@ -58,6 +59,8 @@ pub fn run() {
             commands::search_drive,
             commands::collect_rag_sources,
             commands::ask_chat,
+            commands::ask_chat_stream,
+            commands::ask_cancel,
             commands::ask_action_draft,
             commands::get_item_metadata,
             commands::open_item,

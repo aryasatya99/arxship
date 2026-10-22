@@ -54,7 +54,7 @@ assert(/await fetch\("http:\/\/localhost:8000\/ai\/providers"\);/.test(fs.readFi
 const main = fs.readFileSync(new URL("main.ts", here), "utf8");
 const fetches = [...main.matchAll(/fetch\(\s*"([^"]+)"/g)].map((match) => match[1]);
 assert(JSON.stringify(fetches) === JSON.stringify(["http://localhost:8000/ai/providers"]), `fetches: ${fetches.join()}`);
-assert(main.includes('"ask_chat"') || /askRequest\("ask_chat"/.test(main), "questions go through ask_chat");
+assert(/askRequest\("ask_chat_stream"/.test(main), "questions go through ask_chat_stream");
 assert(/askRequest\("ask_action_draft"/.test(main), "drafts go through ask_action_draft");
 assert(/await invoke\("logout"\);/.test(main), "sign-out names no session");
 
