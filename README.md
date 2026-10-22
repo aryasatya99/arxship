@@ -302,15 +302,17 @@ The Drive window can open when only step 4 succeeds. Ask needs steps 1 through 3
 4. Create a test folder.
 5. Import a small PDF into that folder.
 6. Search for the file name.
-7. Select the PDF, extract text in the Inspector if you want the question to use it, then Ask a question about that file.
+7. Select the PDF, choose Extract Text in the Inspector (Ask uses a PDF's text only after extraction), then Ask a question about that file. A `.txt` or Markdown file needs no extraction; Ask reads it directly.
 8. Ask for one rename, with the new name in the sentence.
 9. Reject the proposal. The Drive file stays as it was.
 10. Ask again and Accept. The status line says the change is in the agent workspace. The Drive file is still unchanged.
 11. Open the Inspector. The Agent Workspace section should say changes are pending review.
 12. Choose Merge into Primary and confirm Merge.
-13. Open Version History for that file and confirm the rename is the current version.
+13. The file now has the new name. Open Version History for it: the history moved with the rename and still lists the import version, marked current. A rename adds no version, because the file's bytes did not change.
 
 Use a test folder. Do not merge a workspace you do not intend to apply.
+
+Steps 4–7 (folder, import, Ask, for a `.txt`) run automatically in `backend/test_ask_e2e.py` against a scratch vault. What only a person can check (the window, sign-in, Keychain, the PDF dialog) is in [docs/ALPHA_MANUAL_CHECKLIST.md](docs/ALPHA_MANUAL_CHECKLIST.md).
 
 # Troubleshooting
 
