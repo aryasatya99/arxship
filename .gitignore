@@ -37,3 +37,7 @@ src/styles-finder-v1-backup.css
 
 # Built FSKit host. Sources stay in src-tauri/macos-fskit.
 src-tauri/macos-fskit/build/
+
+# Claude Code (lokal, jangan di-commit)
+.claude/
+CLAUDE.md
