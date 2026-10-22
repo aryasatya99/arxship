@@ -36,23 +36,29 @@ const calls = (page: Page, cmd: string) =>
 const releaseAsk = (page: Page) => page.evaluate(() => (window as any).__mock.releaseAsk());
 const askPaused = (page: Page) => page.waitForFunction(() => (window as any).__mock.askPaused());
 
-test("phases show in order, then the whole answer with its sources", async ({ page }) => {
-  await start(page, [[phase("indexing"), pause, phase("searching"), sources, phase("generating"), pause, answer("The reference is AR-1. [Source 1]"), done]]);
+test("phases show in order, Thinking then Writing answer, then the whole answer", async ({ page }) => {
+  await start(page, [[
+    phase("indexing"), pause, phase("searching"), sources, phase("thinking"), pause, phase("writing"), pause,
+    answer("The reference is AR-1. [Source 1]"), done,
+  ]]);
   await ask(page, "What is the reference?");
+  const states = () => card(page).locator(".ai-phase").evaluateAll((items) => items.map((item) => `${item.textContent}:${(item as HTMLElement).dataset.state}`));
 
   await askPaused(page);
-  await expect(step(page, "indexing")).toHaveAttribute("data-state", "current");
-  await expect(step(page, "searching")).toHaveAttribute("data-state", "pending");
-  await expect(step(page, "generating")).toHaveAttribute("data-state", "pending");
+  expect(await states()).toEqual(["Indexing your documents…:current", "Finding sources…:pending", "Thinking…:pending", "Writing answer…:pending"]);
   await expect(page.locator("#ai-stop")).toBeVisible();
   await page.screenshot({ path: `${SHOTS}/9-ask-indexing.png` });
 
   await releaseAsk(page);
-  await expect(step(page, "generating")).toHaveAttribute("data-state", "current");
-  await expect(step(page, "indexing")).toHaveAttribute("data-state", "done");
-  await expect(step(page, "searching")).toHaveAttribute("data-state", "done");
+  await expect(step(page, "thinking")).toHaveAttribute("data-state", "current");
+  expect(await states()).toEqual(["Indexing your documents…:done", "Finding sources…:done", "Thinking…:current", "Writing answer…:pending"]);
   await expect(card(page).locator(".ai-sources")).toContainText("Projects/brief.txt");
-  await page.screenshot({ path: `${SHOTS}/10-ask-generating.png` });
+  await page.screenshot({ path: `${SHOTS}/10-ask-thinking.png` });
+
+  await releaseAsk(page);
+  await expect(step(page, "writing")).toHaveAttribute("data-state", "current");
+  expect(await states()).toEqual(["Indexing your documents…:done", "Finding sources…:done", "Thinking…:done", "Writing answer…:current"]);
+  await expect(card(page).locator(".ai-answer")).toHaveCount(0);
 
   await releaseAsk(page);
   await expect(card(page).locator(".ai-answer")).toHaveText("The reference is AR-1. [Source 1]");
@@ -62,7 +68,7 @@ test("phases show in order, then the whole answer with its sources", async ({ pa
 });
 
 test("Stop cancels the question and nothing that arrives later is shown", async ({ page }) => {
-  await start(page, [[phase("indexing"), phase("searching"), sources, phase("generating"), pause, answer("Too late."), done]], true);
+  await start(page, [[phase("indexing"), phase("searching"), sources, phase("thinking"), pause, answer("Too late."), done]], true);
   await ask(page, "What is the reference?");
   await askPaused(page);
   await page.click("#ai-stop");
@@ -80,13 +86,13 @@ test("Stop cancels the question and nothing that arrives later is shown", async 
 
 test("an error mid-stream says the answer stopped and keeps what was shown", async ({ page }) => {
   await start(page, [[
-    phase("indexing"), phase("searching"), sources, phase("generating"),
+    phase("indexing"), phase("searching"), sources, phase("thinking"),
     { event: { type: "error", code: "provider_unavailable", message: "Ollama Local is unavailable." } },
   ]]);
   await ask(page, "What is the reference?");
 
   await expect(card(page).locator(".ai-stream-problem")).toHaveText("Answer stopped. Ollama Local is unavailable.");
-  await expect(step(page, "generating")).toHaveAttribute("data-state", "current");
+  await expect(step(page, "thinking")).toHaveAttribute("data-state", "current");
   await expect(card(page).locator(".ai-sources")).toContainText("Projects/brief.txt");
   await expect(card(page).locator(".ai-answer")).toHaveCount(0);
   await expect(page.locator("#ai-stop")).toHaveCount(0);
@@ -95,8 +101,8 @@ test("an error mid-stream says the answer stopped and keeps what was shown", asy
 
 test("a second question cancels the first, whose late events never show", async ({ page }) => {
   await start(page, [
-    [phase("indexing"), pause, phase("searching"), sources, phase("generating"), answer("FIRST ANSWER"), done],
-    [phase("indexing"), phase("searching"), sources, phase("generating"), answer("SECOND ANSWER"), done],
+    [phase("indexing"), pause, phase("searching"), sources, phase("thinking"), answer("FIRST ANSWER"), done],
+    [phase("indexing"), phase("searching"), sources, phase("thinking"), answer("SECOND ANSWER"), done],
   ], true);
   await ask(page, "First question?");
   await askPaused(page);
@@ -122,7 +128,7 @@ test("answer and source text are shown as text, never as HTML", async ({ page })
   await start(page, [[
     phase("indexing"), phase("searching"),
     { event: { type: "sources", sources: [{ location: "drive", relative_path: `<script>window.__pwned=2</script>.txt` }] } },
-    phase("generating"), answer(html), done,
+    phase("thinking"), answer(html), done,
   ]]);
   await ask(page, "What is the reference?");
 

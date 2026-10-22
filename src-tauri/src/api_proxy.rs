@@ -1,4 +1,5 @@
 //! Ask ARXSHIP's calls to the local ARXSHIP API, made natively (phase 6).
+//! Questions themselves stream through `ask_stream`; this is the rest.
 //!
 //! The API authenticates with the desktop session as a bearer token. The
 //! window no longer has that token, so Rust sends these two requests for it,
@@ -16,7 +17,6 @@ pub const API_BASE: &str = "http://127.0.0.1:8000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiRoute {
-    Chat,
     ActionProposal,
     /// Settings → Clean up search index: the dry run, then the cleanup.
     IndexOrphansCount,
@@ -26,17 +26,15 @@ pub enum ApiRoute {
 impl ApiRoute {
     fn path(self) -> &'static str {
         match self {
-            Self::Chat => "/chat",
             Self::ActionProposal => "/chat/action-proposal",
             Self::IndexOrphansCount => "/index/orphans/count",
             Self::IndexOrphansCleanup => "/index/orphans/cleanup",
         }
     }
 
-    /// A model answer can take minutes; a proposal draft is cut off sooner.
+    /// A proposal draft is cut off sooner than an index cleanup.
     fn timeout(self) -> Duration {
         match self {
-            Self::Chat => Duration::from_secs(300),
             Self::ActionProposal => Duration::from_secs(35),
             Self::IndexOrphansCount | Self::IndexOrphansCleanup => Duration::from_secs(60),
         }
@@ -163,9 +161,9 @@ mod tests {
         let token = format!("ses_{}", "ab".repeat(32));
         let session = signed_in(&token);
         let (base, server) = serve_once("200 OK", r#"{"response":"hi","sources":[]}"#);
-        let reply = post(&session, &base, ApiRoute::Chat, &serde_json::json!({ "prompt": "x" })).unwrap();
+        let reply = post(&session, &base, ApiRoute::ActionProposal, &serde_json::json!({ "prompt": "x" })).unwrap();
         let request = server.join().unwrap();
-        assert!(request.starts_with("POST /chat HTTP/1.1"), "{request}");
+        assert!(request.starts_with("POST /chat/action-proposal HTTP/1.1"), "{request}");
         assert!(request.to_ascii_lowercase().contains(&format!("authorization: bearer {token}")));
         assert!(request.ends_with(r#"{"prompt":"x"}"#));
         assert_eq!(reply.status, 200);
@@ -188,13 +186,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        assert!(post(&session, &base, ApiRoute::Chat, &serde_json::json!({})).is_err());
+        assert!(post(&session, &base, ApiRoute::ActionProposal, &serde_json::json!({})).is_err());
         assert!(listener.accept().is_err(), "a request was sent without a session");
 
         // Unreachable: a generic error, no address or token.
         let session = signed_in(&token);
         drop(listener);
-        let error = post(&session, &base, ApiRoute::Chat, &serde_json::json!({})).unwrap_err();
+        let error = post(&session, &base, ApiRoute::ActionProposal, &serde_json::json!({})).unwrap_err();
         assert_eq!(error.message, UNREACHABLE);
         assert!(!error.message.contains(&token) && !error.message.contains("127.0.0.1"));
     }
@@ -202,7 +200,7 @@ mod tests {
     #[test]
     fn the_api_address_is_fixed() {
         assert_eq!(API_BASE, "http://127.0.0.1:8000");
-        assert_eq!((ApiRoute::Chat.path(), ApiRoute::ActionProposal.path()), ("/chat", "/chat/action-proposal"));
+        assert_eq!(ApiRoute::ActionProposal.path(), "/chat/action-proposal");
         let api = include_str!("../../backend/app/main.py");
         for route in [ApiRoute::IndexOrphansCount, ApiRoute::IndexOrphansCleanup] {
             assert!(api.contains(&format!("@app.post(\"{}\"", route.path())), "{} is not an API route", route.path());
@@ -255,7 +253,7 @@ mod tests {
         meanwhile: impl FnOnce(),
     ) -> Result<ApiReply, StorageError> {
         let (base, received, release) = serve_held(status, body);
-        let request = std::thread::spawn(move || post(session, &base, ApiRoute::Chat, &serde_json::json!({ "prompt": "q" })));
+        let request = std::thread::spawn(move || post(session, &base, ApiRoute::ActionProposal, &serde_json::json!({ "prompt": "q" })));
         received.wait();
         meanwhile();
         release.wait();
@@ -334,7 +332,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
-        let reply = post(&session, &base, ApiRoute::Chat, &payload_of(MAX_REQUEST_BYTES + 1)).unwrap();
+        let reply = post(&session, &base, ApiRoute::ActionProposal, &payload_of(MAX_REQUEST_BYTES + 1)).unwrap();
         assert_eq!(reply.status, 413);
         assert_eq!(reply.body["detail"], REQUEST_TOO_LARGE);
         assert!(listener.accept().is_err(), "an oversized request was sent");
@@ -342,7 +340,7 @@ mod tests {
         // Without a session, the usual refusal comes first.
         let signed_out = NativeSession::new();
         assert!(native_session::is_session_refusal(
-            &post(&signed_out, &base, ApiRoute::Chat, &payload_of(MAX_REQUEST_BYTES + 1)).unwrap_err()
+            &post(&signed_out, &base, ApiRoute::ActionProposal, &payload_of(MAX_REQUEST_BYTES + 1)).unwrap_err()
         ));
     }
 
@@ -351,7 +349,7 @@ mod tests {
         let token = format!("ses_{}", "aa".repeat(32));
         let session = signed_in(&token);
         let (base, server) = serve_once("200 OK", r#"{"response":"ok","sources":[]}"#);
-        let reply = post(&session, &base, ApiRoute::Chat, &payload_of(MAX_REQUEST_BYTES)).unwrap();
+        let reply = post(&session, &base, ApiRoute::ActionProposal, &payload_of(MAX_REQUEST_BYTES)).unwrap();
         let request = server.join().unwrap();
         assert_eq!(reply.status, 200);
         assert!(request.to_ascii_lowercase().contains(&format!("content-length: {MAX_REQUEST_BYTES}")));

@@ -171,12 +171,12 @@ fn a_stream_that_stops_without_done_is_an_error() {
     let session = signed_in(&token("ef"));
     let (base, server) = serve(|stream| {
         ok_head(stream);
-        chunk(stream, "{\"type\":\"phase\",\"phase\":\"generating\"}\n");
+        chunk(stream, "{\"type\":\"phase\",\"phase\":\"thinking\"}\n");
         last_chunk(stream);
     });
     let (_result, events) = ask(&session, &base, 4, Limits::DEFAULT);
     server.join().unwrap();
-    assert_eq!(events, vec![phase("generating"), AskEvent::error("stream_ended", STREAM_ENDED)]);
+    assert_eq!(events, vec![phase("thinking"), AskEvent::error("stream_ended", STREAM_ENDED)]);
 
     // The connection drops in the middle of a chunk.
     let (base, server) = serve(|stream| {
@@ -292,7 +292,7 @@ fn stop_closes_the_connection_at_once_and_emits_nothing_more() {
     let session = signed_in(&token("op"));
     let (base, server) = serve(|stream| {
         ok_head(stream);
-        chunk(stream, "{\"type\":\"phase\",\"phase\":\"generating\"}\n");
+        chunk(stream, "{\"type\":\"phase\",\"phase\":\"thinking\"}\n");
         let closed = closed_by_client(stream, Duration::from_secs(5));
         chunk(stream, "{\"type\":\"answer\",\"text\":\"too late\"}\n{\"type\":\"done\"}\n");
         (closed, Instant::now())
@@ -314,7 +314,7 @@ fn stop_closes_the_connection_at_once_and_emits_nothing_more() {
     let (end, events) = asking.join().unwrap();
     let (_request, (closed, at)) = server.join().unwrap();
     assert_eq!(end.unwrap(), StreamEnd::cancelled());
-    assert_eq!(events, vec![phase("generating")]);
+    assert_eq!(events, vec![phase("thinking")]);
     assert!(closed && at.duration_since(stopped) < Duration::from_secs(1), "the API did not see the disconnect");
 }
 
@@ -425,6 +425,140 @@ fn only_plain_error_codes_and_bounded_messages_pass() {
     assert_eq!(error("long", &"m".repeat(1001)), None);
     assert_eq!(parse_event(br#"{"type":"sources","sources":"a.txt"}"#), None);
     assert_eq!(parse_event(br#"{"type":"answer"}"#), None);
-    assert_eq!(parse_event(br#"{"type":"phase","phase":"thinking"}"#), None);
+    assert_eq!(parse_event(br#"{"type":"phase","phase":"generating"}"#), None, "M1's phase is gone");
+    assert_eq!(parse_event(br#"{"type":"phase","phase":"writing"}"#), Some(phase("writing")));
     assert_eq!(parse_event(br#"{"type":"thinking","text":"the rules say"}"#), None);
+    assert_eq!(parse_event(br#"{"type":"phase","phase":"thinking","text":"the rules say"}"#), Some(phase("thinking")), "extra fields are not handed on");
+}
+
+// ---- The connection: loopback only, and malformed replies ----
+
+#[test]
+fn only_a_loopback_address_is_ever_contacted() {
+    for base in [
+        "http://10.0.0.1:8000",
+        "http://127.0.0.2:8000",
+        "http://0.0.0.0:8000",
+        "http://localhost:8000",
+        "http://example.com:80",
+        "https://127.0.0.1:8000",
+        "http://[::2]:8000",
+        "http://127.0.0.1",
+        "127.0.0.1:8000",
+    ] {
+        assert_eq!(address(base), None, "{base} must be refused");
+    }
+    assert_eq!(address("http://127.0.0.1:8000").map(|a| a.to_string()), Some("127.0.0.1:8000".to_string()));
+    assert_eq!(address("http://[::1]:8000/").map(|a| a.to_string()), Some("[::1]:8000".to_string()));
+
+    let _serial = serial();
+    let session = signed_in(&token("wx"));
+    let started = Instant::now();
+    let error = ask(&session, "http://10.255.255.1:8000", 60, Limits::DEFAULT).0.unwrap_err();
+    assert_eq!(error.message, UNREACHABLE);
+    assert!(started.elapsed() < Duration::from_millis(200), "it tried to connect");
+
+    // ::1 works where the machine has it.
+    if let Ok(listener) = TcpListener::bind("[::1]:0") {
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 2 {
+                line.clear();
+            }
+            ok_head(&mut stream);
+            chunk(&mut stream, "{\"type\":\"done\"}\n");
+            last_chunk(&mut stream);
+        });
+        let (result, events) = ask(&session, &base, 61, Limits::DEFAULT);
+        server.join().unwrap();
+        assert_eq!((result.unwrap(), events), (StreamEnd::finished(), vec![AskEvent::Done]));
+    }
+}
+
+/// The reply bytes as given, then the connection closes.
+fn raw_reply(bytes: Vec<u8>) -> (String, JoinHandle<(String, ())>) {
+    serve(move |stream| {
+        let _ = stream.write_all(&bytes);
+        let _ = stream.shutdown(Shutdown::Write);
+        // Hold the socket until the client is done, so nothing is reset early.
+        closed_by_client(stream, Duration::from_secs(5));
+    })
+}
+
+#[test]
+fn a_malformed_head_is_refused_before_any_event() {
+    let _serial = serial();
+    let session = signed_in(&token("yz"));
+    let mut huge = b"HTTP/1.1 200 OK\r\n".to_vec();
+    huge.extend(format!("x-padding: {}\r\n\r\n", "a".repeat(20 * 1024)).bytes());
+    for (reply, message) in [
+        (huge, INVALID_REPLY),
+        (b"HTTP/2 200 OK\r\n\r\n".to_vec(), INVALID_REPLY),
+        (b"garbage\r\n\r\n".to_vec(), INVALID_REPLY),
+        (b"HTTP/1.1 OK\r\n\r\n".to_vec(), INVALID_REPLY),
+        (b"HTTP/1.1 200 OK\r\ncontent-ty".to_vec(), UNREACHABLE),
+        (b"HTTP/1.1 20".to_vec(), UNREACHABLE),
+        (Vec::new(), UNREACHABLE),
+    ] {
+        let shown = String::from_utf8_lossy(&reply[..reply.len().min(30)]).to_string();
+        let (base, server) = raw_reply(reply);
+        let (result, events) = ask(&session, &base, 62, Limits::DEFAULT);
+        server.join().unwrap();
+        assert_eq!(result.unwrap_err().message, message, "{shown}");
+        assert!(events.is_empty(), "{shown}");
+    }
+    assert!(session.is_active());
+}
+
+#[test]
+fn malformed_chunked_bodies_end_the_stream_without_allocating() {
+    let _serial = serial();
+    let session = signed_in(&token("za"));
+    let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+    let first = "{\"type\":\"phase\",\"phase\":\"indexing\"}\n";
+    let lead = format!("{head}{:x}\r\n{first}\r\n", first.len());
+    for (tail, code) in [
+        ("zz\r\nabc\r\n0\r\n\r\n", "invalid_reply"),                // not hex
+        ("ffffffffffffffffffffffff\r\n", "invalid_reply"),          // overflows
+        ("7fffffff\r\n{\"type\":\"done\"}\n", "invalid_reply"),     // 2 GiB chunk
+        ("10\r\n{\"type\":\"done\"}\nXY", "invalid_reply"),         // 16 bytes, then no CRLF
+        (&*format!("{}\r\n", "1".repeat(2000)), "invalid_reply"), // size line too long
+        ("10\r\n{\"type\":\"do", "stream_ended"),                   // drops mid-chunk
+        ("", "stream_ended"),                                        // drops between chunks
+    ] {
+        let (base, server) = raw_reply(format!("{lead}{tail}").into_bytes());
+        let (result, events) = ask(&session, &base, 63, Limits::DEFAULT);
+        server.join().unwrap();
+        assert_eq!(result.unwrap(), StreamEnd::finished(), "{tail:?}");
+        assert_eq!(events.len(), 2, "{tail:?}: {events:?}");
+        assert_eq!(events[0], phase("indexing"));
+        assert!(matches!(&events[1], AskEvent::Error { code: c, .. } if c == code), "{tail:?}: {events:?}");
+    }
+}
+
+#[test]
+fn line_endings_vary_but_events_still_parse() {
+    let _serial = serial();
+    let session = signed_in(&token("zb"));
+    // Bare LF in the head, CRLF-terminated events, a chunk extension, and a
+    // reply framed by Content-Length instead of chunks.
+    let events = "{\"type\":\"phase\",\"phase\":\"indexing\"}\r\n{\"type\":\"done\"}\r\n";
+    let chunked = format!("HTTP/1.1 200 OK\ntransfer-encoding: chunked\n\n{:x};name=x\r\n{events}\r\n0\r\n\r\n", events.len());
+    let sized = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{events}", events.len());
+    for reply in [chunked, sized] {
+        let (base, server) = raw_reply(reply.into_bytes());
+        let (result, got) = ask(&session, &base, 64, Limits::DEFAULT);
+        server.join().unwrap();
+        assert_eq!((result.unwrap(), got), (StreamEnd::finished(), vec![phase("indexing"), AskEvent::Done]));
+    }
+
+    // A Content-Length reply that stops short.
+    let short = "HTTP/1.1 200 OK\r\ncontent-length: 500\r\n\r\n{\"type\":\"phase\",\"phase\":\"indexing\"}\n";
+    let (base, server) = raw_reply(short.as_bytes().to_vec());
+    let (_result, got) = ask(&session, &base, 65, Limits::DEFAULT);
+    server.join().unwrap();
+    assert_eq!(got, vec![phase("indexing"), AskEvent::error("stream_ended", STREAM_ENDED)]);
 }

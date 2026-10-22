@@ -65,7 +65,7 @@ def main_test():
             name = event["type"] if event["type"] != "phase" else f"phase:{event['phase']}"
             at.setdefault(name, time.monotonic() - started)
         kinds = [e["type"] if e["type"] != "phase" else f"phase:{e['phase']}" for e in events if e["type"] != "heartbeat"]
-        assert kinds == ["phase:indexing", "phase:searching", "sources", "phase:generating", "answer", "done"], kinds
+        assert kinds == ["phase:indexing", "phase:searching", "sources", "phase:thinking", "phase:writing", "answer", "done"], kinds
         answer = next(e for e in events if e["type"] == "answer")["text"]
         assert answer.strip(), answer
         print("ANSWER:", answer)

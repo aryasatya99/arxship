@@ -39,7 +39,7 @@ EMAIL = f"{ACCOUNT['principal_id']}@principal.arxship"
 MARK = f"STABILITYMARK{RUN}"
 SECRET_URL = "postgresql+psycopg://someone:hunter2@db.example:5432/vfs"
 client = TestClient(main.app)
-TAURI_PROXY_WAIT_SECONDS = 300  # src-tauri/src/api_proxy.rs ApiRoute::Chat
+TAURI_PROXY_WAIT_SECONDS = 300  # src-tauri/src/ask_stream.rs Limits::DEFAULT.total
 
 
 class Capture(logging.Handler):

@@ -25,6 +25,12 @@ Exposure before the fix was low. `ureq` is used in two places, both plain HTTP t
 
 Even then: -0346 needs the app to `Debug`-print a TLS session (it never does), -0347 needs ECH (`ureq` 2 does not enable it), -0348 needs rustls' `brotli` feature (not enabled). -0349, -0381 and -0382 would weaken certificate or key-exchange checks against an `https://` remote server.
 
+## Planned: ureq 3
+
+`ureq` 2 cannot stop a request from another thread: a blocking read only ends at its own timeout. Ask streaming (`src-tauri/src/ask_stream.rs`, 2026-10-23) therefore uses a small HTTP/1.1 client of its own over `std::net::TcpStream`, so that Stop, a newer question, a sign-out, or a closed window can `shutdown()` the socket at once and the API stops the model. It talks only to loopback (`127.0.0.1` or `::1`, written as an address, never resolved), plain HTTP, and is tested against malformed replies (oversized or cut-off headers, invalid or giant chunk sizes, odd line endings, connections dropped mid-header or mid-body).
+
+Plan: move `api_proxy.rs`, `remote.rs`, and `ask_stream.rs` to `ureq` 3 when it can be cancelled from outside the request (or with a timeout per read plus a cancellation check), then delete the hand-written client. Keep the loopback lock and the malformed-reply tests.
+
 ## Other warnings
 
 `cargo audit` also lists unmaintained or unsound warnings in Tauri's Linux GTK stack (`glib`, `zvariant`, and others). They come from `tauri` itself and are not used by the macOS build's own code.

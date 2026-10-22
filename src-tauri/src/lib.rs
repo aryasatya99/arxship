@@ -58,7 +58,6 @@ pub fn run() {
             commands::restore_item,
             commands::search_drive,
             commands::collect_rag_sources,
-            commands::ask_chat,
             commands::ask_chat_stream,
             commands::ask_cancel,
             commands::ask_action_draft,

@@ -258,15 +258,15 @@ test("the payload names the chosen provider and nothing else changes", () => {
 
 test("Ask sends no credential: Rust adds its own session (phase 6)", () => {
   const payload = { prompt: "x", sources: [] };
-  const request = askRequest("ask_chat", true, payload);
-  assert(!("error" in request) && request.command === "ask_chat" && request.payload === payload, "payload only");
+  const request = askRequest("ask_chat_stream", true, payload);
+  assert(!("error" in request) && request.command === "ask_chat_stream" && request.payload === payload, "payload only");
   if (!("error" in request)) {
     assert(Object.keys(request).sort().join() === "command,payload", "nothing else crosses");
     assert(!/ses_|bearer|authorization|token/i.test(JSON.stringify(request)), "no credential");
   }
   const draft = askRequest("ask_action_draft", true, { prompt: "y" });
   assert(!("error" in draft) && draft.command === "ask_action_draft", "draft");
-  const refused = askRequest("ask_chat", false, payload);
+  const refused = askRequest("ask_chat_stream", false, payload);
   assert("error" in refused && refused.error === ASK_SIGN_IN, "signed out: no call");
   assert(apiUnreachable({ code: "io_error", message: "ARXSHIP API is not reachable" }), "unreachable");
   assert(!apiUnreachable({ code: "unauthorized", message: "Session is not valid" }), "other errors");

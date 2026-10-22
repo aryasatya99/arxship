@@ -1,10 +1,11 @@
 """Ask ARXSHIP as a stream of events (POST /chat/stream, NDJSON).
 
-The app shows where a question is (indexing, searching, generating) while
-it waits, and can stop it. The answer itself is not streamed: it arrives
-once, whole, after the same output firewall as POST /chat
-(rag_service.generate_answer). Model reasoning ("thinking") never leaves
-the provider.
+The app shows where a question is (indexing, searching, thinking, writing)
+while it waits, and can stop it. The answer itself is not streamed: it
+arrives once, whole, after the same output firewall as POST /chat
+(rag_service.generate_answer). "writing" means the model started its
+answer (Ollama streams internally to tell); none of the model's text, its
+reasoning least of all, is sent before the whole answer.
 
 Only failures before the first event are HTTP statuses (401, 413, 400,
 422). Everything after that is an `error` event with a code and a fixed
@@ -33,7 +34,7 @@ import anyio
 
 from app.db.database import SessionLocal
 from app.services.ai_providers import AIProvider, ProviderError
-from app.services.ai_providers.base import ProviderUnavailable
+from app.services.ai_providers.base import WRITING, ProviderUnavailable
 from app.services.arxship_session import Principal, principal_user
 from app.services.document_service import IndexReport, index_sources, take_snapshot
 from app.services.embedding_service import SEARCH_UNAVAILABLE
@@ -156,8 +157,13 @@ async def _pipeline(plan: AskPlan, emit: Callable[[dict], None], trace: _Trace, 
             emit({"type": "done"})
             return
 
-        phase("generating")
-        answer = await generate_answer(plan.provider, results, plan.prompt)
+        phase("thinking")
+
+        def progress(name: str) -> None:
+            if name == WRITING:
+                phase("writing")
+
+        answer = await generate_answer(plan.provider, results, plan.prompt, on_phase=progress)
         emit({"type": "answer", "text": answer, "indexing": indexing})
         emit({"type": "done"})
     finally:

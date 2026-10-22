@@ -6,9 +6,10 @@
 //! window through a Tauri channel. The answer itself arrives whole, already
 //! through the API's output firewall.
 //!
-//! The connection is a plain HTTP/1.1 socket of our own (the server is fixed
-//! to 127.0.0.1), so that Stop, a newer question, or a sign-out can shut it
-//! down at once: the API sees the disconnect and stops indexing or the
+//! The connection is a plain HTTP/1.1 socket of our own, to loopback only
+//! (127.0.0.1 or ::1, never a name to resolve), so that Stop, a newer
+//! question, or a sign-out can shut it down at once (ureq 2 cannot be
+//! interrupted from another thread; see docs/DEPENDENCY_DEBT.md): the API sees the disconnect and stops indexing or the
 //! model. Every read waits at most `read_idle` (the API sends a heartbeat
 //! every 15 s) and never past the `total` deadline.
 //!
@@ -19,7 +20,7 @@
 //! after that is an `error` event with a fixed message.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ pub const STREAM_ENDED: &str = "ARXSHIP stopped answering before it finished.";
 pub const TIMED_OUT: &str = "ARXSHIP took too long to answer.";
 pub const INVALID_REPLY: &str = "ARXSHIP sent a reply this app cannot read.";
 
-const PHASES: [&str; 3] = ["indexing", "searching", "generating"];
+const PHASES: [&str; 4] = ["indexing", "searching", "thinking", "writing"];
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_ERROR_CODE: usize = 64;
 const MAX_ERROR_MESSAGE: usize = 1000;
@@ -221,11 +222,13 @@ impl Read for Timed {
     }
 }
 
-/// A `Transfer-Encoding: chunked` body.
+/// A `Transfer-Encoding: chunked` body. A chunk larger than `max` (the
+/// whole stream's budget) is refused before anything of it is read.
 struct Chunked<R> {
     inner: R,
     left: usize,
     done: bool,
+    max: usize,
 }
 
 impl<R: BufRead> Read for Chunked<R> {
@@ -236,6 +239,9 @@ impl<R: BufRead> Read for Chunked<R> {
         if self.left == 0 {
             let mut size_line = Vec::new();
             (&mut self.inner).take(1024).read_until(b'\n', &mut size_line)?;
+            if size_line.is_empty() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
             if !size_line.ends_with(b"\n") {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -247,6 +253,9 @@ impl<R: BufRead> Read for Chunked<R> {
             if size == 0 {
                 self.done = true;
                 return Ok(0);
+            }
+            if size > self.max {
+                return Err(io::ErrorKind::InvalidData.into());
             }
             self.left = size;
         }
@@ -278,10 +287,13 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Head> {
     let mut line = Vec::new();
     let mut next_line = |line: &mut Vec<u8>| -> io::Result<()> {
         line.clear();
-        reader.take((MAX_HEAD_BYTES - read) as u64).read_until(b'\n', line)?;
+        let budget = MAX_HEAD_BYTES - read;
+        reader.take(budget as u64).read_until(b'\n', line)?;
         read += line.len();
         if !line.ends_with(b"\n") {
-            return Err(io::ErrorKind::InvalidData.into());
+            // Over the limit, or the connection closed mid-header.
+            let kind = if line.len() == budget { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
+            return Err(kind.into());
         }
         Ok(())
     };
@@ -309,9 +321,9 @@ fn read_head(reader: &mut impl BufRead) -> io::Result<Head> {
     }
 }
 
-fn body_reader<'a>(reader: BufReader<Timed>, head: &Head) -> Box<dyn BufRead + 'a> {
+fn body_reader<'a>(reader: BufReader<Timed>, head: &Head, max: usize) -> Box<dyn BufRead + 'a> {
     if head.chunked {
-        Box::new(BufReader::new(Chunked { inner: reader, left: 0, done: false }))
+        Box::new(BufReader::new(Chunked { inner: reader, left: 0, done: false, max }))
     } else if let Some(length) = head.length {
         Box::new(BufReader::new(reader.take(length as u64)))
     } else {
@@ -319,8 +331,13 @@ fn body_reader<'a>(reader: BufReader<Timed>, head: &Head) -> Box<dyn BufRead + '
     }
 }
 
-fn address(base: &str) -> Option<std::net::SocketAddr> {
-    base.strip_prefix("http://")?.trim_end_matches('/').to_socket_addrs().ok()?.next()
+/// The API's address: plain HTTP to 127.0.0.1 or ::1, written as an
+/// address (nothing is resolved). Anything else is refused.
+fn address(base: &str) -> Option<SocketAddr> {
+    let address: SocketAddr = base.strip_prefix("http://")?.trim_end_matches('/').parse().ok()?;
+    matches!(address.ip(), IpAddr::V4(ip) if ip == Ipv4Addr::LOCALHOST)
+        .then_some(address)
+        .or_else(|| matches!(address.ip(), IpAddr::V6(ip) if ip == Ipv6Addr::LOCALHOST).then_some(address))
 }
 
 /// Ask question `id` and hand each checked event to `emit` (false: the
@@ -391,9 +408,10 @@ fn exchange(
         Ok(head) => head,
         Err(_) if is_cancelled() => return Ok(StreamEnd::cancelled()),
         Err(error) if error.kind() == io::ErrorKind::TimedOut => return Err(StorageError::timeout(TIMED_OUT)),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(StorageError::io(INVALID_REPLY)),
         Err(_) => return Err(unreachable()),
     };
-    let mut body = body_reader(reader, &head);
+    let mut body = body_reader(reader, &head, limits.max_stream_bytes);
 
     if head.status != 200 {
         // Refused before streaming: the status and JSON body, as POST /chat.
@@ -433,6 +451,7 @@ fn exchange(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::TimedOut => AskEvent::error("timed_out", TIMED_OUT),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => AskEvent::error("invalid_reply", INVALID_REPLY),
             Err(_) => AskEvent::error("stream_ended", STREAM_ENDED),
         };
         if !session.holds(token) {

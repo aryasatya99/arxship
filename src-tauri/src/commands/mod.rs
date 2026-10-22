@@ -869,13 +869,6 @@ pub fn restore_file_version(
     })
 }
 
-/// Ask ARXSHIP's question to the local API, authenticated natively (phase 6).
-/// Runs off the main thread: a model answer can take minutes.
-#[tauri::command]
-pub async fn ask_chat(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
-    ask_api(crate::api_proxy::ApiRoute::Chat, payload).await
-}
-
 /// Ask ARXSHIP with progress (streaming M2): each checked event of the
 /// API's stream reaches the window through `on_event`. A newer question
 /// cancels this one. Runs off the main thread.

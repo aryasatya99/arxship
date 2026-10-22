@@ -5,14 +5,15 @@
  * through the API's output firewall; it is shown as text, never as HTML.
  */
 
-export type AskPhase = "indexing" | "searching" | "generating";
+export type AskPhase = "indexing" | "searching" | "thinking" | "writing";
 
-export const ASK_PHASES: AskPhase[] = ["indexing", "searching", "generating"];
+export const ASK_PHASES: AskPhase[] = ["indexing", "searching", "thinking", "writing"];
 
 export const PHASE_LABELS: Record<AskPhase, string> = {
   indexing: "Indexing your documents…",
   searching: "Finding sources…",
-  generating: "Writing the answer…",
+  thinking: "Thinking…",
+  writing: "Writing answer…",
 };
 
 export const ANSWER_STOPPED = "Answer stopped.";

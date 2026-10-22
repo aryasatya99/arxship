@@ -30,20 +30,27 @@ const steps = (state: AskStreamState) => phaseSteps(state).map((step) => step.st
 
 test("phases move forward and mark the steps", () => {
   let state = initialAskStream();
-  assert(steps(state) === "pending,pending,pending", steps(state));
+  assert(steps(state) === "pending,pending,pending,pending", steps(state));
   state = fold([{ type: "phase", phase: "indexing" }], state);
-  assert(steps(state) === "current,pending,pending", steps(state));
+  assert(steps(state) === "current,pending,pending,pending", steps(state));
   state = fold([{ type: "heartbeat" }, { type: "phase", phase: "searching" }], state);
-  assert(steps(state) === "done,current,pending", steps(state));
+  assert(steps(state) === "done,current,pending,pending", steps(state));
   state = fold([{ type: "phase", phase: "indexing" }], state);
   assert(state.phase === "searching", "phases never move back");
-  state = fold([{ type: "sources", sources: [{ relative_path: "a.txt" }] }, { type: "phase", phase: "generating" }], state);
-  assert(steps(state) === "done,done,current", steps(state));
+  state = fold([{ type: "sources", sources: [{ relative_path: "a.txt" }] }, { type: "phase", phase: "thinking" }], state);
+  assert(steps(state) === "done,done,current,pending", steps(state));
+  state = fold([{ type: "phase", phase: "writing" }], state);
+  assert(steps(state) === "done,done,done,current", steps(state));
   state = fold([{ type: "answer", text: "Hi", indexing: { complete: true } }, { type: "done" }], state);
-  assert(steps(state) === "done,done,done" && state.answer === "Hi" && askStreamOver(state), JSON.stringify(state));
+  assert(steps(state) === "done,done,done,done" && state.answer === "Hi" && askStreamOver(state), JSON.stringify(state));
 });
 
-test("an answer without generating (nothing indexed) still finishes every reached step", () => {
+test("labels say Thinking, then Writing answer", () => {
+  const labels = phaseSteps(initialAskStream()).map((step) => step.label);
+  assert(JSON.stringify(labels) === JSON.stringify(["Indexing your documents…", "Finding sources…", "Thinking…", "Writing answer…"]), labels.join("|"));
+});
+
+test("an answer without thinking (nothing indexed) still finishes every reached step", () => {
   const state = fold([
     { type: "phase", phase: "indexing" },
     { type: "phase", phase: "searching" },
@@ -51,19 +58,19 @@ test("an answer without generating (nothing indexed) still finishes every reache
     { type: "answer", text: "No text." },
     { type: "done" },
   ]);
-  assert(steps(state) === "done,done,pending", steps(state));
+  assert(steps(state) === "done,done,pending,pending", steps(state));
 });
 
 test("an error ends the stream and says the answer stopped", () => {
   const state = fold([
-    { type: "phase", phase: "generating" },
+    { type: "phase", phase: "thinking" },
     { type: "error", code: "provider_unavailable", message: "Ollama Local is unavailable." },
     { type: "answer", text: "late" },
     { type: "done" },
   ]);
   assert(state.answer === null && !state.done, "nothing after the error counts");
   assert(askStreamProblem(state) === `${ANSWER_STOPPED} Ollama Local is unavailable.`, String(askStreamProblem(state)));
-  assert(steps(state) === "done,done,current", steps(state));
+  assert(steps(state) === "done,done,current,pending", steps(state));
 });
 
 test("stop ends the stream; later events change nothing", () => {

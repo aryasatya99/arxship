@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
@@ -283,10 +285,16 @@ def public_sources(results: list[dict]) -> list[dict]:
     ]
 
 
-async def generate_answer(provider: AIProvider | None, results: list[dict], query: str) -> str:
-    """The provider's answer, through the output firewall."""
+async def generate_answer(
+    provider: AIProvider | None,
+    results: list[dict],
+    query: str,
+    on_phase: Callable[[str], None] | None = None,
+) -> str:
+    """The provider's answer, whole, through the output firewall.
+    `on_phase` hears when the model starts writing (Ask streaming)."""
     return sanitize_answer(
-        await (provider or get_provider(None)).generate(ANSWER_SYSTEM, answer_prompt(results, query)),
+        await (provider or get_provider(None)).generate(ANSWER_SYSTEM, answer_prompt(results, query), on_phase=on_phase),
         ANSWER_SYSTEM,
     )
 
