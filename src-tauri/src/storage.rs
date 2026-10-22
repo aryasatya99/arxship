@@ -16,6 +16,10 @@ use sha2::{Digest, Sha256};
 mod identity;
 #[path = "tags.rs"]
 mod tags;
+// Vault backup (M1–M2). Its commands arrive with the UI and restore (M4–M5).
+#[allow(dead_code)]
+#[path = "backup.rs"]
+mod backup;
 pub use tags::TAGS_ONLY_DRIVE;
 pub use identity::{AccountCreated, AccountRescued, AuthSession};
 

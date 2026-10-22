@@ -104,7 +104,14 @@ for suite in $SUITES; do
             result="$(grep -m1 '^test result:' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*/\2 lulus, \3 gagal, \4 ignored/')"
             [ -n "$result" ] && ROWS[${#ROWS[@]}-1]="$(echo "${ROWS[${#ROWS[@]}-1]}" | sed "s/cargo test --lib */$(printf '%-46s' "$result")/")"
             # Ignored tests are named with their reason, never counted as passed.
-            grep -E '^test .* \.\.\. ignored' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test (.*) \.\.\. ignored,? ?(.*)$/  SKIPPED \1: \2/' ;;
+            grep -E '^test .* \.\.\. ignored' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test (.*) \.\.\. ignored,? ?(.*)$/  SKIPPED \1: \2/'
+            # The backup opens with the age CLI: run that check when it is installed.
+            if command -v age >/dev/null && command -v age-plugin-batchpass >/dev/null; then
+                AGE_TEST=storage::backup::tests::the_age_cli_opens_a_backup
+                DETAIL="age CLI membuka .arxbackup" run_simple age-cli "$ROOT/src-tauri" cargo test --lib "$AGE_TEST" -- --ignored --exact
+            else
+                echo "  SKIPPED age-cli: butuh CLI age dengan age-plugin-batchpass (brew install age)"
+            fi ;;
         *) echo "unknown suite: $suite" >&2; record "$suite" FAIL "suite tidak dikenal" 0 ;;
     esac
 done
