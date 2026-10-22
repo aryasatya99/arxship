@@ -255,10 +255,10 @@ impl LocalStorageBackend {
         &self,
         body: impl FnOnce(&Self) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let _cross = self.acquire_vault_lock("identity")?;
         let _guard = IDENTITY_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _cross = self.acquire_vault_lock("identity")?;
         body(self)
     }
 
