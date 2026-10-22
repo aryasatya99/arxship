@@ -38,6 +38,8 @@ ureq = "2"
 # Session tokens are wiped from buffers ARXSHIP owns when they are dropped
 # (phase 6.2). Already in the lockfile through other crates.
 zeroize = "1.9"
+age = { version = "=0.12.1", default-features = false }
+tar = { version = "=0.4.46", default-features = false }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
