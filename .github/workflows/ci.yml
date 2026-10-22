@@ -48,6 +48,10 @@ jobs:
             backend:
               - *ci
               - backend/**
+              # backend/test_arxship_sh.py tests these.
+              - scripts/arxship.sh
+              - scripts/bug_report.py
+              - scripts/uvicorn_log.json
             web:
               - *ci
               - src/**

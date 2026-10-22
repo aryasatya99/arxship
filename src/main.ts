@@ -192,6 +192,10 @@ import {
   type AskStreamState,
   type StreamEnd,
 } from "./askStream.ts";
+import { installWindowErrorLog } from "./windowErrors.ts";
+
+// Errors in the window go to the app's log file, scrubbed (docs/BUG_REPORT.md).
+installWindowErrorLog((report) => void tauriInvoke("log_window_error", report).catch(() => {}));
 import {
   chooseProvider,
   parseProviders,

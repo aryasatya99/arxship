@@ -9,6 +9,9 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
+    "app:start": "scripts/arxship.sh start",
+    "app:stop": "scripts/arxship.sh stop",
+    "app:status": "scripts/arxship.sh status",
     "test:all": "scripts/test_all.sh",
     "test:quick": "scripts/test_all.sh --quick"
   },

@@ -9,6 +9,7 @@ mod extract_worker;
 mod open_policy;
 mod native_session;
 mod api_proxy;
+mod app_log;
 mod ask_stream;
 mod remote;
 mod storage;
@@ -24,6 +25,8 @@ pub fn extract_worker_main() -> Option<i32> {
 }
 
 pub fn run() {
+    app_log::install_panic_hook();
+    app_log::write("INFO", "app", &format!("started ARXSHIP {} (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
@@ -60,6 +63,7 @@ pub fn run() {
             commands::collect_rag_sources,
             commands::ask_chat_stream,
             commands::ask_cancel,
+            app_log::log_window_error,
             commands::ask_action_draft,
             commands::get_item_metadata,
             commands::open_item,
@@ -145,4 +149,5 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ARXSHIP");
+    app_log::write("INFO", "app", "stopped");
 }

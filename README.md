@@ -283,7 +283,19 @@ In the code, reading and changing Drive files needs a signed-in session: listing
 
 # Startup
 
-Use separate terminals. Start them in this order.
+One command starts everything, in order, and waits until each part is healthy:
+
+```sh
+npm run app:start      # scripts/arxship.sh start
+npm run app:status     # one row per service: state, port, PID, version, Alembic revision
+npm run app:stop       # the app and the API (SIGTERM); add --all for Ollama and PostgreSQL
+scripts/arxship.sh logs        # the latest API and app log lines
+scripts/arxship.sh report --since 14:00   # a redacted file for a bug report (docs/BUG_REPORT.md)
+```
+
+`start` starts the `vfs-postgres` container (and Docker Desktop if needed), Ollama, the API on port 8000 from the `main` checkout (log: `backend/var/logs/backend.log`), then the app with `npm run tauri dev` (`--release` runs `src-tauri/target/release/arxship` instead). What already runs is left alone. A step that fails says why and stops. `stop --all` stops Ollama only if `start` started it, and never removes a container or volume. The script never reads `.env`.
+
+To start the parts by hand instead, use separate terminals, in this order.
 
 1. PostgreSQL, from the repository root: `docker compose up -d postgres`
 2. Ollama, if it is not already running, with `qwen3:4b` and `nomic-embed-text` present
