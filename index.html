@@ -62,6 +62,7 @@
             <div class="more-menu" id="more-menu" role="menu">
               <button type="button" role="menuitem" id="more-new-folder">New Folder<kbd>⇧⌘N</kbd></button>
               <button type="button" role="menuitem" id="add-files-button">Add Files…</button>
+              <button type="button" role="menuitem" id="more-settings">Settings…</button>
               <div class="more-separator" role="separator"></div>
               <button type="button" role="menuitem" class="more-account">
                 <span class="more-account-label">Account</span>
@@ -378,6 +379,90 @@
                 I saved my recovery key
               </label>
               <button id="recovery-done" class="secondary-button" type="button" disabled>Done</button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div id="settings-panel" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="Settings">
+          <div class="version-sheet-header">
+            <span>Settings</span>
+            <button id="close-settings-panel" class="inspector-close" type="button" aria-label="Close">
+              ×
+            </button>
+          </div>
+          <div class="version-sheet-body">
+            <div id="settings-overview" data-settings-view="overview">
+              <h3 class="settings-heading">Backup</h3>
+              <p id="backup-banner" class="backup-banner" role="status" hidden></p>
+              <p id="backup-last" class="version-empty">Last backup: never</p>
+              <p id="settings-message" class="version-empty" role="status"></p>
+              <button id="backup-start" class="secondary-button" type="button">Back Up…</button>
+              <button id="restore-start" class="secondary-button" type="button">Restore…</button>
+              <h3 class="settings-heading">Earlier vaults</h3>
+              <p class="version-empty">A restore keeps the vault it replaced. Delete one only when you no longer need it.</p>
+              <div id="backup-old-vaults"></div>
+            </div>
+
+            <form id="backup-form" data-settings-view="backup" hidden>
+              <p class="version-empty">Save to <strong id="backup-file-name"></strong></p>
+              <p id="backup-same-volume" class="backup-warning" role="alert" hidden></p>
+              <label>
+                Backup password
+                <input id="backup-password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="backup-checklist backup-strength" />
+              </label>
+              <ul id="backup-checklist" class="password-checklist" aria-live="polite"></ul>
+              <div id="backup-strength" class="password-strength" data-score="0">
+                <span class="password-strength-caption">Password strength</span>
+                <span class="password-strength-bar"><span></span></span>
+                <span class="password-strength-label"></span>
+              </div>
+              <label>
+                Confirm backup password
+                <input id="backup-confirm" type="password" autocomplete="new-password" maxlength="1024" />
+              </label>
+              <p id="backup-match" class="password-match" aria-live="polite"></p>
+              <label class="recovery-confirm">
+                <input id="backup-acknowledge" type="checkbox" />
+                I understand this password cannot be recovered.
+              </label>
+              <p id="backup-form-message" class="version-empty" role="status"></p>
+              <button id="backup-submit" class="secondary-button" type="submit" disabled>Back Up</button>
+              <button id="backup-cancel-form" class="secondary-button" type="button">Cancel</button>
+            </form>
+
+            <form id="restore-form" data-settings-view="restore" hidden>
+              <p class="version-empty">Restore from <strong id="restore-file-name"></strong></p>
+              <label>
+                Backup password
+                <input id="restore-password" type="password" autocomplete="off" maxlength="1024" />
+              </label>
+              <p id="restore-form-message" class="version-empty" role="status"></p>
+              <button id="restore-open" class="secondary-button" type="submit">Open Backup</button>
+              <button id="restore-cancel-form" class="secondary-button" type="button">Cancel</button>
+            </form>
+
+            <div id="restore-confirm" data-settings-view="confirm" hidden>
+              <div id="restore-preview" class="backup-preview"></div>
+              <label class="recovery-confirm">
+                <input id="restore-acknowledge" type="checkbox" />
+                <span id="restore-consequence"></span>
+              </label>
+              <button id="restore-submit" class="secondary-button" type="button" disabled>Replace Vault</button>
+              <button id="restore-back" class="secondary-button" type="button">Cancel</button>
+            </div>
+
+            <div id="backup-progress" data-settings-view="progress" hidden>
+              <p id="backup-progress-step" class="version-empty"></p>
+              <strong id="backup-progress-label"></strong>
+              <div class="backup-progress-bar"><span id="backup-progress-fill"></span></div>
+              <button id="backup-progress-cancel" class="secondary-button" type="button">Cancel</button>
+            </div>
+
+            <div id="backup-result" data-settings-view="result" hidden>
+              <p id="backup-result-message" class="version-empty" role="status"></p>
+              <button id="backup-result-done" class="secondary-button" type="button">Done</button>
             </div>
           </div>
         </section>

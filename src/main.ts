@@ -1,4 +1,20 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  backupBanner,
+  backupFormView,
+  deleteOldVaultMessage,
+  formatBytes as formatBackupBytes,
+  lastBackupText,
+  previewMarkup,
+  previousVaultsMarkup,
+  progressView,
+  restoreConsequence,
+  type BackupPreview,
+  type BackupProgress,
+  type BackupStatus,
+  type BackupTarget,
+} from "./backup.ts";
 import {
   authenticate,
   canReadPrivate,
@@ -4691,6 +4707,7 @@ function setupEvents() {
   });
 
   setupShell();
+  setupSettings();
   document.querySelector("#close-account-panel")?.addEventListener("click", closeAccountPanel);
   document.querySelector("#account-panel")?.addEventListener("click", (event) => {
     if (event.target === event.currentTarget) closeAccountPanel();
@@ -5526,6 +5543,329 @@ async function initializeVault(): Promise<void> {
   });
 
   if (vaultError && statusEl) statusEl.textContent = vaultError;
+}
+
+// ------------------------------------------------------- Settings → Backup
+// Rust opens the file dialogs and keeps the paths; the window sees file
+// names, the manifest summary, and progress events only (commands/backup.rs).
+
+type SettingsView = "overview" | "backup" | "restore" | "confirm" | "progress" | "result";
+
+let backupStatus: BackupStatus | null = null;
+let backupTarget: BackupTarget | null = null;
+/** Held only between Open Backup and Replace Vault, then cleared. */
+let restorePassword = "";
+let backupOperationRunning = false;
+let stopBackupProgress: UnlistenFn | null = null;
+
+function showSettingsView(view: SettingsView): void {
+  document.querySelectorAll<HTMLElement>("[data-settings-view]").forEach((element) => {
+    element.hidden = element.dataset.settingsView !== view;
+  });
+}
+
+function settingsText(selector: string, text: string): void {
+  const element = document.querySelector(selector);
+  if (element) element.textContent = text;
+}
+
+function clearBackupSecrets(): void {
+  restorePassword = "";
+  for (const id of ["#backup-password", "#backup-confirm", "#restore-password"]) {
+    const input = document.querySelector<HTMLInputElement>(id);
+    if (input) input.value = "";
+  }
+  for (const id of ["#backup-acknowledge", "#restore-acknowledge"]) {
+    const box = document.querySelector<HTMLInputElement>(id);
+    if (box) box.checked = false;
+  }
+}
+
+async function openSettingsPanel(): Promise<void> {
+  document.querySelector("#settings-panel")?.classList.add("visible");
+  if (!backupOperationRunning) showSettingsView("overview");
+  await refreshBackupStatus();
+}
+
+function closeSettingsPanel(): void {
+  // A running backup or restore keeps the sheet open: its progress is there.
+  if (backupOperationRunning) return;
+  clearBackupSecrets();
+  document.querySelector("#settings-panel")?.classList.remove("visible");
+}
+
+async function refreshBackupStatus(): Promise<void> {
+  const signedIn = canReadPrivate(auth);
+  for (const id of ["#backup-start", "#restore-start"]) {
+    const button = document.querySelector<HTMLButtonElement>(id);
+    if (button) button.disabled = !signedIn;
+  }
+  settingsText("#settings-message", signedIn ? "" : "Sign in to back up or restore this vault.");
+  if (!signedIn) {
+    backupStatus = null;
+    renderBackupStatus();
+    return;
+  }
+  try {
+    backupStatus = await invoke<BackupStatus>("vault_backup_status");
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+  }
+  renderBackupStatus();
+}
+
+function renderBackupStatus(): void {
+  const now = new Date();
+  const banner = document.querySelector<HTMLElement>("#backup-banner");
+  const reminder = backupStatus ? backupBanner(backupStatus, now) : null;
+  if (banner) {
+    banner.hidden = reminder === null;
+    banner.textContent = reminder ?? "";
+  }
+  settingsText("#backup-last", backupStatus ? lastBackupText(backupStatus, now) : "");
+  const list = document.querySelector("#backup-old-vaults");
+  if (list) list.innerHTML = backupStatus ? previousVaultsMarkup(backupStatus.previous) : "";
+}
+
+async function deleteOldVault(index: number): Promise<void> {
+  const vault = backupStatus?.previous[index];
+  if (!vault) return;
+  const confirmed = await buildDialog({
+    title: "Delete this earlier vault?",
+    message: deleteOldVaultMessage(vault),
+    confirmLabel: "Delete Permanently",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  try {
+    await invoke("delete_previous_vault", { name: vault.name });
+    settingsText("#settings-message", "The earlier vault was deleted.");
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+  }
+  await refreshBackupStatus();
+}
+
+async function beginBackup(): Promise<void> {
+  try {
+    const target = await invoke<BackupTarget | null>("choose_backup_destination");
+    if (!target) return;
+    backupTarget = target;
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+    return;
+  }
+  clearBackupSecrets();
+  settingsText("#backup-file-name", backupTarget.file_name);
+  settingsText("#backup-form-message", "");
+  showSettingsView("backup");
+  renderBackupForm();
+  document.querySelector<HTMLInputElement>("#backup-password")?.focus();
+}
+
+function renderBackupForm(): void {
+  const password = inputValue("#backup-password");
+  const confirm = inputValue("#backup-confirm");
+  const acknowledged = document.querySelector<HTMLInputElement>("#backup-acknowledge")?.checked ?? false;
+
+  document.querySelector("#backup-checklist")?.replaceChildren(
+    ...passwordChecklist(password, "").map((requirement) => {
+      const item = document.createElement("li");
+      item.className = requirement.met ? "met" : "";
+      item.dataset.requirement = requirement.id;
+      item.textContent = requirement.label;
+      return item;
+    }),
+  );
+  const meter = document.querySelector<HTMLElement>("#backup-strength");
+  if (meter) {
+    const strength = passwordStrength(password, "");
+    meter.dataset.score = password.length === 0 ? "none" : String(strength.score);
+    const label = meter.querySelector(".password-strength-label");
+    if (label) label.textContent = strength.label;
+  }
+  const match = document.querySelector("#backup-match");
+  if (match) {
+    match.textContent = confirm.length === 0 ? "" : confirm === password ? "Passwords match" : "Passwords do not match";
+    match.className = confirm.length === 0 ? "password-match" : `password-match ${confirm === password ? "met" : "unmet"}`;
+  }
+
+  const view = backupFormView({
+    password,
+    confirm,
+    acknowledged,
+    target: backupTarget ?? { file_name: "", same_volume: false },
+  });
+  const warning = document.querySelector<HTMLElement>("#backup-same-volume");
+  if (warning) {
+    warning.hidden = view.warning === null;
+    warning.textContent = view.warning ?? "";
+  }
+  settingsText("#backup-form-message", view.error ?? "");
+  const submit = document.querySelector<HTMLButtonElement>("#backup-submit");
+  if (submit) submit.disabled = !view.canStart;
+}
+
+function setSettingsClosable(closable: boolean): void {
+  const close = document.querySelector<HTMLButtonElement>("#close-settings-panel");
+  if (close) close.disabled = !closable;
+}
+
+async function watchBackupProgress(operation: BackupProgress["operation"]): Promise<void> {
+  backupOperationRunning = true;
+  setSettingsClosable(false);
+  const first = operation === "backup" ? "snapshot" : "verifying";
+  renderBackupProgress({ operation, stage: first, done: 0, total: 0, can_cancel: true });
+  const cancel = document.querySelector<HTMLButtonElement>("#backup-progress-cancel");
+  if (cancel) cancel.textContent = "Cancel";
+  showSettingsView("progress");
+  stopBackupProgress = await listen<BackupProgress>("vault-backup-progress", (event) => {
+    if (event.payload.operation === operation) renderBackupProgress(event.payload);
+  });
+}
+
+function renderBackupProgress(event: BackupProgress): void {
+  const view = progressView(event);
+  settingsText("#backup-progress-step", `Step ${view.step} of ${view.steps}`);
+  settingsText("#backup-progress-label", view.percent === null ? view.label : `${view.label} — ${view.percent}%`);
+  const fill = document.querySelector<HTMLElement>("#backup-progress-fill");
+  fill?.parentElement?.classList.toggle("indeterminate", view.percent === null);
+  if (fill) fill.style.width = view.percent === null ? "" : `${view.percent}%`;
+  const cancel = document.querySelector<HTMLButtonElement>("#backup-progress-cancel");
+  if (cancel && cancel.textContent !== "Cancelling…") cancel.disabled = !view.canCancel;
+}
+
+function endBackupProgress(): void {
+  stopBackupProgress?.();
+  stopBackupProgress = null;
+  backupOperationRunning = false;
+  setSettingsClosable(true);
+}
+
+function showBackupResult(text: string): void {
+  settingsText("#backup-result-message", text);
+  showSettingsView("result");
+}
+
+function wasCancelled(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "cancelled";
+}
+
+async function runBackup(): Promise<void> {
+  const password = inputValue("#backup-password");
+  const target = backupTarget;
+  clearBackupSecrets();
+  if (!target) return;
+  await watchBackupProgress("backup");
+  try {
+    const summary = await invoke<{ files: number; bytes: number }>("start_vault_backup", { password });
+    const saved = `Backup saved as ${target.file_name}: ${summary.files} files, ${formatBackupBytes(summary.bytes)}.`;
+    showBackupResult(target.same_volume ? `${saved} It is on this Mac's disk: also keep a copy elsewhere.` : saved);
+  } catch (error) {
+    showBackupResult(wasCancelled(error) ? "Backup cancelled. Nothing was saved." : errorText(error));
+  } finally {
+    endBackupProgress();
+    void refreshBackupStatus();
+  }
+}
+
+async function beginRestore(): Promise<void> {
+  let name: string | null;
+  try {
+    name = await invoke<string | null>("choose_backup_file");
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+    return;
+  }
+  if (!name) return;
+  clearBackupSecrets();
+  settingsText("#restore-file-name", name);
+  settingsText("#restore-form-message", "");
+  showSettingsView("restore");
+  document.querySelector<HTMLInputElement>("#restore-password")?.focus();
+}
+
+async function openBackupForRestore(): Promise<void> {
+  const password = inputValue("#restore-password");
+  if (password.length === 0) return;
+  settingsText("#restore-form-message", "Opening the backup…");
+  try {
+    const preview = await invoke<BackupPreview>("inspect_backup", { password });
+    restorePassword = password;
+    const input = document.querySelector<HTMLInputElement>("#restore-password");
+    if (input) input.value = "";
+    const box = document.querySelector("#restore-preview");
+    if (box) box.innerHTML = previewMarkup(preview);
+    settingsText("#restore-consequence", restoreConsequence());
+    const acknowledge = document.querySelector<HTMLInputElement>("#restore-acknowledge");
+    if (acknowledge) acknowledge.checked = false;
+    const submit = document.querySelector<HTMLButtonElement>("#restore-submit");
+    if (submit) submit.disabled = true;
+    showSettingsView("confirm");
+  } catch (error) {
+    settingsText("#restore-form-message", errorText(error));
+  }
+}
+
+async function runRestore(): Promise<void> {
+  const password = restorePassword;
+  clearBackupSecrets();
+  await watchBackupProgress("restore");
+  try {
+    await invoke("start_vault_restore", { password });
+    endBackupProgress();
+    closeSettingsPanel();
+    // The restored vault has no sessions: back to sign-in.
+    endSession("locked");
+    openAccountPanel();
+    accountMessage("The vault was restored. Sign in with an account from the backup.");
+  } catch (error) {
+    endBackupProgress();
+    showBackupResult(wasCancelled(error) ? "Restore cancelled. The vault was not changed." : errorText(error));
+    void refreshBackupStatus();
+  }
+}
+
+function setupSettings(): void {
+  document.querySelector("#more-settings")?.addEventListener("click", () => void openSettingsPanel());
+  document.querySelector("#close-settings-panel")?.addEventListener("click", closeSettingsPanel);
+  document.querySelector("#settings-panel")?.addEventListener("click", (event) => {
+    if (event.target === event.currentTarget) closeSettingsPanel();
+  });
+  document.querySelector("#backup-start")?.addEventListener("click", () => void beginBackup());
+  document.querySelector("#restore-start")?.addEventListener("click", () => void beginRestore());
+  document.querySelector("#backup-form")?.addEventListener("input", renderBackupForm);
+  document.querySelector("#backup-form")?.addEventListener("change", renderBackupForm);
+  document.querySelector("#backup-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void runBackup();
+  });
+  document.querySelector("#restore-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void openBackupForRestore();
+  });
+  document.querySelector("#restore-acknowledge")?.addEventListener("change", (event) => {
+    const submit = document.querySelector<HTMLButtonElement>("#restore-submit");
+    if (submit) submit.disabled = !(event.target as HTMLInputElement).checked;
+  });
+  document.querySelector("#restore-submit")?.addEventListener("click", () => void runRestore());
+  for (const id of ["#backup-cancel-form", "#restore-cancel-form", "#restore-back", "#backup-result-done"]) {
+    document.querySelector(id)?.addEventListener("click", () => {
+      clearBackupSecrets();
+      showSettingsView("overview");
+    });
+  }
+  document.querySelector("#backup-progress-cancel")?.addEventListener("click", (event) => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    button.textContent = "Cancelling…";
+    void invoke("cancel_vault_operation");
+  });
+  document.querySelector("#backup-old-vaults")?.addEventListener("click", (event) => {
+    const button = (event.target as Element).closest<HTMLButtonElement>("[data-old-vault]");
+    if (button) void deleteOldVault(Number(button.dataset.oldVault));
+  });
 }
 
 window.addEventListener("DOMContentLoaded", () => {

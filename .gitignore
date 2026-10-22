@@ -44,3 +44,7 @@ CLAUDE.md
 
 # Test database credentials (backend/scripts/setup_test_db.sh)
 backend/.testdb/
+
+# Playwright output
+test-results/
+playwright-report/

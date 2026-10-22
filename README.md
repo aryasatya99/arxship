@@ -21,7 +21,7 @@ The public HTTP API under `/api/v1`, the local SDK, remote Drive, and byte-range
 
 ## Alpha limitations
 
-Read [Known limitations](#known-limitations) before testing. In short: the local vault is trusted storage, automation is not a button in the window, and this app does not back itself up.
+Read [Known limitations](#known-limitations) before testing. In short: the local vault is trusted storage, automation is not a button in the window, and the in-app backup covers the vault but not Postgres.
 
 ## Not in this build
 
@@ -32,7 +32,7 @@ These are not available in this private alpha:
 - a native macOS filesystem mount
 - a tested cloud AI setup. The code includes optional cloud model integrations, but their SDKs are not in the backend dependency files and have not been tested against a real cloud service. See [Optional cloud model providers](#optional-cloud-model-providers).
 - multi-region hosting or a production service level
-- a backup or restore product
+- a backup of the Postgres data (the in-app backup covers the vault; see [Backup](#backup))
 
 # System requirements
 
@@ -331,9 +331,17 @@ Steps 4–7 (folder, import, Ask, for a `.txt`) run automatically in `backend/te
 
 # Backup
 
-The application does not provide a backup product.
+**In the app:** ⋯ → Settings… → Backup.
 
-A private-alpha operator who needs a copy should preserve two separate things:
+- **Back Up…** saves the whole vault to one encrypted `.arxbackup` file (age, passphrase with scrypt) where you choose. The password must pass the account password rules, must not be a recovery key, and cannot be recovered: you confirm that before it starts. A backup saved on this Mac's own disk shows a warning; keep a copy on an external disk or in iCloud too.
+- What is in it: Drive files, versions, Trash, tags, accounts (password hashes, recovery-key hashes), agent and workspace records. Not in it: sessions, sign-in attempts, lock files, the merge journal, Keychain entries, and the Postgres data (Ask's index is rebuilt from the files).
+- **Restore…** checks the password and shows the backup's date, file count, size, and app version, then, after you confirm, verifies every file, replaces the vault, and signs you out. The vault it replaced is kept beside it as `ARXSHIP-Vault.before-restore-<UTC time>` until you delete it in Settings. Cancel works until the vault is being replaced. A restore interrupted mid-way is finished or undone the next time ARXSHIP starts.
+- Settings shows "Last backup: …" and a reminder when the last backup is more than 7 days old, or there is none.
+- Without ARXSHIP: `AGE_PASSPHRASE=… age -d -j batchpass backup.arxbackup | tar x` (age 1.3+), or `age -d` and type the password.
+
+What the app does not back up: the Postgres data described below. A restore does not remove rows in Postgres for accounts that only existed after the backup; see Known limitations.
+
+**Operator copies.** Beyond the in-app backup, an operator may also keep:
 
 - the home folder `ARXSHIP-Vault`
 - the Postgres data for database `vfs`
@@ -342,9 +350,9 @@ Those copies can disagree. The vault is the Drive. Postgres holds Ask documents,
 
 # Restore
 
-Full application restore has not yet been validated.
+The vault restore is covered by automated tests (round trip, interrupted restores, hostile archives) and by steps 15–22 of [docs/ALPHA_MANUAL_CHECKLIST.md](docs/ALPHA_MANUAL_CHECKLIST.md). A full restore of the vault together with Postgres has not been validated.
 
-There is no in-app restore for a lost vault or a lost database. Putting an old `ARXSHIP-Vault` folder back in the home directory, and restoring a Postgres dump into `vfs`, are manual and independent. This alpha does not promise that those two copies match, and it does not provide point-in-time recovery.
+The in-app restore (Settings → Restore…) restores the vault from a `.arxbackup`. There is no in-app restore for a lost database. Putting an old `ARXSHIP-Vault` folder back in the home directory, and restoring a Postgres dump into `vfs`, are manual and independent. This alpha does not promise that those two copies match, and it does not provide point-in-time recovery.
 
 Version History inside the app restores an older revision of a file that is still in the vault. That is file history, not a backup of the machine.
 
@@ -376,7 +384,7 @@ Deleting the home folder `ARXSHIP-Vault`, or removing the Docker volume with a c
 8. A native macOS filesystem mount is not part of this alpha. Provisioning for that mount remains blocked.
 9. On 2026-10-20, `cargo check` reported six unused-code warnings: five in `src-tauri/src/remote.rs` and one in `src-tauri/src/native_session.rs`. They do not block the window.
 10. Automation is not a Finder workflow. The Inspector can show the last automation state. It cannot create or run one.
-11. Full backup and restore is not a product capability. Full application restore has not been validated.
+11. The in-app backup covers the vault only, not Postgres. After restoring an older backup, Postgres keeps the Ask index rows (including text excerpts) of accounts created after that backup; nobody can reach them, but they are not deleted.
 
 Local recovery of an agent mutation is single-vault behavior for that operation record. It is not a distributed exactly-once guarantee.
 

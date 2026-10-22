@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run every ARXSHIP test suite and print one summary table.
 #
-#   scripts/test_all.sh                 backend, frontend, sdk, tsc, cargo
+#   scripts/test_all.sh                 backend, frontend, ui, sdk, tsc, cargo
 #   scripts/test_all.sh --quick         everything but cargo (MacBook Air)
 #   scripts/test_all.sh --only backend  one suite (comma-separated for several)
 #
@@ -14,10 +14,10 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-SUITES="backend frontend sdk tsc cargo"
+SUITES="backend frontend ui sdk tsc cargo"
 while [ $# -gt 0 ]; do
     case "$1" in
-        --quick) SUITES="backend frontend sdk tsc" ;;
+        --quick) SUITES="backend frontend ui sdk tsc" ;;
         --only) shift; SUITES="$(echo "${1:-}" | tr ',' ' ')" ;;
         -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -82,6 +82,21 @@ run_frontend() {
     record frontend $status "$pass lulus, $fail gagal" $((SECONDS - start))
 }
 
+# The window in a browser with Tauri's IPC mocked (tests/ui). Without a
+# Playwright browser the suite is SKIPPED, never passed.
+run_ui() {
+    local start=$SECONDS
+    if (cd "$ROOT" && npx playwright test --reporter=line) > "$LOGS/ui.log" 2>&1; then
+        record ui PASS "$(grep -oE '[0-9]+ passed' "$LOGS/ui.log" | tail -1) (Playwright)" $((SECONDS - start))
+    elif grep -qE "Executable doesn't exist|npx playwright install" "$LOGS/ui.log"; then
+        echo "  SKIPPED ui: butuh browser Playwright (npx playwright install chromium)"
+        record ui SKIP "browser Playwright belum terpasang" $((SECONDS - start))
+    else
+        echo "  FAIL ui (log: $LOGS/ui.log)"; tail -25 "$LOGS/ui.log" | sed 's/^/    /'
+        record ui FAIL "lihat $LOGS/ui.log" $((SECONDS - start))
+    fi
+}
+
 run_simple() { # suite dir command...
     local suite=$1 dir=$2 start=$SECONDS; shift 2
     if (cd "$dir" && "$@") > "$LOGS/$suite.log" 2>&1; then
@@ -97,6 +112,7 @@ for suite in $SUITES; do
     case $suite in
         backend) run_backend ;;
         frontend) run_frontend ;;
+        ui) run_ui ;;
         sdk) DETAIL="sdk/test" run_simple sdk "$ROOT/sdk" npm test --silent ;;
         tsc) DETAIL="tsc --noEmit" run_simple tsc "$ROOT" npm run -s typecheck ;;
         cargo)

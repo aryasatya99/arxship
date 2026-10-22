@@ -2204,3 +2204,113 @@ body.dragging * {
   opacity: 0.45;
   cursor: default;
 }
+
+/* Settings → Backup */
+.settings-heading {
+  margin: 4px 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.settings-heading:not(:first-child) {
+  margin-top: 18px;
+}
+
+.backup-banner,
+.backup-warning {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.backup-banner {
+  background: rgba(201, 138, 28, 0.14);
+  color: #7a5310;
+}
+
+.backup-warning {
+  background: rgba(201, 55, 44, 0.1);
+  color: #9b2a21;
+}
+
+.backup-preview {
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.backup-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.backup-row + .backup-row {
+  border-top: 1px solid var(--border);
+}
+
+.backup-row strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.backup-old-vault small {
+  color: var(--text-tertiary);
+  word-break: break-all;
+}
+
+.backup-old-vault .secondary-button {
+  flex: none;
+  width: auto;
+  margin: 0;
+}
+
+.backup-progress-bar {
+  height: 6px;
+  margin: 10px 0 14px;
+  border-radius: 3px;
+  background: var(--border-strong);
+  overflow: hidden;
+}
+
+.backup-progress-bar > span {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 3px;
+  background: var(--accent);
+  transition: width 0.15s ease;
+}
+
+/* A step without a byte count: a moving segment instead of a share. */
+.backup-progress-bar.indeterminate > span {
+  width: 30%;
+  animation: backup-indeterminate 1.2s ease-in-out infinite;
+}
+
+@keyframes backup-indeterminate {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(340%); }
+}
+
+/* A checkbox line inside a sheet form (the grid label rule would stack it). */
+.version-sheet form label.recovery-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.version-sheet form label.recovery-confirm input {
+  padding: 0;
+}
+
+#settings-overview .secondary-button + .secondary-button {
+  margin-top: 6px;
+}
