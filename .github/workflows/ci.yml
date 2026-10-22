@@ -60,6 +60,34 @@ jobs:
       - run: npm ci
       - run: scripts/test_all.sh --only frontend,sdk,tsc
 
+  ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+      - run: npm ci
+      - name: Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('@playwright/test/package.json').version")" >> "$GITHUB_OUTPUT"
+      # The browser download is cached per Playwright version; the system
+      # libraries it needs are installed every run (apt).
+      - uses: actions/cache@v4
+        id: browsers
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}
+      - name: Chromium (download on a cache miss)
+        if: steps.browsers.outputs.cache-hit != 'true'
+        run: npx playwright install chromium
+      - name: Chromium system libraries
+        run: npx playwright install-deps chromium
+      - name: Window tests (Tauri IPC mocked)
+        run: scripts/test_all.sh --only ui
+
   rust:
     runs-on: ubuntu-latest
     timeout-minutes: 30
