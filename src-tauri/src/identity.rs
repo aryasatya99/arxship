@@ -937,6 +937,17 @@ impl LocalStorageBackend {
         format!("vault-{}", Self::content_hash(root.to_string_lossy().as_bytes()))
     }
 
+    /// After a restore (backup.rs): forget this vault's Keychain session, so
+    /// the restored vault needs a fresh sign-in.
+    pub(super) fn clear_vault_keychain(&self) {
+        session_secret::clear(&self.keychain_account());
+    }
+
+    #[cfg(test)]
+    pub(super) fn vault_keychain_holds_a_session(&self) -> bool {
+        session_secret::load(&self.keychain_account()).is_some()
+    }
+
     fn user_by_username(&self, username: &str) -> Result<UserRecord, StorageError> {
         let Some(user_id) = self.username_index(username)? else {
             return Err(StorageError::not_found("Account does not exist"));

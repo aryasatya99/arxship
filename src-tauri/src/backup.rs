@@ -1,26 +1,38 @@
-//! Vault backup (V0.7 backup M1–M2): one age-encrypted (passphrase/scrypt)
-//! tar of the vault, `.arxbackup`, mode 0600. `age -d backup.arxbackup | tar x`
-//! opens it without ARXSHIP.
+//! Vault backup and restore (V0.7 backup M1–M4): one age-encrypted
+//! (passphrase/scrypt) tar of the vault, `.arxbackup`, mode 0600.
+//! `age -d backup.arxbackup | tar x` opens it without ARXSHIP.
 //!
-//! Snapshot: every vault file lock is taken (the same flocks writers use,
-//! with the same 2 s wait), the vault is cloned (APFS `clonefile`, else a
-//! plain copy) into a private staging folder, and the locks are released.
-//! Checks, hashing, tar, and encryption run on the clone, outside the locks.
-//! A vault with an unfinished merge journal or an in-flight agent action is
-//! refused: its recovery has not run yet.
+//! Backup: every vault file lock is taken (the same flocks writers use,
+//! with the same 2 s wait), the vault is cloned with APFS `clonefile` into a
+//! private folder beside it (same volume), and the locks are released. On
+//! macOS a vault that cannot be cloned is not backed up. Elsewhere (and in
+//! tests) a plain copy is taken under the locks instead. Checks, hashing,
+//! tar, and encryption run on the clone, outside the locks. A vault with an
+//! unfinished merge journal or an in-flight agent action is refused, and so
+//! is a link that points outside the vault.
 //!
 //! Left out, per device or rebuilt: sessions, attempts, revocation markers,
 //! lock files, the merge journal. Keychain entries are never read.
 //!
 //! The archive is `manifest.json` (format, app version, UTC time, embedding
-//! model, and every entry with size and SHA-256), then `vault/…`. Verify
-//! decrypts and checks every entry against the manifest without writing.
+//! model, and every entry with size and SHA-256), then `vault/…`. Only
+//! entries the manifest lists, of kind folder, file, or link, are accepted;
+//! every parent must be a folder listed before it, so nothing is ever
+//! written through a link.
+//!
+//! Restore: full verify, free-space check, unpack into a private folder
+//! beside the vault, compare it with the manifest again, then, under the
+//! vault locks and a journal, rename the vault to
+//! `<vault>.before-restore-<UTC>` (never deleted) and the unpacked folder to
+//! the vault, and forget this vault's Keychain session. Anything failing
+//! before the swap leaves the vault untouched. A restore cut off during the
+//! swap is finished or undone at the next `initialize`, from the journal.
 
 use super::{LocalStorageBackend, StorageError};
 use age::secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -48,7 +60,7 @@ const EXCLUDED: [&str; 6] = [
     "metadata/merge-journal",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ManifestEntry {
     Dir { path: String },
@@ -82,7 +94,7 @@ pub struct BackupSummary {
     pub lock_wait_us: u128,
     /// Holding every vault lock (writers wait this long at most).
     pub lock_held_us: u128,
-    /// "apfs_clone" or "copy".
+    /// "apfs_clone", or "copy" off macOS.
     pub snapshot: &'static str,
 }
 
@@ -94,6 +106,15 @@ pub struct VerifiedBackup {
     pub embedding_model: String,
     pub files: usize,
     pub bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreSummary {
+    pub files: usize,
+    pub bytes: u64,
+    /// The folder the old vault was renamed to, beside the vault; none when
+    /// there was no vault (a new Mac).
+    pub previous: Option<String>,
 }
 
 /// The backup password: the account password policy, and never a recovery key.
@@ -108,6 +129,14 @@ pub fn check_backup_password(password: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+fn snapshot_unavailable() -> StorageError {
+    StorageError::new(
+        "snapshot_unavailable",
+        "ARXSHIP could not take an instant APFS snapshot of the vault, so nothing was backed up. \
+         The vault must be on the Mac's APFS disk.",
+    )
+}
+
 impl LocalStorageBackend {
     /// Write an encrypted backup of this vault to `destination` (a new
     /// `.arxbackup` file outside the vault).
@@ -115,15 +144,20 @@ impl LocalStorageBackend {
         check_backup_password(password)?;
         let vault = self.vault_root()?;
         let destination = new_destination(destination, &vault)?;
-        let staging = Staging::new()?;
+        let place = Place::of(&vault)?;
+        let staging = Staging::create(&place, "backup")?;
+        if !same_volume(&vault, &staging.path) {
+            return Err(snapshot_unavailable());
+        }
+        let snapshot_root = staging.path.join(VAULT_PREFIX);
 
-        let (lock_wait_us, lock_held_us, snapshot) = self.snapshot_into(&vault, &staging.vault())?;
-        refuse_unfinished_recovery(&staging.vault())?;
+        let (lock_wait_us, lock_held_us, snapshot) = self.snapshot_into(&vault, &snapshot_root)?;
+        refuse_unfinished_recovery(&snapshot_root)?;
         for excluded in EXCLUDED {
-            remove_if_present(&staging.vault().join(excluded))?;
+            remove_if_present(&snapshot_root.join(excluded))?;
         }
 
-        let entries = manifest_entries(&staging.vault())?;
+        let entries = manifest_entries(&snapshot_root)?;
         let manifest = BackupManifest {
             format: BACKUP_FORMAT.to_string(),
             format_version: BACKUP_FORMAT_VERSION,
@@ -133,41 +167,172 @@ impl LocalStorageBackend {
             entries,
         };
         let (files, bytes) = totals(&manifest.entries);
-        if let Err(err) = write_archive(&destination, password, &staging.vault(), &manifest) {
+        if let Err(err) = write_archive(&destination, password, &snapshot_root, &manifest) {
             let _ = fs::remove_file(&destination);
             return Err(err);
         }
         Ok(BackupSummary { files, bytes, lock_wait_us, lock_held_us, snapshot })
     }
 
-    /// Hold every vault lock only for the clone (or copy) of the vault.
+    /// Hold every vault lock only for the clone (or, off macOS, the copy).
     fn snapshot_into(&self, vault: &Path, staging: &Path) -> Result<(u128, u128, &'static str), StorageError> {
-        let mut locks = Vec::with_capacity(VAULT_LOCKS.len());
         let waiting = Instant::now();
-        for name in VAULT_LOCKS {
-            locks.push(self.acquire_vault_lock(name)?);
-        }
+        let locks = self.vault_locks()?;
         let waited = waiting.elapsed().as_micros();
         let held = Instant::now();
-        let snapshot = if !force_copy() && clone_tree(vault, staging) {
-            "apfs_clone"
-        } else {
+        let snapshot = if plain_copy() {
             copy_tree(vault, staging)?;
             "copy"
+        } else if clone_tree(vault, staging) {
+            "apfs_clone"
+        } else {
+            return Err(snapshot_unavailable());
         };
         drop(locks);
         Ok((waited, held.elapsed().as_micros(), snapshot))
     }
+
+    fn vault_locks(&self) -> Result<Vec<super::VaultFileLock>, StorageError> {
+        VAULT_LOCKS.iter().map(|name| self.acquire_vault_lock(name)).collect()
+    }
+
+    /// Replace this vault with the backup's. The old vault is kept beside it
+    /// as `<vault>.before-restore-<UTC>`; the Keychain session is forgotten.
+    pub fn restore_backup(&self, archive: &Path, password: &str) -> Result<RestoreSummary, StorageError> {
+        let verified = read_archive(archive, password, None)?;
+        let place = Place::of(&self.vault_root)?;
+        if fs::symlink_metadata(place.journal()).is_ok() {
+            return Err(StorageError::new(
+                "recovery_required",
+                "An earlier restore was interrupted. Open ARXSHIP again to finish it, then restore.",
+            ));
+        }
+        check_free_space(&place.parent, verified.bytes)?;
+
+        let mut staging = Staging::create(&place, "restore")?;
+        read_archive(archive, password, Some(&staging.path))?;
+        // Every file was handed to the disk; one full sync makes them durable
+        // before the swap can make them the vault.
+        File::open(&staging.path)
+            .and_then(|folder| folder.sync_all())
+            .map_err(|_| StorageError::io("Failed to save the unpacked vault"))?;
+        crash_point(&mut staging, "after_extract")?;
+
+        let vault = place.vault();
+        let previous = match fs::symlink_metadata(&vault) {
+            Ok(_) => Some(place.previous_name()),
+            Err(_) => None,
+        };
+        let locks = match previous {
+            Some(_) => self.vault_locks()?,
+            None => Vec::new(),
+        };
+        let journal = RestoreJournal { staging: staging.name.clone(), previous: previous.clone() };
+        write_journal(&place, &journal)?;
+        crash_point(&mut staging, "after_journal")?;
+
+        let swap_failed = |_| StorageError::io("Failed to replace the vault");
+        if let Some(previous) = &previous {
+            if let Err(err) = fs::rename(&vault, place.parent.join(previous)) {
+                let _ = fs::remove_file(place.journal());
+                return Err(swap_failed(err));
+            }
+        }
+        crash_point(&mut staging, "between_renames")?;
+        if let Err(err) = fs::rename(&staging.path, &vault) {
+            // Put the old vault back; the journal goes only once it is back.
+            if let Some(previous) = &previous {
+                if fs::rename(place.parent.join(previous), &vault).is_ok() {
+                    let _ = fs::remove_file(place.journal());
+                }
+            }
+            return Err(swap_failed(err));
+        }
+        staging.keep();
+        sync_dir(&place.parent);
+        drop(locks);
+        crash_point(&mut staging, "after_swap")?;
+
+        self.clear_vault_keychain();
+        fs::remove_file(place.journal()).map_err(|_| StorageError::io("Failed to finish the restore"))?;
+        sync_dir(&place.parent);
+        Ok(RestoreSummary { files: verified.files, bytes: verified.bytes, previous })
+    }
+
+    /// At startup: finish or undo a restore cut off during the swap, so the
+    /// vault is always one whole vault, and remove unpacked or snapshot
+    /// folders left by a process that ended mid-way.
+    pub(super) fn recover_interrupted_restore(&self) -> Result<Option<&'static str>, StorageError> {
+        let Ok(place) = Place::of(&self.vault_root) else {
+            return Ok(None);
+        };
+        let mut outcome = None;
+        if fs::symlink_metadata(place.journal()).is_ok() {
+            let unreadable = || StorageError::new(
+                "restore_recovery_failed",
+                "A restore was interrupted and its record cannot be read. Nothing was changed.",
+            );
+            let journal: RestoreJournal = fs::read(place.journal())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(unreadable)?;
+            if !place.is_staging_name(&journal.staging, "restore")
+                || journal.previous.as_deref().is_some_and(|name| !place.is_previous_name(name))
+            {
+                return Err(unreadable());
+            }
+            let vault = place.vault();
+            let staging = place.parent.join(&journal.staging);
+            let previous = journal.previous.as_ref().map(|name| place.parent.join(name));
+            let exists = |path: &Path| fs::symlink_metadata(path).is_ok();
+            let failed = |_| StorageError::new("restore_recovery_failed", "Could not finish an interrupted restore.");
+            outcome = Some(match (exists(&vault), exists(&staging)) {
+                // Cut off before the first rename: the vault is the old one.
+                (true, true) => {
+                    fs::remove_dir_all(&staging).map_err(failed)?;
+                    "rolled_back"
+                }
+                // Between the renames: the unpacked vault was complete and checked.
+                (false, true) => {
+                    fs::rename(&staging, &vault).map_err(failed)?;
+                    "completed"
+                }
+                (true, false) => "completed",
+                (false, false) => match previous.filter(|previous| exists(previous)) {
+                    Some(previous) => {
+                        fs::rename(previous, &vault).map_err(failed)?;
+                        "rolled_back"
+                    }
+                    None => return Err(unreadable()),
+                },
+            });
+            sync_dir(&place.parent);
+            if outcome == Some("completed") {
+                self.clear_vault_keychain();
+            }
+            fs::remove_file(place.journal()).map_err(failed)?;
+            sync_dir(&place.parent);
+        }
+        for entry in fs::read_dir(&place.parent).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let leftover = place.is_staging_name(name, "restore") || place.is_staging_name(name, "backup");
+            if leftover && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        Ok(outcome)
+    }
 }
 
 /// Check an archive: password, every chunk's authentication, the manifest,
-/// and every entry's size and hash. Nothing is written.
+/// and every entry's kind, size, and hash. Nothing is written.
 pub fn verify_backup(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
     read_archive(path, password, None)
 }
 
 fn corrupt() -> StorageError {
-    StorageError::new("backup_corrupt", "The backup is damaged or incomplete.")
+    StorageError::new("backup_corrupt", "The backup is damaged, incomplete, or not safe to open.")
 }
 
 fn new_destination(destination: &Path, vault: &Path) -> Result<PathBuf, StorageError> {
@@ -187,47 +352,191 @@ fn new_destination(destination: &Path, vault: &Path) -> Result<PathBuf, StorageE
     Ok(destination)
 }
 
-/// A private (0700) temporary folder, removed when dropped.
-struct Staging(PathBuf);
+/// Where a vault lives: its folder's parent and its name. Snapshot, unpack,
+/// journal, and old-vault folders sit beside it, on the same volume.
+struct Place {
+    parent: PathBuf,
+    name: String,
+}
 
-impl Staging {
-    fn new() -> Result<Self, StorageError> {
-        let unique = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let root = std::env::temp_dir().join(format!("arxship-backup-{}-{unique}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&root).map_err(|_| StorageError::io("Failed to prepare the backup"))?;
-        Ok(Self(root))
+impl Place {
+    fn of(vault: &Path) -> Result<Self, StorageError> {
+        let invalid = || StorageError::invalid_path("The vault location is invalid");
+        let name = vault.file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?.to_string();
+        let parent = vault.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(invalid)?;
+        let parent = fs::canonicalize(parent).map_err(|_| StorageError::not_found("The vault's folder does not exist"))?;
+        Ok(Self { parent, name })
     }
 
     fn vault(&self) -> PathBuf {
-        self.0.join(VAULT_PREFIX)
+        self.parent.join(&self.name)
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.parent.join(format!(".{}.restore-journal.json", self.name))
+    }
+
+    fn is_staging_name(&self, name: &str, kind: &str) -> bool {
+        let prefix = format!(".{}.{kind}-", self.name);
+        name.starts_with(&prefix) && name != format!(".{}.restore-journal.json", self.name) && !name.contains('/')
+    }
+
+    fn is_previous_name(&self, name: &str) -> bool {
+        name.starts_with(&format!("{}.before-restore-", self.name)) && !name.contains('/')
+    }
+
+    fn previous_name(&self) -> String {
+        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let base = format!("{}.before-restore-{stamp}", self.name);
+        let mut name = base.clone();
+        let mut n = 1;
+        while fs::symlink_metadata(self.parent.join(&name)).is_ok() {
+            n += 1;
+            name = format!("{base}-{n}");
+        }
+        name
+    }
+}
+
+/// A private (0700) folder beside the vault, removed when dropped unless kept.
+struct Staging {
+    path: PathBuf,
+    name: String,
+    keep: bool,
+}
+
+impl Staging {
+    fn create(place: &Place, kind: &str) -> Result<Self, StorageError> {
+        let unique = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!(".{}.{kind}-{}-{unique}", place.name, std::process::id());
+        let path = place.parent.join(&name);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path).map_err(|_| StorageError::io("Failed to prepare a private working folder"))?;
+        Ok(Self { path, name, keep: false })
+    }
+
+    fn keep(&mut self) {
+        self.keep = true;
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
-/// APFS clone of the whole tree in one call. False when unavailable
-/// (another file system or volume), so the caller copies instead.
+#[derive(Debug, Serialize, Deserialize)]
+struct RestoreJournal {
+    /// Names only, beside the vault.
+    staging: String,
+    previous: Option<String>,
+}
+
+fn write_journal(place: &Place, journal: &RestoreJournal) -> Result<(), StorageError> {
+    let failed = |_| StorageError::io("Failed to record the restore");
+    let temporary = place.parent.join(format!(".{}.restore-journal.tmp", place.name));
+    let bytes = serde_json::to_vec(journal).map_err(|_| StorageError::io("Failed to record the restore"))?;
+    let mut file = File::create(&temporary).map_err(failed)?;
+    file.write_all(&bytes).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    fs::rename(&temporary, place.journal()).map_err(failed)?;
+    sync_dir(&place.parent);
+    Ok(())
+}
+
+/// Hand a file's bytes to the disk. On macOS `sync_all` is F_FULLFSYNC,
+/// which flushes the drive's whole cache each time; a plain fsync per file,
+/// then one F_FULLFSYNC (`sync_all` on the folder) is as durable and far
+/// faster for thousands of files.
+fn hand_to_disk(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    file.sync_all()
+}
+
+fn sync_dir(dir: &Path) {
+    if let Ok(dir) = File::open(dir) {
+        let _ = dir.sync_all();
+    }
+}
+
+#[cfg(unix)]
+fn same_volume(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_volume(_a: &Path, _b: &Path) -> bool {
+    true
+}
+
+fn check_free_space(dir: &Path, bytes: u64) -> Result<(), StorageError> {
+    let needed = bytes + bytes / 10;
+    let free = free_bytes(dir)?;
+    if free < needed {
+        return Err(StorageError::new(
+            "insufficient_space",
+            format!(
+                "Not enough free space to restore: {} MB needed, {} MB free.",
+                needed.div_ceil(1_000_000),
+                free / 1_000_000
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn free_bytes(dir: &Path) -> Result<u64, StorageError> {
+    #[cfg(test)]
+    if let Some(free) = test_hooks::FREE_BYTES.with(|free| free.get()) {
+        return Ok(free);
+    }
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|_| StorageError::invalid_path("Invalid path"))?;
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } != 0 {
+        return Err(StorageError::io("Could not read the free space"));
+    }
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_bytes(_dir: &Path) -> Result<u64, StorageError> {
+    Ok(u64::MAX)
+}
+
+/// APFS clone of the whole tree in one call; false when unavailable.
 #[cfg(target_os = "macos")]
 fn clone_tree(source: &Path, destination: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let (Ok(source), Ok(destination)) = (
+    // <sys/clonefile.h>; not exported by the libc crate.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let (Ok(source), Ok(destination_c)) = (
         std::ffi::CString::new(source.as_os_str().as_bytes()),
         std::ffi::CString::new(destination.as_os_str().as_bytes()),
     ) else {
         return false;
     };
-    // <sys/clonefile.h>; not exported by the libc crate.
-    const CLONE_NOFOLLOW: u32 = 0x0001;
-    let cloned = unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW) } == 0;
+    let cloned = unsafe { libc::clonefile(source.as_ptr(), destination_c.as_ptr(), CLONE_NOFOLLOW) } == 0;
     if !cloned {
-        let _ = fs::remove_dir_all(Path::new(std::ffi::OsStr::from_bytes(destination.as_bytes())));
+        let _ = fs::remove_dir_all(destination);
     }
     cloned
 }
@@ -237,20 +546,14 @@ fn clone_tree(_source: &Path, _destination: &Path) -> bool {
     false
 }
 
-// Tests run the plain-copy path on macOS too (it is the only path on Linux).
-#[cfg(test)]
-thread_local! {
-    static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn force_copy() -> bool {
-    FORCE_COPY.with(|force| force.get())
-}
-
-#[cfg(not(test))]
-fn force_copy() -> bool {
-    false
+/// The plain copy is the snapshot off macOS (no APFS), and in tests that
+/// exercise it on macOS too. On macOS a failed clone is a refusal instead.
+fn plain_copy() -> bool {
+    #[cfg(test)]
+    if test_hooks::FORCE_COPY.with(|force| force.get()) {
+        return true;
+    }
+    cfg!(not(target_os = "macos"))
 }
 
 /// Plain copy: folders, regular files, and symlinks (as links, never
@@ -339,6 +642,12 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ManifestEntry>) -> Result<(), Sto
         if kind.is_symlink() {
             let target = fs::read_link(&path).map_err(failed)?;
             let target = target.to_str().ok_or_else(|| StorageError::io("A link target is not valid UTF-8"))?;
+            if !link_stays_inside(&relative, target) {
+                return Err(StorageError::new(
+                    "link_outside_vault",
+                    format!("The link {relative} points outside the vault, so nothing was backed up. Remove or replace it, then back up again."),
+                ));
+            }
             out.push(ManifestEntry::Symlink { path: relative, target: target.to_string() });
         } else if kind.is_dir() {
             out.push(ManifestEntry::Dir { path: relative });
@@ -349,6 +658,44 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ManifestEntry>) -> Result<(), Sto
         }
     }
     Ok(())
+}
+
+/// A relative target that, resolved from the link's folder without touching
+/// the disk, stays inside the vault.
+fn link_stays_inside(link: &str, target: &str) -> bool {
+    let target = Path::new(target);
+    if target.as_os_str().is_empty() || target.is_absolute() {
+        return false;
+    }
+    let mut depth: Vec<&std::ffi::OsStr> = Path::new(link)
+        .parent()
+        .map(|parent| parent.iter().collect())
+        .unwrap_or_default();
+    for part in target.components() {
+        match part {
+            Component::Normal(part) => depth.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth.pop().is_none() {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// A vault-relative path: `/`-separated, non-empty normal parts only.
+fn valid_entry_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.contains('\0')
+        && !path.contains('\\')
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map(|(parent, _)| parent).unwrap_or("")
 }
 
 fn hash_reader(mut reader: impl Read) -> io::Result<(u64, String)> {
@@ -447,9 +794,31 @@ fn write_archive(destination: &Path, password: &str, snapshot: &Path, manifest: 
     Ok(())
 }
 
-/// Decrypt and check an archive. With `extract_to` (an empty folder), the
-/// vault entries are also written there, for tests and, later, restore.
-fn read_archive(path: &Path, password: &str, extract_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
+/// The manifest's entries by path, if every path is valid, unique, and under
+/// a folder listed before it, and every link stays inside the vault.
+fn checked_manifest(manifest: &BackupManifest) -> Result<BTreeMap<&str, &ManifestEntry>, StorageError> {
+    let mut entries = BTreeMap::new();
+    let mut folders = BTreeSet::from([""]);
+    for entry in &manifest.entries {
+        let path = entry.path();
+        if !valid_entry_path(path) || !folders.contains(parent_of(path)) || entries.insert(path, entry).is_some() {
+            return Err(corrupt());
+        }
+        match entry {
+            ManifestEntry::Dir { .. } => {
+                folders.insert(path);
+            }
+            ManifestEntry::Symlink { target, .. } if !link_stays_inside(path, target) => return Err(corrupt()),
+            _ => {}
+        }
+    }
+    Ok(entries)
+}
+
+/// Decrypt and check an archive. With `unpack_to` (an empty private folder),
+/// the vault entries are also written there, never through a link, and the
+/// result is compared with the manifest once more.
+fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
     let file = File::open(path).map_err(|_| StorageError::not_found("The backup file does not exist"))?;
     let decryptor = age::Decryptor::new(BufReader::new(file)).map_err(|err| match err {
         age::DecryptError::Io(_) | age::DecryptError::InvalidHeader | age::DecryptError::UnknownFormat => {
@@ -498,40 +867,41 @@ fn read_archive(path: &Path, password: &str, extract_to: Option<&Path>) -> Resul
         serde_json::from_value(header).map_err(|_| corrupt())?
     };
 
-    let mut expected: BTreeMap<&str, &ManifestEntry> = BTreeMap::new();
-    for entry in &manifest.entries {
-        if safe_relative(entry.path()).is_none() || expected.insert(entry.path(), entry).is_some() {
-            return Err(corrupt());
-        }
-    }
+    let mut expected = checked_manifest(&manifest)?;
+    // Folders this archive has produced so far: an entry needs its parent here.
+    let mut folders: BTreeSet<String> = BTreeSet::from([String::new()]);
+    let unpack_failed = |_| StorageError::io("Failed to unpack the backup");
 
     for entry in entries {
         let mut entry = entry.map_err(|_| corrupt())?;
         let name = String::from_utf8(entry.path_bytes().into_owned()).map_err(|_| corrupt())?;
-        let relative = name.strip_prefix(&format!("{VAULT_PREFIX}/")).ok_or_else(corrupt)?;
-        let wanted = expected.remove(relative).ok_or_else(corrupt)?;
-        let destination = match extract_to {
-            Some(root) => Some(root.join(safe_relative(relative).ok_or_else(corrupt)?)),
-            None => None,
-        };
+        let relative = name.strip_prefix(&format!("{VAULT_PREFIX}/")).ok_or_else(corrupt)?.to_string();
+        let wanted = expected.remove(relative.as_str()).ok_or_else(corrupt)?;
+        if !folders.contains(parent_of(&relative)) {
+            return Err(corrupt());
+        }
+        let destination = unpack_to.map(|root| root.join(&relative));
         match (wanted, entry.header().entry_type()) {
             (ManifestEntry::Dir { .. }, tar::EntryType::Directory) => {
-                if let Some(destination) = destination {
-                    fs::create_dir_all(destination).map_err(|_| StorageError::io("Failed to unpack the backup"))?;
+                if let Some(destination) = &destination {
+                    fs::create_dir(destination).map_err(unpack_failed)?;
                 }
+                folders.insert(relative);
             }
             (ManifestEntry::File { size, sha256, .. }, tar::EntryType::Regular) => {
                 if entry.size() != *size {
                     return Err(corrupt());
                 }
-                let (read, hash) = match destination {
+                let (read, hash) = match &destination {
                     Some(destination) => {
-                        let out = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .open(&destination)
-                            .map_err(|_| StorageError::io("Failed to unpack the backup"))?;
-                        hash_reader(Tee { inner: &mut entry, out })
+                        let out = OpenOptions::new().write(true).create_new(true).open(destination).map_err(unpack_failed)?;
+                        let mut tee = Tee { inner: &mut entry, out, write_failed: false };
+                        let result = hash_reader(&mut tee);
+                        if tee.write_failed {
+                            return Err(StorageError::io("Failed to unpack the backup: the disk may be full"));
+                        }
+                        hand_to_disk(&tee.out).map_err(unpack_failed)?;
+                        result
                     }
                     None => hash_reader(&mut entry),
                 }
@@ -546,10 +916,11 @@ fn read_archive(path: &Path, password: &str, extract_to: Option<&Path>) -> Resul
                     return Err(corrupt());
                 }
                 #[cfg(unix)]
-                if let Some(destination) = destination {
-                    std::os::unix::fs::symlink(target, destination).map_err(|_| StorageError::io("Failed to unpack the backup"))?;
+                if let Some(destination) = &destination {
+                    std::os::unix::fs::symlink(target, destination).map_err(unpack_failed)?;
                 }
             }
+            // Hard links, devices, FIFOs, and a kind the manifest does not name.
             _ => return Err(corrupt()),
         }
     }
@@ -558,6 +929,15 @@ fn read_archive(path: &Path, password: &str, extract_to: Option<&Path>) -> Resul
     }
     // Read to the end so age checks the final chunk (a cut-off archive fails here).
     io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(|_| corrupt())?;
+
+    // Before anything uses the unpacked tree: it is exactly the manifest.
+    if let Some(root) = unpack_to {
+        let unpacked: BTreeSet<ManifestEntry> = manifest_entries(root).map_err(|_| corrupt())?.into_iter().collect();
+        let listed: BTreeSet<ManifestEntry> = manifest.entries.iter().cloned().collect();
+        if unpacked != listed {
+            return Err(corrupt());
+        }
+    }
 
     let (files, bytes) = totals(&manifest.entries);
     Ok(VerifiedBackup {
@@ -570,24 +950,65 @@ fn read_archive(path: &Path, password: &str, extract_to: Option<&Path>) -> Resul
     })
 }
 
-/// A vault-relative path with only normal components.
-fn safe_relative(path: &str) -> Option<PathBuf> {
-    let path = Path::new(path);
-    let normal = !path.as_os_str().is_empty() && path.components().all(|part| matches!(part, Component::Normal(_)));
-    normal.then(|| path.to_path_buf())
-}
-
 /// Read through, writing every byte to `out` as well.
 struct Tee<R, W> {
     inner: R,
     out: W,
+    write_failed: bool,
 }
 
 impl<R: Read, W: Write> Read for Tee<R, W> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buffer)?;
-        self.out.write_all(&buffer[..read])?;
+        #[allow(unused_mut)]
+        let mut written = self.out.write_all(&buffer[..read]);
+        #[cfg(test)]
+        if written.is_ok() {
+            written = test_hooks::spend_write_budget(read);
+        }
+        if let Err(err) = written {
+            self.write_failed = true;
+            return Err(err);
+        }
         Ok(read)
+    }
+}
+
+/// A simulated crash: the process ends here, so nothing is cleaned up.
+fn crash_point(staging: &mut Staging, point: &'static str) -> Result<(), StorageError> {
+    #[cfg(test)]
+    if test_hooks::CRASH_AT.with(|crash| crash.get()) == Some(point) {
+        staging.keep();
+        return Err(StorageError::new("simulated_crash", point));
+    }
+    let _ = (staging, point);
+    Ok(())
+}
+
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Take the plain-copy snapshot on macOS too.
+        pub static FORCE_COPY: Cell<bool> = const { Cell::new(false) };
+        /// Report this much free space instead of asking the disk.
+        pub static FREE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Unpack fails, as on a full disk, after this many bytes.
+        pub static WRITE_BUDGET: Cell<Option<u64>> = const { Cell::new(None) };
+        /// End the restore here, as a crash would.
+        pub static CRASH_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub fn spend_write_budget(bytes: usize) -> std::io::Result<()> {
+        WRITE_BUDGET.with(|budget| match budget.get() {
+            Some(left) if left < bytes as u64 => Err(std::io::Error::other("No space left on device (simulated)")),
+            Some(left) => {
+                budget.set(Some(left - bytes as u64));
+                Ok(())
+            }
+            None => Ok(()),
+        })
     }
 }
 

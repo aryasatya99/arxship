@@ -28,6 +28,7 @@ struct Fixture {
     out: PathBuf,
     backend: Arc<LocalStorageBackend>,
     recovery_key: String,
+    session: String,
 }
 
 impl Fixture {
@@ -51,10 +52,10 @@ impl Fixture {
         #[cfg(unix)]
         std::os::unix::fs::symlink("a.txt", root.join("documents/Projects/link-to-a")).unwrap();
         let account = backend.register_account("backup-tester", ACCOUNT_PASSWORD).unwrap();
-        backend.login("backup-tester", ACCOUNT_PASSWORD).unwrap();
+        let session = backend.login("backup-tester", ACCOUNT_PASSWORD).unwrap().session_id;
         assert!(backend.login("backup-tester", "wrong-Password-1234-x").is_err());
         let _ = fs::remove_dir_all(&sources);
-        Self { root, out, backend, recovery_key: account.recovery_key }
+        Self { root, out, backend, recovery_key: account.recovery_key, session }
     }
 
     fn archive(&self, name: &str) -> PathBuf {
@@ -66,6 +67,7 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
         let _ = fs::remove_dir_all(&self.out);
+        remove_siblings(&self.root);
     }
 }
 
@@ -126,7 +128,7 @@ fn round_trips_byte_identical() {
     let archive = fx.archive("full");
     let summary = fx.backend.create_backup(&archive, PASSWORD).unwrap();
     assert!(summary.files >= 5, "{summary:?}");
-    let cloned = cfg!(target_os = "macos") && !force_copy();
+    let cloned = !plain_copy();
     assert_eq!(summary.snapshot, if cloned { "apfs_clone" } else { "copy" });
 
     let verified = verify_backup(&archive, PASSWORD).unwrap();
@@ -172,10 +174,10 @@ fn sessions_attempts_and_locks_stay_out() {
 /// plain copy, the only snapshot on Linux.
 fn both_snapshots(body: impl Fn()) {
     for copy in [false, true] {
-        FORCE_COPY.with(|force| force.set(copy));
+        test_hooks::FORCE_COPY.with(|force| force.set(copy));
         body();
     }
-    FORCE_COPY.with(|force| force.set(false));
+    test_hooks::FORCE_COPY.with(|force| force.set(false));
 }
 
 #[test]
@@ -388,4 +390,366 @@ fn lock_time_on_a_larger_vault() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&out);
     let _ = fs::remove_dir_all(copy_target.parent().unwrap());
+}
+
+// ---------------------------------------------------------------- restore (M4)
+
+/// Remove the old-vault, unpack, and journal entries left beside `vault`.
+fn remove_siblings(vault: &Path) {
+    let (Some(parent), Some(name)) = (vault.parent(), vault.file_name().and_then(|name| name.to_str())) else {
+        return;
+    };
+    for entry in fs::read_dir(parent).into_iter().flatten().flatten() {
+        let entry_name = entry.file_name().to_string_lossy().to_string();
+        if entry_name.starts_with(&format!("{name}.")) || entry_name.starts_with(&format!(".{name}.")) {
+            let _ = fs::remove_dir_all(entry.path());
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// What sits beside `vault`: old vaults, unpack folders, journals.
+fn siblings(vault: &Path) -> Vec<String> {
+    let name = vault.file_name().unwrap().to_str().unwrap();
+    let mut found: Vec<String> = fs::read_dir(vault.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .filter(|entry| entry.starts_with(&format!("{name}.")) || entry.starts_with(&format!(".{name}.")))
+        .collect();
+    found.sort();
+    found
+}
+
+fn previous_vault(vault: &Path) -> PathBuf {
+    let previous: Vec<_> = siblings(vault).into_iter().filter(|name| name.contains(".before-restore-")).collect();
+    assert_eq!(previous.len(), 1, "{previous:?}");
+    vault.parent().unwrap().join(&previous[0])
+}
+
+/// A backed-up fixture whose vault then moves on: a new file and account.
+struct Restorable {
+    fx: Fixture,
+    archive: PathBuf,
+    at_backup: BTreeMap<String, Node>,
+    after_backup: BTreeMap<String, Node>,
+}
+
+fn restorable() -> Restorable {
+    let fx = Fixture::new();
+    let archive = fx.archive("restore");
+    fx.backend.create_backup(&archive, PASSWORD).unwrap();
+    let at_backup = tree(&fx.root);
+    fs::write(fx.root.join("documents/Projects/after-backup.txt"), b"only in the old vault").unwrap();
+    fx.backend.register_account("later-user", ACCOUNT_PASSWORD).unwrap();
+    let after_backup = tree(&fx.root);
+    assert_ne!(at_backup, after_backup);
+    Restorable { fx, archive, at_backup, after_backup }
+}
+
+#[test]
+fn a_restore_replaces_the_vault_byte_identical_and_keeps_the_old_one() {
+    let r = restorable();
+    assert!(r.fx.backend.vault_keychain_holds_a_session());
+    let summary = r.fx.backend.restore_backup(&r.archive, PASSWORD).unwrap();
+    assert!(summary.previous.is_some());
+    assert_eq!(tree(&r.fx.root), r.at_backup, "the restored vault differs from the backup");
+    assert_eq!(tree(&previous_vault(&r.fx.root)), r.after_backup, "the old vault was changed");
+    assert!(!r.fx.backend.vault_keychain_holds_a_session(), "the Keychain session survived the restore");
+    assert!(siblings(&r.fx.root).iter().all(|name| name.contains(".before-restore-")), "{:?}", siblings(&r.fx.root));
+}
+
+#[test]
+fn after_a_restore_old_sessions_end_and_the_backups_accounts_sign_in() {
+    let r = restorable();
+    assert!(r.fx.backend.principal_for_session(&r.fx.session).is_ok());
+    r.fx.backend.restore_backup(&r.archive, PASSWORD).unwrap();
+    r.fx.backend.initialize().unwrap();
+    assert!(r.fx.backend.principal_for_session(&r.fx.session).is_err(), "an old session still works");
+    let session = r.fx.backend.login("backup-tester", ACCOUNT_PASSWORD).unwrap();
+    assert!(r.fx.backend.principal_for_session(&session.session_id).is_ok());
+    assert!(r.fx.backend.login("later-user", ACCOUNT_PASSWORD).is_err(), "an account made after the backup came back");
+}
+
+#[test]
+fn a_restore_on_a_new_mac_creates_the_vault() {
+    let r = restorable();
+    let home = scratch("new-mac");
+    let fresh = Arc::new(LocalStorageBackend::with_root(home.join("ARXSHIP-Vault")));
+    let summary = fresh.restore_backup(&r.archive, PASSWORD).unwrap();
+    assert_eq!(summary.previous, None);
+    fresh.initialize().unwrap();
+    assert_eq!(tree(&home.join("ARXSHIP-Vault")), r.at_backup);
+    assert!(fresh.login("backup-tester", ACCOUNT_PASSWORD).is_ok());
+    let left: Vec<_> = fs::read_dir(&home).unwrap().flatten().map(|entry| entry.file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("ARXSHIP-Vault")], "only the vault, nothing left beside it");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_crash_at_any_point_leaves_one_whole_vault_after_startup() {
+    for (point, restored) in [("after_extract", false), ("after_journal", false), ("between_renames", true), ("after_swap", true)] {
+        let r = restorable();
+        test_hooks::CRASH_AT.with(|crash| crash.set(Some(point)));
+        let crashed = r.fx.backend.restore_backup(&r.archive, PASSWORD);
+        test_hooks::CRASH_AT.with(|crash| crash.set(None));
+        assert_eq!(code(crashed), "simulated_crash", "{point}");
+
+        // Next start of the app.
+        r.fx.backend.initialize().unwrap();
+        let now = tree(&r.fx.root);
+        if restored {
+            assert_eq!(now, r.at_backup, "{point}: the restore was not finished");
+            assert_eq!(tree(&previous_vault(&r.fx.root)), r.after_backup, "{point}: the old vault was changed");
+            assert!(!r.fx.backend.vault_keychain_holds_a_session(), "{point}: the Keychain session survived");
+        } else {
+            assert_eq!(now, r.after_backup, "{point}: the old vault was not kept as it was");
+            assert!(siblings(&r.fx.root).is_empty(), "{point}: {:?}", siblings(&r.fx.root));
+        }
+        assert!(
+            siblings(&r.fx.root).iter().all(|name| name.contains(".before-restore-")),
+            "{point}: unpack folder or journal left: {:?}",
+            siblings(&r.fx.root)
+        );
+        assert!(r.fx.backend.login("backup-tester", ACCOUNT_PASSWORD).is_ok(), "{point}");
+    }
+}
+
+#[test]
+fn a_new_mac_crash_mid_restore_finishes_at_startup() {
+    let r = restorable();
+    for point in ["after_journal", "after_swap"] {
+        let home = scratch("new-mac-crash");
+        let fresh = LocalStorageBackend::with_root(home.join("ARXSHIP-Vault"));
+        test_hooks::CRASH_AT.with(|crash| crash.set(Some(point)));
+        assert_eq!(code(fresh.restore_backup(&r.archive, PASSWORD)), "simulated_crash");
+        test_hooks::CRASH_AT.with(|crash| crash.set(None));
+        fresh.initialize().unwrap();
+        assert_eq!(tree(&home.join("ARXSHIP-Vault")), r.at_backup, "{point}");
+        assert_eq!(fs::read_dir(&home).unwrap().count(), 1, "{point}: something left beside the vault");
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
+#[test]
+fn not_enough_space_or_a_full_disk_leaves_the_vault_untouched() {
+    let r = restorable();
+    test_hooks::FREE_BYTES.with(|free| free.set(Some(1_000)));
+    assert_eq!(code(r.fx.backend.restore_backup(&r.archive, PASSWORD)), "insufficient_space");
+    test_hooks::FREE_BYTES.with(|free| free.set(None));
+    assert_eq!(tree(&r.fx.root), r.after_backup);
+    assert!(siblings(&r.fx.root).is_empty(), "{:?}", siblings(&r.fx.root));
+
+    test_hooks::WRITE_BUDGET.with(|budget| budget.set(Some(50_000)));
+    let full = r.fx.backend.restore_backup(&r.archive, PASSWORD);
+    test_hooks::WRITE_BUDGET.with(|budget| budget.set(None));
+    let err = full.expect_err("a full disk must stop the restore");
+    assert_eq!(err.code, "io_error", "{}", err.message);
+    assert!(err.message.contains("disk may be full"), "{}", err.message);
+    assert_eq!(tree(&r.fx.root), r.after_backup);
+    assert!(siblings(&r.fx.root).is_empty(), "{:?}", siblings(&r.fx.root));
+}
+
+// ------------------------------------------------- hostile archives, by hand
+
+fn sha(bytes: &[u8]) -> String {
+    hash_reader(bytes).unwrap().1
+}
+
+/// One raw tar entry, written without the tar crate's path checks.
+struct Raw {
+    name: String,
+    kind: tar::EntryType,
+    data: Vec<u8>,
+    link: Option<String>,
+}
+
+fn raw(name: &str, kind: tar::EntryType, data: &[u8], link: Option<&str>) -> Raw {
+    Raw { name: name.to_string(), kind, data: data.to_vec(), link: link.map(str::to_string) }
+}
+
+fn craft(path: &Path, entries: Vec<ManifestEntry>, raws: Vec<Raw>) {
+    let manifest = BackupManifest {
+        format: BACKUP_FORMAT.to_string(),
+        format_version: BACKUP_FORMAT_VERSION,
+        app_version: "test".to_string(),
+        created_utc: "2026-10-22T00:00:00Z".to_string(),
+        embedding_model: EMBEDDING_MODEL.to_string(),
+        entries,
+    };
+    let mut builder = tar::Builder::new(Vec::new());
+    let json = serde_json::to_vec(&manifest).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(json.len() as u64);
+    header.set_mode(0o600);
+    builder.append_data(&mut header, MANIFEST_NAME, json.as_slice()).unwrap();
+    for entry in raws {
+        let mut header = tar::Header::new_old();
+        {
+            let old = header.as_old_mut();
+            old.name[..entry.name.len()].copy_from_slice(entry.name.as_bytes());
+            if let Some(link) = &entry.link {
+                old.linkname[..link.len()].copy_from_slice(link.as_bytes());
+            }
+        }
+        header.set_entry_type(entry.kind);
+        header.set_size(entry.data.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder.append(&header, entry.data.as_slice()).unwrap();
+    }
+    let tar_bytes = builder.into_inner().unwrap();
+    let recipient = recipient(PASSWORD);
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient)).unwrap();
+    let mut out = encryptor.wrap_output(File::create(path).unwrap()).unwrap();
+    out.write_all(&tar_bytes).unwrap();
+    out.finish().unwrap();
+}
+
+#[test]
+fn hostile_archives_fail_closed_and_write_nothing_outside() {
+    use tar::EntryType::{Block, Char, Directory, Fifo, Link, Regular, Symlink};
+    let r = restorable();
+    let evil = format!("evil-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let good = b"good file";
+    let docs = || ManifestEntry::Dir { path: "documents".into() };
+    let a = || ManifestEntry::File { path: "documents/a.txt".into(), size: good.len() as u64, sha256: sha(good) };
+    let file = |path: &str| ManifestEntry::File { path: path.into(), size: good.len() as u64, sha256: sha(good) };
+    let base = || vec![raw("vault/documents", Directory, b"", None), raw("vault/documents/a.txt", Regular, good, None)];
+    let with = |extra: Vec<Raw>| {
+        let mut all = base();
+        all.extend(extra);
+        all
+    };
+
+    let cases: Vec<(&str, Vec<ManifestEntry>, Vec<Raw>)> = vec![
+        ("traversal listed", vec![docs(), a(), file(&format!("../{evil}"))], with(vec![raw(&format!("vault/../{evil}"), Regular, good, None)])),
+        ("traversal unlisted", vec![docs(), a()], with(vec![raw(&format!("vault/../{evil}"), Regular, good, None)])),
+        ("absolute path", vec![docs(), a()], with(vec![raw(&format!("/tmp/{evil}"), Regular, good, None)])),
+        ("empty and dot parts", vec![docs(), a(), file("documents//b.txt"), file("documents/./c.txt")], base()),
+        ("link outside", vec![docs(), a(), ManifestEntry::Symlink { path: "documents/out".into(), target: "../../..".into() }],
+            with(vec![raw("vault/documents/out", Symlink, b"", Some("../../.."))])),
+        ("absolute link", vec![docs(), a(), ManifestEntry::Symlink { path: "documents/etc".into(), target: "/etc".into() }],
+            with(vec![raw("vault/documents/etc", Symlink, b"", Some("/etc"))])),
+        ("write through a link", vec![docs(), a(), ManifestEntry::Symlink { path: "documents/l".into(), target: ".".into() }, file("documents/l/x")],
+            with(vec![raw("vault/documents/l", Symlink, b"", Some(".")), raw("vault/documents/l/x", Regular, good, None)])),
+        ("hard link", vec![docs(), a(), file("documents/h")], with(vec![raw("vault/documents/h", Link, b"", Some("vault/documents/a.txt"))])),
+        ("character device", vec![docs(), a(), file("documents/dev")], with(vec![raw("vault/documents/dev", Char, b"", None)])),
+        ("block device", vec![docs(), a(), file("documents/blk")], with(vec![raw("vault/documents/blk", Block, b"", None)])),
+        ("fifo", vec![docs(), a(), file("documents/fifo")], with(vec![raw("vault/documents/fifo", Fifo, b"", None)])),
+        ("entry outside the manifest", vec![docs(), a()], with(vec![raw("vault/documents/extra.txt", Regular, good, None)])),
+        ("duplicate entry", vec![docs(), a()], with(vec![raw("vault/documents/a.txt", Regular, good, None)])),
+        ("sha256 mismatch", vec![docs(), ManifestEntry::File { path: "documents/a.txt".into(), size: good.len() as u64, sha256: sha(b"other") }], base()),
+        ("missing entry", vec![docs(), a(), file("documents/b.txt")], base()),
+        ("child before its folder", vec![docs(), a()], vec![raw("vault/documents/a.txt", Regular, good, None), raw("vault/documents", Directory, b"", None)]),
+    ];
+
+    let parent = r.fx.root.parent().unwrap().to_path_buf();
+    for (name, manifest, raws) in cases {
+        let archive = r.fx.out.join(format!("{}.arxbackup", name.replace(' ', "-")));
+        craft(&archive, manifest, raws);
+        assert_eq!(code(verify_backup(&archive, PASSWORD)), "backup_corrupt", "{name}: verify");
+        assert_eq!(code(r.fx.backend.restore_backup(&archive, PASSWORD)), "backup_corrupt", "{name}: restore");
+        assert_eq!(tree(&r.fx.root), r.after_backup, "{name}: the vault changed");
+        assert!(siblings(&r.fx.root).is_empty(), "{name}: {:?}", siblings(&r.fx.root));
+
+        // The unpack step alone, as a second line of defence.
+        let staging = scratch("hostile");
+        assert!(read_archive(&archive, PASSWORD, Some(&staging)).is_err(), "{name}: unpack");
+        for place in [&parent, staging.parent().unwrap(), Path::new("/tmp")] {
+            assert!(fs::symlink_metadata(place.join(&evil)).is_err(), "{name}: wrote outside into {place:?}");
+        }
+        let _ = fs::remove_dir_all(&staging);
+    }
+}
+
+#[test]
+fn a_link_out_of_the_vault_stops_the_backup() {
+    let fx = Fixture::new();
+    let link = fx.root.join("documents/Projects/escape");
+    // Resolved from documents/Projects/, two levels up is still the vault.
+    std::os::unix::fs::symlink("../../metadata", &link).unwrap();
+    fx.backend.create_backup(&fx.archive("inside"), PASSWORD).unwrap();
+    for target in ["../../../outside", "/etc/hosts"] {
+        let link = fx.root.join("documents/Projects/escape");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let err = fx.backend.create_backup(&fx.archive("escape"), PASSWORD).expect_err(target);
+        assert_eq!(err.code, "link_outside_vault", "{target}");
+        assert!(err.message.contains("documents/Projects/escape"), "{}", err.message);
+        assert!(!fx.archive("escape").exists());
+    }
+}
+
+/// The scratch-vault half of the Ask end-to-end check after a restore:
+/// back up, restore on a "new Mac", and collect what Ask would send. With
+/// ARXSHIP_E2E_SOURCES_OUT set, writes it for backend/test_ask_e2e.py.
+#[test]
+fn a_restored_vault_feeds_ask() {
+    const FACT: &str = "Kode arsip cadangan ARXSHIP adalah HERON-5190.";
+    let fx = Fixture::new();
+    fx.backend.create_folder("drive", "", "Pulih").unwrap();
+    let source = fx.out.join("fakta-pulih.txt");
+    fs::write(&source, format!("Catatan sebelum backup.\n{FACT}\n")).unwrap();
+    fx.backend.import_file("drive", source.to_str().unwrap(), "Pulih").unwrap();
+    let archive = fx.archive("ask");
+    fx.backend.create_backup(&archive, PASSWORD).unwrap();
+
+    let home = scratch("ask-new-mac");
+    let fresh = LocalStorageBackend::with_root(home.join("ARXSHIP-Vault"));
+    fresh.restore_backup(&archive, PASSWORD).unwrap();
+    fresh.initialize().unwrap();
+    let sources = fresh.collect_rag_sources("drive", "Pulih/fakta-pulih.txt", "file").unwrap();
+    assert_eq!(sources.len(), 1);
+    assert!(sources[0].text.contains(FACT));
+    let payload = serde_json::json!({ "fact": FACT, "sources": sources.iter().map(|source| serde_json::json!({
+        "location": source.location, "relative_path": source.relative_path, "filename": source.filename,
+        "file_type": source.file_type, "source_type": source.source_type, "text": source.text,
+    })).collect::<Vec<_>>() });
+    assert!(!payload.to_string().contains("/Users/"));
+    if let Some(out) = std::env::var_os("ARXSHIP_E2E_SOURCES_OUT") {
+        fs::write(out, serde_json::to_string_pretty(&payload).unwrap()).unwrap();
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// A measurement, not a check: backup and restore of about 300 MB. Run in
+/// release: cargo test --release --lib backup_and_restore_timing -- --ignored --nocapture
+#[test]
+#[ignore = "pengukuran: cargo test --release --lib backup_and_restore_timing -- --ignored --nocapture"]
+fn backup_and_restore_timing() {
+    let home = scratch("timing");
+    let vault = home.join("ARXSHIP-Vault");
+    let backend = LocalStorageBackend::with_root(vault.clone());
+    backend.initialize().unwrap();
+    let block: Vec<u8> = (0..100_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    for folder in 0..30 {
+        let dir = vault.join(format!("documents/F{folder:02}"));
+        fs::create_dir(&dir).unwrap();
+        for file in 0..100 {
+            fs::write(dir.join(format!("f{file:03}.bin")), &block).unwrap();
+        }
+    }
+    let archive = home.join("timing.arxbackup");
+    let started = Instant::now();
+    let summary = backend.create_backup(&archive, PASSWORD).unwrap();
+    let backup = started.elapsed();
+    let target = scratch("timing-target").join("ARXSHIP-Vault");
+    let restorer = LocalStorageBackend::with_root(target.clone());
+    let started = Instant::now();
+    restorer.restore_backup(&archive, PASSWORD).unwrap();
+    let restore = started.elapsed();
+    println!(
+        "{} files, {} MB, archive {} MB: backup {:?} (locks {} µs, {}), restore {:?} (verify + unpack + check + swap); scrypt work factor {}",
+        summary.files,
+        summary.bytes / 1_000_000,
+        fs::metadata(&archive).unwrap().len() / 1_000_000,
+        backup,
+        summary.lock_held_us,
+        summary.snapshot,
+        restore,
+        SCRYPT_WORK_FACTOR
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(target.parent().unwrap());
 }

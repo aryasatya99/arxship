@@ -8842,6 +8842,9 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     fn initialize(&self) -> Result<String, StorageError> {
+        // First: a restore cut off mid-swap leaves no vault at this path, and
+        // creating an empty one here would hide the real one (backup.rs).
+        self.recover_interrupted_restore()?;
         fs::create_dir_all(&self.vault_root)
             .map_err(|err| map_io(err, "Failed to create vault"))?;
 
