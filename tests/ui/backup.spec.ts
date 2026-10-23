@@ -63,6 +63,7 @@ test("Back Up: status, password rules, same-disk warning, progress, and Cancel",
   await release(page);
   await expect(page.locator("#backup-result-message")).toContainText("Backup saved as ARXSHIP-2026-10-22.arxbackup: 3000 files, 300 MB.");
   await expect(page.locator("#backup-result-message")).toContainText("also keep a copy elsewhere");
+  await expect(page.locator("#backup-result-warning")).toBeHidden();
   expect((await calls(page, "start_vault_backup"))[0]).toEqual({ password: STRONG });
   // The typed password is gone from the form.
   await expect(page.locator("#backup-password")).toHaveValue("");
@@ -81,6 +82,37 @@ test("Back Up: status, password rules, same-disk warning, progress, and Cancel",
   await page.click("#backup-progress-cancel");
   await expect(page.locator("#backup-result-message")).toHaveText("Backup cancelled. Nothing was saved.");
   expect(await calls(page, "cancel_vault_operation")).toHaveLength(1);
+});
+
+test("a backup that left links out of the vault behind says how many, after it finishes", async ({ page }) => {
+  await openSettings(page);
+  await page.evaluate(() => {
+    const state = (window as any).__mock.state;
+    state.pauseBackupAt = null;
+    state.skippedLinks = 2;
+  });
+  await page.click("#backup-start");
+  await page.fill("#backup-password", STRONG);
+  await page.fill("#backup-confirm", STRONG);
+  await page.check("#backup-acknowledge");
+  await page.click("#backup-submit");
+  await expect(page.locator("#backup-result-message")).toContainText("Backup saved as");
+  await expect(page.locator("#backup-result-warning")).toBeVisible();
+  await expect(page.locator("#backup-result-warning")).toHaveText(
+    "2 links pointing outside the vault were skipped; they are not in the backup.",
+  );
+  await page.screenshot({ path: `${SHOTS}/13-backup-skipped-links.png` });
+
+  // The next backup without such links shows no warning.
+  await page.click("#backup-result-done");
+  await page.evaluate(() => ((window as any).__mock.state.skippedLinks = 0));
+  await page.click("#backup-start");
+  await page.fill("#backup-password", STRONG);
+  await page.fill("#backup-confirm", STRONG);
+  await page.check("#backup-acknowledge");
+  await page.click("#backup-submit");
+  await expect(page.locator("#backup-result-message")).toContainText("Backup saved as");
+  await expect(page.locator("#backup-result-warning")).toBeHidden();
 });
 
 test("Restore: password, manifest summary, explicit consent, no Cancel while replacing, then sign-in", async ({ page }) => {

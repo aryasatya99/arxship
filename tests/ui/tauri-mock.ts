@@ -51,6 +51,8 @@ export function installTauriMock(): void {
     restorePassword: "harbor-Lamp-5826-quiet",
     verifyFile: "ARXSHIP-2026-10-23.arxbackup" as string | null,
     verifyCorrupt: false,
+    /** Links out of the vault a backup left out (Rust counts, never names them). */
+    skippedLinks: 0,
     orphans: { users: 1, documents: 2, chunks: 5 },
     /** Answer the index calls as the API does when the vault cannot be read. */
     vaultUnreadable: false,
@@ -123,7 +125,7 @@ export function installTauriMock(): void {
       if (cancelled) throw { code: "cancelled", message: "Cancelled. Nothing was changed." };
       progress("backup", "writing", 300_000_000, 300_000_000);
       state.status = { ...state.status, last_backup_utc: new Date().toISOString(), file_name: "ARXSHIP-2026-10-22.arxbackup" };
-      return { files: 3000, bytes: 300_000_000, lock_wait_us: 10, lock_held_us: 9700, snapshot: "apfs_clone" };
+      return { files: 3000, bytes: 300_000_000, lock_wait_us: 10, lock_held_us: 9700, snapshot: "apfs_clone", skipped_outside_links: state.skippedLinks };
     },
     cancel_vault_operation: () => {
       cancelled = true;
@@ -136,7 +138,7 @@ export function installTauriMock(): void {
       await sleep(60);
       if (state.verifyCorrupt) throw { code: "backup_corrupt", message: "The backup is damaged, incomplete, or not safe to open." };
       if (args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
-      return { format_version: 1, app_version: "0.1.0", created_utc: "2026-10-23T00:30:00Z", embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000 };
+      return { format_version: 1, app_version: "0.1.0", created_utc: "2026-10-23T00:30:00Z", embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000, skipped_outside_links: state.skippedLinks };
     },
     inspect_backup: (args) => {
       if (args.password !== state.restorePassword) {

@@ -38,6 +38,7 @@ test("Verify reads the chosen backup and shows what was checked; a wrong passwor
   await expect(page.locator("#verify-result")).toBeVisible();
   await expect(page.locator("#verify-result")).toContainText("Files checked3000");
   await expect(page.locator("#verify-result")).toContainText("Search modelnomic-embed-text");
+  await expect(page.locator("#verify-result")).toContainText("Links outside the vault skipped0");
   await expect(page.locator("#verify-password")).toHaveValue("");
   await page.screenshot({ path: `${SHOTS}/12-verify-ok.png` });
 
@@ -48,6 +49,16 @@ test("Verify reads the chosen backup and shows what was checked; a wrong passwor
 
   await page.click("#verify-cancel-form");
   await expect(page.locator("#settings-overview")).toBeVisible();
+});
+
+test("Verify shows how many links out of the vault the backup left out", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => ((window as any).__mock.state.skippedLinks = 5));
+  await page.click("#verify-start");
+  await page.fill("#verify-password", PASSWORD);
+  await page.click("#verify-submit");
+  await expect(message(page)).toHaveText("Backup OK: every file matches its manifest. Nothing was changed.");
+  await expect(page.locator("#verify-result")).toContainText("Links outside the vault skipped5");
 });
 
 test("a damaged backup fails with a clear message; cancelling the file dialog changes nothing", async ({ page }) => {

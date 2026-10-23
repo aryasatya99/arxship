@@ -17,6 +17,8 @@ export type BackupPreview = {
   embedding_model: string;
   files: number;
   bytes: number;
+  /** Links out of the vault left out (absent in older backups). */
+  skipped_outside_links?: number;
 };
 export type BackupProgress = {
   operation: "backup" | "restore";
@@ -161,7 +163,16 @@ export function verifyRows(result: BackupPreview): [string, string][] {
     ["Made by", `ARXSHIP ${result.app_version}`],
     ["Format", `version ${result.format_version}`],
     ["Search model", result.embedding_model || "none recorded"],
+    ["Links outside the vault skipped", String(result.skipped_outside_links ?? 0)],
   ];
+}
+
+/** After a backup: links out of the vault (a .venv, node_modules) were left out. */
+export function skippedLinksWarning(count: number | undefined): string | null {
+  if (!count) return null;
+  return count === 1
+    ? "1 link pointing outside the vault was skipped; it is not in the backup."
+    : `${count} links pointing outside the vault were skipped; they are not in the backup.`;
 }
 
 export const VERIFY_OK = "Backup OK: every file matches its manifest. Nothing was changed.";

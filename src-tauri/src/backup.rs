@@ -8,8 +8,10 @@
 //! macOS a vault that cannot be cloned is not backed up. Elsewhere (and in
 //! tests) a plain copy is taken under the locks instead. Checks, hashing,
 //! tar, and encryption run on the clone, outside the locks. A vault with an
-//! unfinished merge journal or an in-flight agent action is refused, and so
-//! is a link that points outside the vault.
+//! unfinished merge journal or an in-flight agent action is refused. A link
+//! that points outside the vault (a Python `.venv`, `node_modules`) is left
+//! out of the archive and only counted (`skipped_outside_links`, no paths);
+//! links inside the vault are kept.
 //!
 //! Left out, per device or rebuilt: sessions, attempts, revocation markers,
 //! lock files, the merge journal. Keychain entries are never read.
@@ -88,6 +90,10 @@ pub struct BackupManifest {
     pub app_version: String,
     pub created_utc: String,
     pub embedding_model: String,
+    /// Links out of the vault left out of this backup. Absent (0) in
+    /// archives made before it was counted; still format version 1.
+    #[serde(default)]
+    pub skipped_outside_links: u64,
     pub entries: Vec<ManifestEntry>,
 }
 
@@ -101,6 +107,8 @@ pub struct BackupSummary {
     pub lock_held_us: u128,
     /// "apfs_clone", or "copy" off macOS.
     pub snapshot: &'static str,
+    /// Links pointing outside the vault, left out (the window warns).
+    pub skipped_outside_links: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +119,7 @@ pub struct VerifiedBackup {
     pub embedding_model: String,
     pub files: usize,
     pub bytes: u64,
+    pub skipped_outside_links: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -236,13 +245,14 @@ impl LocalStorageBackend {
             remove_if_present(&snapshot_root.join(excluded))?;
         }
 
-        let entries = manifest_entries(&snapshot_root)?;
+        let (entries, skipped_outside_links) = backup_entries(&snapshot_root)?;
         let manifest = BackupManifest {
             format: BACKUP_FORMAT.to_string(),
             format_version: BACKUP_FORMAT_VERSION,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             embedding_model: EMBEDDING_MODEL.to_string(),
+            skipped_outside_links,
             entries,
         };
         let (files, bytes) = totals(&manifest.entries);
@@ -252,7 +262,7 @@ impl LocalStorageBackend {
         }
         let file_name = destination.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
         write_backup_state(&vault, &BackupState { last_backup_utc: manifest.created_utc.clone(), file_name });
-        Ok(BackupSummary { files, bytes, lock_wait_us, lock_held_us, snapshot })
+        Ok(BackupSummary { files, bytes, lock_wait_us, lock_held_us, snapshot, skipped_outside_links })
     }
 
     /// Hold every vault lock only for the clone (or, off macOS, the copy).
@@ -800,14 +810,24 @@ fn refuse_unfinished_recovery(snapshot: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Every entry under `root`, parents before children, in a stable order.
+/// Every entry under `root`, parents before children, in a stable order. A
+/// link out of the vault is refused: this checks an unpacked restore.
 fn manifest_entries(root: &Path) -> Result<Vec<ManifestEntry>, StorageError> {
     let mut entries = Vec::new();
-    walk(root, root, &mut entries)?;
+    walk(root, root, &mut entries, None)?;
     Ok(entries)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<ManifestEntry>) -> Result<(), StorageError> {
+/// What a backup archives, and how many links out of the vault it leaves
+/// out (they are only counted, never named).
+fn backup_entries(root: &Path) -> Result<(Vec<ManifestEntry>, u64), StorageError> {
+    let mut entries = Vec::new();
+    let mut skipped = 0;
+    walk(root, root, &mut entries, Some(&mut skipped))?;
+    Ok((entries, skipped))
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<ManifestEntry>, mut skipped: Option<&mut u64>) -> Result<(), StorageError> {
     let failed = |_| StorageError::io("Failed to read the vault snapshot");
     let mut children: Vec<_> = fs::read_dir(dir).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?;
     children.sort_by_key(|entry| entry.file_name());
@@ -824,15 +844,19 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<ManifestEntry>) -> Result<(), Sto
             let target = fs::read_link(&path).map_err(failed)?;
             let target = target.to_str().ok_or_else(|| StorageError::io("A link target is not valid UTF-8"))?;
             if !link_stays_inside(&relative, target) {
-                return Err(StorageError::new(
-                    "link_outside_vault",
-                    format!("The link {relative} points outside the vault, so nothing was backed up. Remove or replace it, then back up again."),
-                ));
+                match skipped.as_deref_mut() {
+                    Some(count) => {
+                        *count += 1;
+                        continue;
+                    }
+                    // Never the link's name: it is a user path.
+                    None => return Err(StorageError::new("link_outside_vault", "A link points outside the vault.")),
+                }
             }
             out.push(ManifestEntry::Symlink { path: relative, target: target.to_string() });
         } else if kind.is_dir() {
             out.push(ManifestEntry::Dir { path: relative });
-            walk(root, &path, out)?;
+            walk(root, &path, out, skipped.as_deref_mut())?;
         } else if kind.is_file() {
             let (size, sha256) = hash_reader(File::open(&path).map_err(failed)?).map_err(failed)?;
             out.push(ManifestEntry::File { path: relative, size, sha256 });
@@ -1179,6 +1203,7 @@ fn summary_of(manifest: BackupManifest) -> VerifiedBackup {
         embedding_model: manifest.embedding_model,
         files,
         bytes,
+        skipped_outside_links: manifest.skipped_outside_links,
     }
 }
 

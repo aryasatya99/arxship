@@ -18,6 +18,7 @@ import {
   VERIFY_RUNNING,
   verifyFailure,
   verifyRows,
+  skippedLinksWarning,
   type BackupPreview,
   type BackupProgress,
   type BackupStatus,
@@ -5814,16 +5815,25 @@ function wasCancelled(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "cancelled";
 }
 
+function showBackupWarning(text: string | null): void {
+  const warning = document.querySelector<HTMLElement>("#backup-result-warning");
+  if (!warning) return;
+  warning.textContent = text ?? "";
+  warning.hidden = text === null;
+}
+
 async function runBackup(): Promise<void> {
   const password = inputValue("#backup-password");
   const target = backupTarget;
   clearBackupSecrets();
   if (!target) return;
   await watchBackupProgress("backup");
+  showBackupWarning(null);
   try {
-    const summary = await invoke<{ files: number; bytes: number }>("start_vault_backup", { password });
+    const summary = await invoke<{ files: number; bytes: number; skipped_outside_links?: number }>("start_vault_backup", { password });
     const saved = `Backup saved as ${target.file_name}: ${summary.files} files, ${formatBackupBytes(summary.bytes)}.`;
     showBackupResult(target.same_volume ? `${saved} It is on this Mac's disk: also keep a copy elsewhere.` : saved);
+    showBackupWarning(skippedLinksWarning(summary.skipped_outside_links));
   } catch (error) {
     showBackupResult(wasCancelled(error) ? "Backup cancelled. Nothing was saved." : errorText(error));
   } finally {

@@ -22,7 +22,7 @@ Hanya hal yang tidak bisa diuji otomatis: jendela app, login asli, Keychain macO
 | 14 | Sign out | Kembali ke tampilan langkah 1; buka ulang app → harus login lagi | ☐ |
 | 15 | ⋯ → **Settings…** | Bagian Backup: "Last backup: never" dan banner pengingat (belum pernah backup) | ☐ |
 | 16 | **Back Up…** → simpan ke folder di Mac ini | Peringatan merah "does not protect your data if this Mac is lost…"; tombol Back Up mati sampai password 2× cocok, lolos aturan, dan centang "I understand…" | ☐ |
-| 17 | Isi password, centang, **Back Up** | Progress 2 langkah; selesai: "Backup saved as …"; banner hilang, "Last backup: today". Buka Finder: file `.arxbackup` ada | ☐ |
+| 17 | Isi password, centang, **Back Up** | Progress 2 langkah; selesai: "Backup saved as …"; banner hilang, "Last backup: today". Buka Finder: file `.arxbackup` ada. Kalau vault berisi link ke luar vault (misalnya `.venv`): backup tetap jalan dan muncul "N links pointing outside the vault were skipped…" | ☐ |
 | 17b | **Verify Backup…** → pilih file tadi → password salah, lalu benar | Salah: "Verify failed: The password does not open this backup."; benar: "Backup OK: every file matches its manifest. Nothing was changed." dengan tanggal, jumlah file yang dicek, ukuran, versi, format, model pencarian. Vault tidak berubah dan tidak diminta sign in lagi | ☐ |
 | 18 | Buat file baru `qa-setelah-backup.txt` di folder uji | File terlihat | ☐ |
 | 19 | **Restore…** → pilih file tadi → password salah, lalu benar | Salah: "The password does not open this backup."; benar: ringkasan (tanggal, jumlah file, ukuran, versi) | ☐ |

@@ -20,6 +20,7 @@ import {
   VERIFY_OK,
   verifyFailure,
   verifyRows,
+  skippedLinksWarning,
   STAGES,
   type BackupProgress,
 } from "./backup.ts";
@@ -149,13 +150,22 @@ test("Verify shows what was checked and fails with Rust's own message", () => {
     embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000,
   });
   const labels = rows.map(([label]) => label).join(",");
-  assert(labels === "Backed up,Files checked,Size,Made by,Format,Search model", labels);
+  assert(labels === "Backed up,Files checked,Size,Made by,Format,Search model,Links outside the vault skipped", labels);
+  assert(rows[6][1] === "0", "an older backup without the count shows 0");
   assert(rows[1][1] === "3000" && rows[4][1] === "version 1" && rows[5][1] === "nomic-embed-text", JSON.stringify(rows));
   assert(verifyRows({ format_version: 1, app_version: "0.1.0", created_utc: "x", embedding_model: "", files: 0, bytes: 0 })[5][1] === "none recorded", "no model");
   assert(VERIFY_OK.includes("Nothing was changed"), VERIFY_OK);
   assert(verifyFailure({ code: "wrong_password", message: "The password does not open this backup." }) ===
     "Verify failed: The password does not open this backup.", "wrong password");
   assert(verifyFailure("boom") === "Verify failed: The backup could not be read.", "unknown error");
+});
+
+test("skipped links: a warning only when there were some", () => {
+  assert(skippedLinksWarning(0) === null && skippedLinksWarning(undefined) === null, "none");
+  assert(skippedLinksWarning(1) === "1 link pointing outside the vault was skipped; it is not in the backup.", "one");
+  assert(skippedLinksWarning(12) === "12 links pointing outside the vault were skipped; they are not in the backup.", "many");
+  const rows = verifyRows({ format_version: 1, app_version: "0.1.0", created_utc: "x", embedding_model: "m", files: 1, bytes: 1, skipped_outside_links: 3 });
+  assert(rows[6][1] === "3", JSON.stringify(rows));
 });
 
 console.log(`${passed} passed`);

@@ -292,6 +292,7 @@ fn a_newer_format_version_is_refused() {
         app_version: "9.9.9".to_string(),
         created_utc: "2030-01-01T00:00:00Z".to_string(),
         embedding_model: EMBEDDING_MODEL.to_string(),
+        skipped_outside_links: 0,
         entries: manifest_entries(&snapshot).unwrap(),
     };
     let archive = fx.archive("future");
@@ -569,16 +570,24 @@ fn raw(name: &str, kind: tar::EntryType, data: &[u8], link: Option<&str>) -> Raw
 }
 
 fn craft(path: &Path, entries: Vec<ManifestEntry>, raws: Vec<Raw>) {
+    craft_with(path, entries, raws, |_| {});
+}
+
+/// `craft`, with the manifest JSON edited first (an older format, say).
+fn craft_with(path: &Path, entries: Vec<ManifestEntry>, raws: Vec<Raw>, edit: impl FnOnce(&mut serde_json::Value)) {
     let manifest = BackupManifest {
         format: BACKUP_FORMAT.to_string(),
         format_version: BACKUP_FORMAT_VERSION,
         app_version: "test".to_string(),
         created_utc: "2026-10-22T00:00:00Z".to_string(),
         embedding_model: EMBEDDING_MODEL.to_string(),
+        skipped_outside_links: 0,
         entries,
     };
     let mut builder = tar::Builder::new(Vec::new());
-    let json = serde_json::to_vec(&manifest).unwrap();
+    let mut value = serde_json::to_value(&manifest).unwrap();
+    edit(&mut value);
+    let json = serde_json::to_vec(&value).unwrap();
     let mut header = tar::Header::new_gnu();
     header.set_size(json.len() as u64);
     header.set_mode(0o600);
@@ -664,21 +673,94 @@ fn hostile_archives_fail_closed_and_write_nothing_outside() {
 }
 
 #[test]
-fn a_link_out_of_the_vault_stops_the_backup() {
+fn links_out_of_the_vault_are_skipped_counted_and_never_restored() {
     let fx = Fixture::new();
-    let link = fx.root.join("documents/Projects/escape");
-    // Resolved from documents/Projects/, two levels up is still the vault.
-    std::os::unix::fs::symlink("../../metadata", &link).unwrap();
-    fx.backend.create_backup(&fx.archive("inside"), PASSWORD).unwrap();
-    for target in ["../../../outside", "/etc/hosts"] {
-        let link = fx.root.join("documents/Projects/escape");
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(target, &link).unwrap();
-        let err = fx.backend.create_backup(&fx.archive("escape"), PASSWORD).expect_err(target);
-        assert_eq!(err.code, "link_outside_vault", "{target}");
-        assert!(err.message.contains("documents/Projects/escape"), "{}", err.message);
-        assert!(!fx.archive("escape").exists());
+    // A Python virtualenv moved to Trash, as `python -m venv` leaves it:
+    // links to the system interpreter, absolute and relative.
+    let bin = fx.root.join("trash/tasks/.venv/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/python3", bin.join("python3")).unwrap();
+    std::os::unix::fs::symlink("../../../../../outside-the-vault", bin.join("python")).unwrap();
+    // Inside the vault: kept as before (even when what it points to is skipped).
+    std::os::unix::fs::symlink("python3", bin.join("python3.14")).unwrap();
+    std::os::unix::fs::symlink("../../metadata", fx.root.join("documents/Projects/escape-inside")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", fx.root.join("documents/Projects/hosts")).unwrap();
+    let skipped = ["trash/tasks/.venv/bin/python3", "trash/tasks/.venv/bin/python", "documents/Projects/hosts"];
+
+    let archive = fx.archive("venv");
+    let summary = fx.backend.create_backup(&archive, PASSWORD).expect("links out of the vault no longer stop a backup");
+    assert_eq!(summary.skipped_outside_links, 3, "{summary:?}");
+
+    let verified = verify_backup(&archive, PASSWORD).unwrap();
+    assert_eq!(verified.skipped_outside_links, 3);
+    assert_eq!((verified.files, verified.bytes), (summary.files, summary.bytes));
+
+    // Restore's own check unpacks exactly the manifest: no skipped link comes back.
+    let (staging, unpacked) = unpack(&archive, PASSWORD);
+    assert_eq!(unpacked.skipped_outside_links, 3);
+    let restored = tree(&staging);
+    for path in skipped {
+        assert!(!restored.contains_key(path), "{path} was restored");
     }
+    assert!(matches!(restored.get("trash/tasks/.venv/bin/python3.14"), Some(Node::Link(_))));
+    assert!(matches!(restored.get("documents/Projects/escape-inside"), Some(Node::Link(_))));
+    let mut expected = tree(&fx.root);
+    for path in skipped {
+        expected.remove(path);
+    }
+    assert_eq!(restored, expected, "everything but the skipped links round-trips");
+    let _ = fs::remove_dir_all(&staging);
+
+    // A vault without such links reports none.
+    for path in skipped {
+        fs::remove_file(fx.root.join(path)).unwrap();
+    }
+    let clean = fx.backend.create_backup(&fx.archive("clean"), PASSWORD).unwrap();
+    assert_eq!(clean.skipped_outside_links, 0);
+}
+
+#[test]
+fn a_restore_still_refuses_an_archived_link_out_of_the_vault() {
+    let r = restorable();
+    let archive = r.fx.out.join("crafted-escape.arxbackup");
+    craft(
+        &archive,
+        vec![
+            ManifestEntry::Dir { path: "documents".into() },
+            ManifestEntry::Symlink { path: "documents/escape".into(), target: "/usr/bin/python3".into() },
+        ],
+        vec![
+            raw("vault/documents", tar::EntryType::Directory, b"", None),
+            raw("vault/documents/escape", tar::EntryType::Symlink, b"", Some("/usr/bin/python3")),
+        ],
+    );
+    assert_eq!(code(verify_backup(&archive, PASSWORD)), "backup_corrupt");
+    let before = tree(&r.fx.root);
+    assert_eq!(code(r.fx.backend.restore_backup(&archive, PASSWORD)), "backup_corrupt");
+    assert_eq!(tree(&r.fx.root), before, "a refused restore changes nothing");
+}
+
+#[test]
+fn an_archive_made_before_skipped_links_were_counted_still_verifies_and_unpacks() {
+    let fx = Fixture::new();
+    let archive = fx.out.join("older.arxbackup");
+    let good = b"made by an earlier ARXSHIP";
+    let entries = vec![
+        ManifestEntry::Dir { path: "documents".into() },
+        ManifestEntry::File { path: "documents/old.txt".into(), size: good.len() as u64, sha256: sha(good) },
+    ];
+    // The manifest as an earlier version wrote it: no skipped_outside_links.
+    craft_with(&archive, entries, vec![
+        raw("vault/documents", tar::EntryType::Directory, b"", None),
+        raw("vault/documents/old.txt", tar::EntryType::Regular, good, None),
+    ], |manifest| {
+        manifest.as_object_mut().unwrap().remove("skipped_outside_links");
+    });
+    let verified = verify_backup(&archive, PASSWORD).expect("an older archive verifies");
+    assert_eq!((verified.skipped_outside_links, verified.files), (0, 1));
+    let (staging, _) = unpack(&archive, PASSWORD);
+    assert_eq!(fs::read(staging.join("documents/old.txt")).unwrap(), good);
+    let _ = fs::remove_dir_all(&staging);
 }
 
 /// The scratch-vault half of the Ask end-to-end check after a restore:
