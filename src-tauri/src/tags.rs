@@ -265,6 +265,15 @@ impl LocalStorageBackend {
         self.write_tag_store(&store)
     }
 
+    /// Forget the tags parked with a Trash item deleted permanently.
+    pub(super) fn drop_parked_drive_tags(&self, trash_name: &str) -> Result<(), StorageError> {
+        let mut store = self.read_tag_store()?;
+        if store.trashed.remove(trash_name).is_none() {
+            return Ok(());
+        }
+        self.write_tag_store(&store)
+    }
+
     /// Ask may read tags as metadata. Sources for tagged Drive files in the
     /// Ask scope gain one fixed line; tagged files without readable text get
     /// a metadata-only source. Tag names come from the fixed list above.

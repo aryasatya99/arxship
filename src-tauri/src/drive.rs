@@ -91,6 +91,14 @@ impl DriveService {
         self.backend.restore_from_trash(trash_name)
     }
 
+    pub fn restore_from_trash_with(&self, trash_name: &str, choice: crate::storage::RestoreChoice) -> Result<String, StorageError> {
+        self.backend.restore_from_trash_with(trash_name, choice)
+    }
+
+    pub fn delete_from_trash(&self, trash_name: &str) -> Result<(), StorageError> {
+        self.backend.delete_from_trash(trash_name)
+    }
+
     pub fn search(
         &self,
         location: &str,
@@ -99,6 +107,15 @@ impl DriveService {
         scope: &str,
     ) -> Result<Vec<FileSystemItem>, StorageError> {
         self.backend.search(location, relative_path, query, scope)
+    }
+
+    pub fn unextracted_documents(
+        &self,
+        location: &str,
+        relative_path: &str,
+        scope: &str,
+    ) -> Result<Vec<crate::storage::UnextractedDocument>, StorageError> {
+        self.backend.unextracted_documents(location, relative_path, scope)
     }
 
     pub fn collect_rag_sources(

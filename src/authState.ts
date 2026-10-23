@@ -51,6 +51,7 @@ export const PRIVATE_READ_COMMANDS = [
   "read_file_version",
   "file_version_status",
   "collect_rag_sources",
+  "unextracted_documents",
   "open_item",
 ] as const;
 

@@ -64,6 +64,8 @@ pub fn run() {
             commands::search_drive,
             commands::collect_rag_sources,
             commands::ask_chat_stream,
+            commands::delete_trash_item,
+            commands::unextracted_documents,
             commands::ask_cancel,
             app_log::log_window_error,
             commands::ask_action_draft,

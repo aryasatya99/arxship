@@ -45,6 +45,6 @@ Everything is redacted before it is written: session ids and bearer tokens, API 
 
 ## Where the logs come from
 
-- The app writes its own log at `~/Library/Logs/com.naufalaryasatya.arxship/arxship.log`: start and stop, panics, and errors in the window (uncaught errors, rejected promises, `console.error`). A window error is logged with its name, message and place only, never the data around it, and its message is scrubbed again in Rust (quoted text, paths, file names, e-mail addresses, tokens). At most 30 window lines a minute. At 1 MiB the file moves to `arxship.log.1` (then `.2`); older lines are dropped.
+- The app writes its own log at `~/Library/Logs/com.naufalaryasatya.arxship/arxship.log`: start and stop, panics, and errors in the window (uncaught errors, rejected promises, `console.error`). Levels: refusals a person causes and sees (an invalid or taken name, a wrong password) are INFO, an ended session or a busy vault WARN, real failures ERROR. A window error is logged with its name, message and place only, never the data around it, and its message is scrubbed again in Rust (quoted text, paths, file names, e-mail addresses, tokens). At most 30 window lines a minute. At 1 MiB the file moves to `arxship.log.1` (then `.2`); older lines are dropped.
 - The API logs to `backend/var/logs/backend.log` when started with `scripts/arxship.sh start` (timestamped; one older copy is kept past 5 MiB). Ask logs event types, phase durations and error codes only.
 - `scripts/arxship.sh logs` shows the latest lines of each.

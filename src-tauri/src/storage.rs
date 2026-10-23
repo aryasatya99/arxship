@@ -573,9 +573,12 @@ struct ForkStoredEntry {
     source_version_id: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct TrashItem {
     pub name: String,
+    /// Starts with a dot: hidden in every listing but Trash, and restored
+    /// only under a new name (Restore As…).
+    pub hidden_name: bool,
     /// Logical location the item was deleted from: drive, documents,
     /// downloads, or this-mac. Older manifests without a location are drive.
     pub location: String,
@@ -872,6 +875,18 @@ pub trait StorageBackend: Send + Sync {
     fn delete_to_trash(&self, location: &str, relative_path: &str) -> Result<String, StorageError>;
     fn list_trash(&self) -> Result<Vec<TrashItem>, StorageError>;
     fn restore_from_trash(&self, trash_name: &str) -> Result<String, StorageError>;
+    /// Restore with a choice for a taken or hidden name. Only the local
+    /// vault supports more than the original name.
+    fn restore_from_trash_with(&self, trash_name: &str, choice: RestoreChoice) -> Result<String, StorageError> {
+        match choice {
+            RestoreChoice::Original => self.restore_from_trash(trash_name),
+            _ => Err(StorageError::unsupported("This Drive restores items under their original name only")),
+        }
+    }
+    /// Delete one Trash entry permanently.
+    fn delete_from_trash(&self, _trash_name: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("This Drive cannot delete from Trash"))
+    }
     fn search(
         &self,
         location: &str,
@@ -887,6 +902,16 @@ pub trait StorageBackend: Send + Sync {
         relative_path: &str,
         scope: &str,
     ) -> Result<Vec<RagSource>, StorageError>;
+    /// PDF and DOCX files in an Ask scope that Ask cannot read yet: they
+    /// have no extracted text. Same scope rules as `collect_rag_sources`.
+    fn unextracted_documents(
+        &self,
+        _location: &str,
+        _relative_path: &str,
+        _scope: &str,
+    ) -> Result<Vec<UnextractedDocument>, StorageError> {
+        Ok(Vec::new())
+    }
     /// Snapshot the current Drive file. Unchanged bytes keep the latest version.
     fn record_version(
         &self,
@@ -1343,6 +1368,42 @@ fn validate_item_name(name: &str, empty_error: &str) -> Result<String, StorageEr
     }
 
     Ok(name.to_string())
+}
+
+/// How a Trash item comes back: under its original name (refused if that is
+/// taken or hidden), next to a taken name ("name 2.ext"), or under a name
+/// the person types (never one starting with a dot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreChoice {
+    Original,
+    KeepBoth,
+    As(String),
+}
+
+/// A PDF or DOCX in an Ask scope without extracted text (Ask skips it).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UnextractedDocument {
+    pub location: String,
+    pub relative_path: String,
+    pub name: String,
+}
+
+/// Files Trash never lists or touches.
+const TRASH_INTERNAL: &[&str] = &[".manifest.json", ".DS_Store"];
+
+/// "notes.txt" -> "notes 2.txt", "notes 3.txt", ...; "Plans" -> "Plans 2".
+fn numbered_free_name(directory: &Path, name: &str) -> String {
+    let path = Path::new(name);
+    let (stem, extension) = match (path.file_stem(), path.extension()) {
+        (Some(stem), Some(extension)) if !name.starts_with('.') => {
+            (stem.to_string_lossy().to_string(), format!(".{}", extension.to_string_lossy()))
+        }
+        _ => (name.to_string(), String::new()),
+    };
+    (2..)
+        .map(|n| format!("{stem} {n}{extension}"))
+        .find(|candidate| fs::symlink_metadata(directory.join(candidate)).is_err())
+        .expect("a free name")
 }
 
 /// A name a person chooses (new folder, rename): one starting with a dot
@@ -2266,24 +2327,12 @@ impl LocalStorageBackend {
                 };
 
                 let relative = self.join_relative(&base_relative, &name);
-                let kind = if canonical.is_dir() { "folder" } else { "file" };
-                let extension = Path::new(&name)
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .unwrap_or("");
 
                 if canonical.is_dir() {
                     stack.push((canonical.clone(), relative.clone()));
                 }
 
-                // The path is matched below the searched folder only: its
-                // own name (and the folders above it) would match everything.
-                let below = if logical_prefix.is_empty() {
-                    relative.as_str()
-                } else {
-                    relative.strip_prefix(&format!("{logical_prefix}/")).unwrap_or(&relative)
-                };
-                if !Self::query_matches(&name, below, extension, kind, needle) {
+                if !Self::query_matches(&name, needle) {
                     continue;
                 }
 
@@ -2298,17 +2347,10 @@ impl LocalStorageBackend {
         Ok(results)
     }
 
-    fn query_matches(
-        name: &str,
-        relative: &str,
-        extension: &str,
-        kind: &str,
-        needle: &str,
-    ) -> bool {
+    /// Finder-like: only an item's own name matches (its extension is part
+    /// of it), never the folders above it or the words "file"/"folder".
+    fn query_matches(name: &str, needle: &str) -> bool {
         name.to_lowercase().contains(needle)
-            || relative.to_lowercase().contains(needle)
-            || kind.to_lowercase().contains(needle)
-            || (!extension.is_empty() && extension.to_lowercase().contains(needle))
     }
 
     fn search_in_location(
@@ -2326,15 +2368,7 @@ impl LocalStorageBackend {
                 }
 
                 let mut items = self.list_recent_items()?;
-                items.retain(|item| {
-                    Self::query_matches(
-                        &item.name,
-                        &item.relative_path,
-                        &item.extension,
-                        &item.kind,
-                        needle,
-                    )
-                });
+                items.retain(|item| Self::query_matches(&item.name, needle));
                 self.sort_items(&mut items);
                 return Ok(items);
             }
@@ -2382,6 +2416,85 @@ impl LocalStorageBackend {
 
         self.sort_items(&mut results);
         Ok(results)
+    }
+
+    /// `out` gains `name` when it is a PDF or DOCX without extracted text.
+    fn note_unextracted(&self, location: &str, relative: &str, name: &str, canonical: &Path, out: &mut Vec<UnextractedDocument>) {
+        let extension = Path::new(name).extension().and_then(|ext| ext.to_str()).unwrap_or("").to_lowercase();
+        if (extension == "pdf" || extension == "docx") && self.read_extracted_sidecar(location, relative, canonical).is_none() {
+            out.push(UnextractedDocument {
+                location: location.to_string(),
+                relative_path: relative.to_string(),
+                name: name.to_string(),
+            });
+        }
+    }
+
+    /// The walk of `collect_indexable` (confined, hidden names skipped, the
+    /// same file limit), noting what still needs extraction.
+    fn walk_unextracted(
+        &self,
+        location: &str,
+        confine_root: &Path,
+        start: &Path,
+        logical_prefix: &str,
+        out: &mut Vec<UnextractedDocument>,
+    ) -> Result<(), StorageError> {
+        let mut stack = vec![(start.to_path_buf(), logical_prefix.to_string())];
+        let mut seen = HashSet::new();
+        let mut files = 0usize;
+
+        while let Some((directory, base_relative)) = stack.pop() {
+            if files >= MAX_RAG_FILES || !seen.insert(directory.clone()) {
+                continue;
+            }
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(err) if directory == start => return Err(map_io(err, "Failed to read directory")),
+                Err(_) => continue,
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if Self::is_hidden(&name) {
+                    continue;
+                }
+                let Some(canonical) = self.confined_child(confine_root, &directory, &name) else {
+                    continue;
+                };
+                let relative = self.join_relative(&base_relative, &name);
+                if canonical.is_dir() {
+                    stack.push((canonical, relative));
+                } else if files < MAX_RAG_FILES {
+                    files += 1;
+                    self.note_unextracted(location, &relative, &name, &canonical, out);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn unextracted_in_tree(&self, location: &str, relative_path: &str, out: &mut Vec<UnextractedDocument>) -> Result<(), StorageError> {
+        self.reject_unaskable_location(location)?;
+        match Self::parse_location(location)? {
+            FsLocation::ThisMac => {
+                let logical = self.normalize_logical(relative_path)?;
+                if logical.is_empty() {
+                    for (folder, label) in [(LocalFolder::Documents, "Documents"), (LocalFolder::Downloads, "Downloads")] {
+                        if let Ok(root) = self.local_folder_root(folder) {
+                            self.walk_unextracted("this-mac", &root, &root, label, out)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let (directory, logical_base, _) = self.confine_directory(location, &logical)?;
+                self.walk_unextracted(location, &directory, &directory, &logical_base, out)
+            }
+            FsLocation::Drive | FsLocation::Documents | FsLocation::Downloads => {
+                let (directory, logical_base, _) = self.confine_directory(location, relative_path)?;
+                self.walk_unextracted(location, &directory, &directory, &logical_base, out)
+            }
+            FsLocation::Recents | FsLocation::Trash => Err(StorageError::unsupported("Ask ARXSHIP cannot read this location")),
+        }
     }
 
     fn collect_scoped_file(
@@ -9216,7 +9329,7 @@ impl StorageBackend for LocalStorageBackend {
             let entry = entry.map_err(|err| StorageError::io(err.to_string()))?;
             let name = entry.file_name().to_string_lossy().to_string();
 
-            if Self::is_hidden(&name) {
+            if TRASH_INTERNAL.contains(&name.as_str()) {
                 continue;
             }
 
@@ -9236,6 +9349,7 @@ impl StorageBackend for LocalStorageBackend {
             let (location, original_path) = Self::decode_origin(&raw);
 
             items.push(TrashItem {
+                hidden_name: Self::is_hidden(&name),
                 name,
                 location,
                 original_path,
@@ -9259,9 +9373,39 @@ impl StorageBackend for LocalStorageBackend {
     }
 
     fn restore_from_trash(&self, trash_name: &str) -> Result<String, StorageError> {
+        self.restore_from_trash_with(trash_name, RestoreChoice::Original)
+    }
+
+    fn delete_from_trash(&self, trash_name: &str) -> Result<(), StorageError> {
         let name = validate_item_name(trash_name, "Trash item name cannot be empty")?;
 
-        if Self::is_hidden(&name) {
+        if TRASH_INTERNAL.contains(&name.as_str()) {
+            return Err(StorageError::unsupported("Trash manifest cannot be deleted"));
+        }
+
+        let trash = self.ensure_trash_root()?;
+        let entry = trash.join(&name);
+        if entry.parent() != Some(trash.as_path()) {
+            return Err(StorageError::outside_root("Path is outside the allowed root"));
+        }
+        // symlink_metadata: a link is removed as a link, never followed.
+        let metadata = fs::symlink_metadata(&entry).map_err(|_| StorageError::not_found("Trash item does not exist"))?;
+        let removed = if metadata.is_dir() { fs::remove_dir_all(&entry) } else { fs::remove_file(&entry) };
+        removed.map_err(|err| map_io(err, "Failed to delete the item"))?;
+
+        let mut manifest = self.read_manifest()?;
+        if manifest.remove(&name).is_some() {
+            self.write_manifest(&manifest)?;
+        }
+        // Its parked tags go with it.
+        let _ = self.drop_parked_drive_tags(&name);
+        Ok(())
+    }
+
+    fn restore_from_trash_with(&self, trash_name: &str, choice: RestoreChoice) -> Result<String, StorageError> {
+        let name = validate_item_name(trash_name, "Trash item name cannot be empty")?;
+
+        if TRASH_INTERNAL.contains(&name.as_str()) {
             return Err(StorageError::unsupported(
                 "Trash manifest cannot be restored",
             ));
@@ -9297,9 +9441,34 @@ impl StorageBackend for LocalStorageBackend {
             .to_string();
         validate_item_name(&original_name, "Original location is invalid")?;
 
+        // A hidden name never comes back as it was: it would vanish again.
+        let restored_name = match &choice {
+            RestoreChoice::As(new_name) => {
+                let new_name = validate_item_name(new_name, "New name cannot be empty")?;
+                refuse_hidden_name(&new_name)?;
+                new_name
+            }
+            _ if Self::is_hidden(&original_name) || Self::is_hidden(&name) => {
+                return Err(StorageError::invalid_name(
+                    "This item has a hidden name. Use Restore As\u{2026} to give it a name.",
+                ));
+            }
+            _ => original_name.clone(),
+        };
+
         let parent_logical = Self::parent_logical(&original_logical);
         let parent = self.ensure_restored_parent(&location, &parent_logical)?;
-        let destination = parent.join(&original_name);
+        let restored_name = if choice == RestoreChoice::KeepBoth && fs::symlink_metadata(parent.join(&restored_name)).is_ok() {
+            numbered_free_name(&parent, &restored_name)
+        } else {
+            restored_name
+        };
+        let original_logical = if parent_logical.is_empty() {
+            restored_name.clone()
+        } else {
+            format!("{parent_logical}/{restored_name}")
+        };
+        let destination = parent.join(&restored_name);
 
         if destination.parent() != Some(parent.as_path()) {
             return Err(StorageError::outside_root(
@@ -9360,6 +9529,33 @@ impl StorageBackend for LocalStorageBackend {
         }
 
         self.search_in_location(location, relative_path, &needle)
+    }
+
+    fn unextracted_documents(
+        &self,
+        location: &str,
+        relative_path: &str,
+        scope: &str,
+    ) -> Result<Vec<UnextractedDocument>, StorageError> {
+        let mut out = Vec::new();
+        match scope.trim() {
+            "drive" => self.unextracted_in_tree("drive", "", &mut out)?,
+            "file" => {
+                self.reject_unaskable_location(location)?;
+                self.reject_vault_alias(location, relative_path)?;
+                let entry = self.confined_entry(location, relative_path)?;
+                if entry.canonical.is_file() {
+                    self.note_unextracted(location, &entry.logical, &entry.name, &entry.canonical, &mut out);
+                }
+            }
+            "folder" | "current_folder" => {
+                self.reject_vault_alias(location, relative_path)?;
+                self.unextracted_in_tree(location, relative_path, &mut out)?;
+            }
+            _ => return Err(StorageError::invalid_path("Ask scope is invalid")),
+        }
+        out.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+        Ok(out)
     }
 
     fn collect_rag_sources(
@@ -11251,12 +11447,10 @@ mod tests {
         );
 
         let folder_results = backend.search("drive", "", "mutual", "folder").unwrap();
-        assert!(folder_results
-            .iter()
-            .any(|item| { item.kind == "folder" && item.name == "Mutual Funds" }));
-        assert!(folder_results.iter().any(|item| {
-            item.kind == "file" && item.relative_path == "Finance/Mutual Funds/Reksadana-2026.txt"
-        }));
+        // Finder-like (2026-10-23): a folder's name matches the folder, not
+        // everything inside it.
+        assert_eq!(folder_results.len(), 1, "{folder_results:?}");
+        assert!(folder_results[0].kind == "folder" && folder_results[0].name == "Mutual Funds");
 
         let root_items = backend.list_directory("drive", "").unwrap();
         assert!(root_items.iter().all(|item| !item.name.starts_with('.')));
@@ -11336,18 +11530,14 @@ mod tests {
         assert!(paths.iter().all(|path| !path.contains("host-report")));
         assert!(paths.iter().all(|path| !path.contains("unrelated")));
 
-        let by_path = backend
-            .search("drive", "", "school/notes", "folder")
-            .unwrap();
-        assert!(by_path
-            .iter()
-            .any(|item| item.relative_path.to_lowercase().contains("school/notes")));
+        // Only names match: not a path, not the words "file" or "folder".
+        assert!(backend.search("drive", "", "school/notes", "folder").unwrap().is_empty());
+        assert!(backend.search("drive", "", "folder", "folder").unwrap().iter().all(|item| item.name.to_lowercase().contains("folder")));
+        assert!(backend.search("drive", "", "file", "folder").unwrap().iter().all(|item| item.name.to_lowercase().contains("file")));
 
-        let by_kind = backend.search("drive", "School", "pdf", "folder").unwrap();
-        assert!(by_kind.iter().any(|item| item.name == "report.pdf"));
-        assert!(by_kind.iter().all(
-            |item| item.extension == "pdf" || item.relative_path.to_lowercase().contains("pdf")
-        ));
+        let by_name = backend.search("drive", "School", "pdf", "folder").unwrap();
+        assert!(by_name.iter().any(|item| item.name == "report.pdf"));
+        assert!(by_name.iter().all(|item| item.name.to_lowercase().contains("pdf")));
 
         let folders = backend.search("drive", "", "notes", "folder").unwrap();
         assert!(folders
@@ -11658,7 +11848,122 @@ mod tests {
     }
 
     #[test]
-    fn searching_a_folder_never_matches_the_folders_own_name() {
+    fn ask_scope_lists_pdf_and_docx_that_still_need_text_extraction() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Scope").unwrap();
+        backend.create_folder("drive", "Scope", "Sub").unwrap();
+        for (name, folder, bytes) in [
+            ("a.txt", "Scope", &b"plain text"[..]),
+            ("b.pdf", "Scope", &b"%PDF-1.4 b"[..]),
+            ("c.docx", "Scope/Sub", &b"PK docx"[..]),
+            ("d.pdf", "Scope", &b"%PDF-1.4 d"[..]),
+            ("outside.pdf", "", &b"%PDF-1.4 o"[..]),
+        ] {
+            let source = write_source(&std::env::temp_dir(), name, bytes);
+            backend.import_file("drive", source.to_str().unwrap(), folder).unwrap();
+        }
+        backend.write_extracted_text("drive", "Scope/d.pdf", "already extracted").unwrap();
+        fs::write(backend.documents_path().join("Scope/.hidden.pdf"), b"%PDF").unwrap();
+        let paths = |items: Vec<UnextractedDocument>| items.into_iter().map(|item| item.relative_path).collect::<Vec<_>>();
+
+        assert_eq!(paths(backend.unextracted_documents("drive", "Scope", "folder").unwrap()), vec!["Scope/Sub/c.docx", "Scope/b.pdf"]);
+        assert_eq!(paths(backend.unextracted_documents("drive", "Scope", "current_folder").unwrap()), vec!["Scope/Sub/c.docx", "Scope/b.pdf"]);
+        assert_eq!(paths(backend.unextracted_documents("drive", "Scope/b.pdf", "file").unwrap()), vec!["Scope/b.pdf"]);
+        assert!(backend.unextracted_documents("drive", "Scope/d.pdf", "file").unwrap().is_empty());
+        assert!(backend.unextracted_documents("drive", "Scope/a.txt", "file").unwrap().is_empty());
+        assert_eq!(paths(backend.unextracted_documents("drive", "", "drive").unwrap()), vec!["Scope/Sub/c.docx", "Scope/b.pdf", "outside.pdf"]);
+        let one = &backend.unextracted_documents("drive", "Scope/b.pdf", "file").unwrap()[0];
+        assert_eq!((one.location.as_str(), one.name.as_str()), ("drive", "b.pdf"));
+        assert_code(backend.unextracted_documents("trash", "", "folder"), "unsupported");
+        assert_code(backend.unextracted_documents("drive", "../x", "folder"), "path_traversal");
+
+        // Once extracted, it is no longer listed.
+        backend.write_extracted_text("drive", "Scope/b.pdf", "now extracted").unwrap();
+        assert_eq!(paths(backend.unextracted_documents("drive", "Scope", "folder").unwrap()), vec!["Scope/Sub/c.docx"]);
+    }
+
+    #[test]
+    fn a_restore_onto_a_taken_name_can_keep_both() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Plans").unwrap();
+        let source = write_source(&std::env::temp_dir(), "notes.txt", b"first");
+        backend.import_file("drive", source.to_str().unwrap(), "").unwrap();
+        let trashed = backend.delete_to_trash("drive", "notes.txt").unwrap();
+        let again = write_source(&std::env::temp_dir(), "notes.txt", b"second");
+        backend.import_file("drive", again.to_str().unwrap(), "").unwrap();
+
+        assert_code(backend.restore_from_trash(&trashed), "already_exists");
+        assert_eq!(backend.restore_from_trash_with(&trashed, RestoreChoice::KeepBoth).unwrap(), "notes 2.txt");
+        assert_eq!(fs::read(backend.documents_path().join("notes 2.txt")).unwrap(), b"first");
+        assert_eq!(fs::read(backend.documents_path().join("notes.txt")).unwrap(), b"second");
+
+        // The next one takes the next number; folders keep both too.
+        let third = backend.delete_to_trash("drive", "notes.txt").unwrap();
+        let fourth = write_source(&std::env::temp_dir(), "notes.txt", b"fourth");
+        backend.import_file("drive", fourth.to_str().unwrap(), "").unwrap();
+        assert_eq!(backend.restore_from_trash_with(&third, RestoreChoice::KeepBoth).unwrap(), "notes 3.txt");
+        let plans = backend.delete_to_trash("drive", "Plans").unwrap();
+        backend.create_folder("drive", "", "Plans").unwrap();
+        assert_eq!(backend.restore_from_trash_with(&plans, RestoreChoice::KeepBoth).unwrap(), "Plans 2");
+        // Without a conflict, Keep Both is a plain restore.
+        let lone = write_source(&std::env::temp_dir(), "lone.txt", b"l");
+        backend.import_file("drive", lone.to_str().unwrap(), "").unwrap();
+        let lone = backend.delete_to_trash("drive", "lone.txt").unwrap();
+        assert_eq!(backend.restore_from_trash_with(&lone, RestoreChoice::KeepBoth).unwrap(), "lone.txt");
+    }
+
+    #[test]
+    fn trash_shows_hidden_names_restores_them_only_under_a_new_name_and_can_delete_them() {
+        let (vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Work").unwrap();
+        fs::write(backend.documents_path().join("Work/.secret-notes"), b"hidden").unwrap();
+        let trashed = backend.delete_to_trash("drive", "Work/.secret-notes").unwrap();
+        fs::write(vault.root.join("trash/.DS_Store"), b"finder junk").unwrap();
+
+        let items = backend.list_trash().unwrap();
+        let hidden: Vec<&TrashItem> = items.iter().filter(|item| item.hidden_name).collect();
+        assert_eq!(hidden.len(), 1, "{items:?}");
+        assert_eq!(hidden[0].name, trashed);
+        assert!(items.iter().all(|item| item.name != ".manifest.json" && item.name != ".DS_Store"), "{items:?}");
+
+        // Never back under a dot name.
+        assert_code(backend.restore_from_trash(&trashed), "invalid_name");
+        assert_code(backend.restore_from_trash_with(&trashed, RestoreChoice::KeepBoth), "invalid_name");
+        assert_code(backend.restore_from_trash_with(&trashed, RestoreChoice::As(".still-hidden".into())), "invalid_name");
+        assert_code(backend.restore_from_trash_with(&trashed, RestoreChoice::As("a/b".into())), "invalid_name");
+        assert_eq!(
+            backend.restore_from_trash_with(&trashed, RestoreChoice::As("secret-notes.txt".into())).unwrap(),
+            "Work/secret-notes.txt"
+        );
+        assert_eq!(fs::read(backend.documents_path().join("Work/secret-notes.txt")).unwrap(), b"hidden");
+
+        // Delete permanently: gone, and its manifest entry with it.
+        fs::write(backend.documents_path().join("Work/.again"), b"x").unwrap();
+        let again = backend.delete_to_trash("drive", "Work/.again").unwrap();
+        backend.delete_from_trash(&again).unwrap();
+        assert!(!vault.root.join("trash").join(&again).exists());
+        assert!(backend.list_trash().unwrap().iter().all(|item| item.name != again));
+        assert_code(backend.delete_from_trash(&again), "not_found");
+        assert_code(backend.delete_from_trash(".manifest.json"), "unsupported");
+        assert_code(backend.delete_from_trash("../documents"), "invalid_name");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_linked_trash_entry_removes_the_link_only() {
+        let (vault, backend) = TestVault::new();
+        let outside = std::env::temp_dir().join(format!("arxship-outside-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, vault.root.join("trash/.venv-link")).unwrap();
+        backend.delete_from_trash(".venv-link").unwrap();
+        assert!(fs::symlink_metadata(vault.root.join("trash/.venv-link")).is_err());
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep", "the link target was touched");
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn search_matches_names_only_like_finder() {
         let (_vault, backend) = TestVault::new();
         backend.create_folder("drive", "", "_bugtest-area").unwrap();
         backend.create_folder("drive", "_bugtest-area", "Sub").unwrap();
@@ -11671,13 +11976,11 @@ mod tests {
             names.sort();
             names
         };
-        // Inside the folder: only what matches below it.
+        // Names only, at any depth, from anywhere.
         assert_eq!(names(backend.search("drive", "_bugtest-area", "bugtest", "folder").unwrap()), vec!["bugtest-notes.txt"]);
-        // A path below the searched folder still matches.
-        assert_eq!(names(backend.search("drive", "_bugtest-area", "sub/memo", "folder").unwrap()), vec!["memo.txt"]);
-        // From the Drive root, folders inside the searched area still match
-        // by path (search_finds_nested_and_hides_dotfiles), so all of it does.
-        assert_eq!(names(backend.search("drive", "", "bugtest", "folder").unwrap()).len(), 5);
+        assert_eq!(names(backend.search("drive", "", "bugtest", "folder").unwrap()), vec!["_bugtest-area", "bugtest-notes.txt"]);
+        assert_eq!(names(backend.search("drive", "", "memo", "folder").unwrap()), vec!["memo.txt"]);
+        assert!(backend.search("drive", "", "sub/memo", "folder").unwrap().is_empty());
     }
 
     #[test]

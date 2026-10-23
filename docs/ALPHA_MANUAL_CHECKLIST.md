@@ -19,6 +19,8 @@ Hanya hal yang tidak bisa diuji otomatis: jendela app, login asli, Keychain macO
 | 11 | Version History file itu | Terbuka dengan nama baru; versi import ditandai *current*; tidak ada versi baru karena rename | ☐ |
 | 12 | Tutup app sepenuhnya, buka lagi | Masih masuk tanpa mengetik password (sesi dari Keychain) | ☐ |
 | 13 | Hentikan Ollama (`ollama stop` / tutup app Ollama), Ask sekali | Pesan jelas *Start Ollama Local…*, app tidak hang; nyalakan Ollama lagi | ☐ |
+| 13b | Di folder uji: hapus sebuah file ke Trash, buat file bernama sama di tempat asalnya, lalu **Restore** dari Trash | Muncul pilihan **Keep Both**; hasilnya `nama 2.ext` di tempat asal | ☐ |
+| 13c | Di folder uji: Ask tentang PDF/DOCX yang belum di-Extract | Di bawah jawaban: "N documents need text extraction"; **Extract now** lalu **Ask again** memakai teksnya | ☐ |
 | 14 | Sign out | Kembali ke tampilan langkah 1; buka ulang app → harus login lagi | ☐ |
 | 15 | ⋯ → **Settings…** | Bagian Backup: "Last backup: never" dan banner pengingat (belum pernah backup) | ☐ |
 | 16 | **Back Up…** → simpan ke folder di Mac ini | Peringatan merah "does not protect your data if this Mac is lost…"; tombol Back Up mati sampai password 2× cocok, lolos aturan, dan centang "I understand…" | ☐ |

@@ -10,6 +10,8 @@ A tester can:
 
 - open a local ARXSHIP Drive
 - create folders, import files, rename, move, trash, restore, search, and inspect files
+
+Search matches item names only, like Finder (not the folders above an item, and not a path). Trash lists items whose name starts with a dot, marked "hidden name": they come back only with Restore As… under a name without the dot, or are deleted permanently after a confirmation. A restore onto a name that is taken offers Keep Both ("name 2.ext"). See [CHANGELOG.md](CHANGELOG.md).
 - extract text from a PDF in the Inspector
 - sign in, ask a question about the selected file, folder, or Drive
 - turn one clear file request into a typed proposal

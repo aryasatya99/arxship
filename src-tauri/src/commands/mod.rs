@@ -284,18 +284,48 @@ pub(crate) mod finder {
     }
 
     pub fn restore_from_trash(drive: &DriveService, token: &str, trash_name: &str) -> Result<String, StorageError> {
-        // The line names where the item returns to (its original location).
-        let location = drive
+        restore_from_trash_with(drive, token, trash_name, crate::storage::RestoreChoice::Original)
+    }
+
+    /// Where a Trash item came from (the audit line names it).
+    fn trash_origin(drive: &DriveService, trash_name: &str) -> String {
+        drive
             .list_trash()
             .ok()
             .and_then(|items| items.into_iter().find(|item| item.name == trash_name))
             .map(|item| item.location)
-            .unwrap_or_else(|| "trash".to_string());
+            .unwrap_or_else(|| "trash".to_string())
+    }
+
+    pub fn restore_from_trash_with(
+        drive: &DriveService,
+        token: &str,
+        trash_name: &str,
+        choice: crate::storage::RestoreChoice,
+    ) -> Result<String, StorageError> {
+        // The line names where the item returns to (its original location).
+        let location = trash_origin(drive, trash_name);
+        let mut target = vec![("trash", quoted(trash_name))];
+        match &choice {
+            crate::storage::RestoreChoice::Original => {}
+            crate::storage::RestoreChoice::KeepBoth => target.push(("choice", "keep_both".to_string())),
+            crate::storage::RestoreChoice::As(_) => target.push(("choice", "as".to_string())),
+        }
         audited(
             drive, token, "trash_restore", &location,
-            vec![("trash", quoted(trash_name))],
-            || drive.restore_from_trash(trash_name),
+            target,
+            || drive.restore_from_trash_with(trash_name, choice),
             |restored| vec![("path", quoted(restored))],
+        )
+    }
+
+    pub fn delete_from_trash(drive: &DriveService, token: &str, trash_name: &str) -> Result<(), StorageError> {
+        let location = trash_origin(drive, trash_name);
+        audited(
+            drive, token, "trash_delete", &location,
+            vec![("trash", quoted(trash_name))],
+            || drive.delete_from_trash(trash_name),
+            |_| Vec::new(),
         )
     }
 
@@ -414,6 +444,16 @@ pub(crate) mod finder {
     /// the scope, location, or path is looked at.
     pub fn collect_rag_sources(drive: &DriveService, token: &str, location: &str, path: &str, scope: &str) -> Result<Vec<RagSource>, StorageError> {
         private_read(drive, token, || drive.collect_rag_sources(location, path, scope))
+    }
+
+    pub fn unextracted_documents(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        scope: &str,
+    ) -> Result<Vec<crate::storage::UnextractedDocument>, StorageError> {
+        private_read(drive, token, || drive.unextracted_documents(location, path, scope))
     }
 
     /// Version history (phase 4): ids, hashes, sizes, and times. Refused
@@ -581,10 +621,27 @@ pub fn list_trash() -> Result<Vec<TrashItem>, StorageError> {
     })
 }
 
+/// Restore a Trash item. `choice`: none or "original" (refused when the
+/// name is taken or hidden), "keep_both" ("name 2.ext"), or "as" with
+/// `new_name` (Restore As…, never a name starting with a dot).
 #[tauri::command]
-pub fn restore_item(trash_name: String) -> Result<String, StorageError> {
+pub fn restore_item(trash_name: String, choice: Option<String>, new_name: Option<String>) -> Result<String, StorageError> {
+    let choice = match choice.as_deref() {
+        None | Some("original") => crate::storage::RestoreChoice::Original,
+        Some("keep_both") => crate::storage::RestoreChoice::KeepBoth,
+        Some("as") => crate::storage::RestoreChoice::As(new_name.unwrap_or_default()),
+        Some(_) => return Err(StorageError::invalid_path("Restore choice is invalid")),
+    };
     authorized(|token| {
-        finder::restore_from_trash(&DriveService::local()?, token, &trash_name)
+        finder::restore_from_trash_with(&DriveService::local()?, token, &trash_name, choice)
+    })
+}
+
+/// Delete one Trash item permanently (the window asks first).
+#[tauri::command]
+pub fn delete_trash_item(trash_name: String) -> Result<(), StorageError> {
+    authorized(|token| {
+        finder::delete_from_trash(&DriveService::local()?, token, &trash_name)
     })
 }
 
@@ -610,6 +667,18 @@ pub fn collect_rag_sources(
 ) -> Result<Vec<RagSource>, StorageError> {
     authorized(|token| {
         finder::collect_rag_sources(&DriveService::local()?, token, &location, &relative_path, &scope)
+    })
+}
+
+/// PDF and DOCX files in an Ask scope that still need text extraction.
+#[tauri::command]
+pub fn unextracted_documents(
+    location: String,
+    relative_path: String,
+    scope: String,
+) -> Result<Vec<crate::storage::UnextractedDocument>, StorageError> {
+    authorized(|token| {
+        finder::unextracted_documents(&DriveService::local()?, token, &location, &relative_path, &scope)
     })
 }
 
@@ -2874,6 +2943,14 @@ mod audit_tests {
         expect(last(&base), "trash", "success", &[("path", "Folder/b.txt"), ("trash", &trash)]);
         finder::restore_from_trash(&drive, &session, &trash).unwrap();
         expect(last(&base), "trash_restore", "success", &[("trash", &trash), ("path", "Folder/b.txt"), ("drive", "drive"), ("location", "drive")]);
+        // Keep Both and a permanent delete are one audited line each.
+        let again = finder::delete_to_trash(&drive, &session, "drive", "Folder/b.txt").unwrap();
+        fs::write(documents.join("Folder/b.txt"), b"a newer b").unwrap();
+        finder::restore_from_trash_with(&drive, &session, &again, crate::storage::RestoreChoice::KeepBoth).unwrap();
+        expect(last(&base), "trash_restore", "success", &[("trash", &again), ("choice", "keep_both"), ("path", "Folder/b 2.txt")]);
+        let doomed = finder::delete_to_trash(&drive, &session, "drive", "Folder/b 2.txt").unwrap();
+        finder::delete_from_trash(&drive, &session, &doomed).unwrap();
+        expect(last(&base), "trash_delete", "success", &[("trash", &doomed)]);
 
         // K. a failed mutation is recorded as failed, never as success.
         assert!(finder::rename(&drive, &session, "drive", "missing.txt", "x.txt").is_err());

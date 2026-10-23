@@ -220,6 +220,30 @@ pub(crate) fn window_line(kind: &str, name: &str, message: &str, location: &str,
     Some(line)
 }
 
+/// Refusals a person causes and reads on screen (a taken name, a wrong
+/// password): logged, but they are not failures.
+const EXPECTED_CODES: &[&str] = &[
+    "invalid_name", "already_exists", "invalid_path", "path_traversal", "not_found", "not_a_directory", "not_a_file",
+    "wrong_password", "password_reused", "cancelled", "conflict", "unsupported", "rate_limited",
+];
+/// Conditions worth a look that are not ARXSHIP failing (an ended session,
+/// a busy vault, a damaged backup file).
+const ATTENTION_CODES: &[&str] = &[
+    "unauthorized", "unauthenticated", "timeout", "busy", "outside_root", "backup_corrupt", "unsupported_version",
+    "link_outside_vault", "interrupted",
+];
+
+/// The level for a window error by its name: a Rust refusal is
+/// `StorageError_<code>`; anything else (a TypeError, an unknown code) is
+/// a real failure.
+pub(crate) fn window_level(name: &str) -> &'static str {
+    match name.strip_prefix("StorageError_") {
+        Some(code) if EXPECTED_CODES.contains(&code) => "INFO",
+        Some(code) if ATTENTION_CODES.contains(&code) => "WARN",
+        _ => "ERROR",
+    }
+}
+
 /// The window reports an error (an uncaught exception, a rejected promise,
 /// or console.error). Nothing is returned; nothing of it is trusted.
 #[tauri::command]
@@ -228,7 +252,7 @@ pub fn log_window_error(kind: String, name: String, message: String, location: S
         return;
     }
     if let Some(line) = window_line(&kind, &name, &message, &location, &stack) {
-        write("ERROR", "window", &line);
+        write(window_level(&name), "window", &line);
     }
 }
 
@@ -328,6 +352,19 @@ mod tests {
         let exit = lib.find("tauri::RunEvent::Exit").expect("the exit event is handled");
         assert!(lib[exit..].contains("app_log::write(\"INFO\", \"app\", \"stopped\")"), "stop is logged on exit");
         assert!(!lib.contains(".run(tauri::generate_context!())"), "run(context) exits without returning");
+    }
+
+    #[test]
+    fn expected_refusals_are_info_or_warn_and_only_real_failures_are_error() {
+        for code in ["invalid_name", "already_exists", "invalid_path", "not_found", "wrong_password", "cancelled", "conflict"] {
+            assert_eq!(window_level(&format!("StorageError_{code}")), "INFO", "{code}");
+        }
+        for code in ["unauthorized", "timeout", "busy", "backup_corrupt"] {
+            assert_eq!(window_level(&format!("StorageError_{code}")), "WARN", "{code}");
+        }
+        for name in ["StorageError_io", "StorageError_audit_failed", "StorageError_something_new", "TypeError", "Error", ""] {
+            assert_eq!(window_level(name), "ERROR", "{name}");
+        }
     }
 
     #[test]

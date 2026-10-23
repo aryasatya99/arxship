@@ -53,6 +53,9 @@ export function installTauriMock(): void {
     verifyCorrupt: false,
     /** Links out of the vault a backup left out (Rust counts, never names them). */
     skippedLinks: 0,
+    /** PDF/DOCX in an Ask scope without extracted text. */
+    unextracted: [] as { location: string; relative_path: string; name: string }[],
+    extractFails: [] as string[],
     orphans: { users: 1, documents: 2, chunks: 5 },
     /** Answer the index calls as the API does when the vault cannot be read. */
     vaultUnreadable: false,
@@ -62,6 +65,7 @@ export function installTauriMock(): void {
     failNext: null as unknown,
     listDelay: null as unknown,
     searchDelay: null as unknown,
+    trash: null as unknown,
   };
   type Entry = { name: string; kind: "folder" | "file"; size_bytes: number };
   const drive: Record<string, Entry[]> = {
@@ -100,7 +104,7 @@ export function installTauriMock(): void {
     }
   };
   const findEntry = (path: string) => (drive[parentOf(path)] ?? []).find((entry) => entry.name === baseName(path));
-  Object.assign(state, { drive, failNext, listDelay, searchDelay });
+  Object.assign(state, { drive, failNext, listDelay, searchDelay, trash });
   const stopAsk = (run: AskRun) => {
     run.cancelled = true;
     run.release?.();
@@ -231,14 +235,47 @@ export function installTauriMock(): void {
       trash.push({ name: trashName, location: "drive", original_path: path, kind: entry.kind, size_bytes: entry.size_bytes, modified_unix: Math.floor(now / 1000) });
       return path;
     },
-    list_trash: () => trash.slice(),
+    list_trash: () => trash.map((entry) => ({ ...entry, hidden_name: entry.name.startsWith(".") })),
+    // Like Rust: a taken name is refused unless keep_both ("name 2.ext");
+    // a dot name comes back only under a new name (choice "as").
     restore_item: (args) => {
       failing("restore_item");
       const index = trash.findIndex((entry) => entry.name === args.trashName);
       if (index < 0) throw { code: "not_found", message: "Item not found in Trash" };
-      const [entry] = trash.splice(index, 1);
-      (drive[parentOf(entry.original_path)] ??= []).push({ name: baseName(entry.original_path), kind: entry.kind, size_bytes: entry.size_bytes });
-      return entry.original_path;
+      const entry = trash[index];
+      const parent = parentOf(entry.original_path);
+      const siblings = (drive[parent] ??= []);
+      let name = baseName(entry.original_path);
+      if (args.choice === "as") {
+        name = String(args.newName ?? "").trim();
+        if (!name || name.startsWith(".")) throw { code: "invalid_name", message: "Names that start with a dot are hidden in ARXSHIP. Choose another name." };
+      } else if (name.startsWith(".") || entry.name.startsWith(".")) {
+        throw { code: "invalid_name", message: "This item has a hidden name. Use Restore As\u2026 to give it a name." };
+      }
+      if (siblings.some((other) => other.name === name)) {
+        if (args.choice !== "keep_both") throw { code: "already_exists", message: "An item with this name already exists in the original location" };
+        const dot = name.lastIndexOf(".");
+        const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+        let n = 2;
+        while (siblings.some((other) => other.name === `${stem} ${n}${ext}`)) n += 1;
+        name = `${stem} ${n}${ext}`;
+      }
+      trash.splice(index, 1);
+      siblings.push({ name, kind: entry.kind as "file" | "folder", size_bytes: entry.size_bytes });
+      return join(parent, name);
+    },
+    unextracted_documents: () => state.unextracted,
+    extract_document_text: async (args) => {
+      await sleep(30);
+      if (state.extractFails.includes(String(args.relativePath))) throw { code: "io", message: "The document could not be read" };
+      state.unextracted = state.unextracted.filter((doc: { relative_path: string }) => doc.relative_path !== args.relativePath);
+      return { saved_path: "extracted/x.txt", text: "text", truncated: false, failed_units: 0 };
+    },
+    delete_trash_item: (args) => {
+      const index = trash.findIndex((entry) => entry.name === args.trashName);
+      if (index < 0) throw { code: "not_found", message: "Trash item does not exist" };
+      trash.splice(index, 1);
+      return null;
     },
     search_drive: async (args) => {
       failing("search_drive");

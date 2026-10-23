@@ -152,3 +152,40 @@ test("after a long question the answer is scrolled into view when it arrives", a
   await expect(card(page).locator(".ai-answer")).toHaveText("THE ANSWER");
   await expect(card(page).locator(".ai-answer")).toBeInViewport();
 });
+
+test("PDF/DOCX that Ask could not read: a count, Extract now, then Ask again", async ({ page }) => {
+  const reply = [phase("indexing"), phase("searching"), sources, phase("thinking"), phase("writing"), answer("No vendor reference found."), done];
+  await start(page, [reply, reply]);
+  await page.evaluate(() => {
+    const state = (window as any).__mock.state;
+    state.unextracted = [
+      { location: "drive", relative_path: "Projects/memo.docx", name: "memo.docx" },
+      { location: "drive", relative_path: "Projects/scan.pdf", name: "scan.pdf" },
+      { location: "drive", relative_path: "Projects/broken.pdf", name: "broken.pdf" },
+    ];
+    state.extractFails = ["Projects/broken.pdf"];
+  });
+  await ask(page, "What is the vendor reference?");
+  const notice = page.locator("#ai-extract-notice");
+  await expect(notice).toContainText("3 documents need text extraction");
+  await expect(notice).not.toContainText("memo.docx");
+
+  await notice.getByRole("button", { name: "Extract now" }).click();
+  await expect(notice).toContainText("Text extracted from 2 documents; 1 could not be extracted. Ask again to include them.");
+  expect((await calls(page, "extract_document_text")).map((args: any) => args.relativePath)).toEqual([
+    "Projects/memo.docx", "Projects/scan.pdf", "Projects/broken.pdf",
+  ]);
+
+  await notice.getByRole("button", { name: "Ask again" }).click();
+  await expect.poll(async () => (await calls(page, "ask_chat_stream")).length).toBe(2);
+  expect((await calls(page, "ask_chat_stream"))[1].payload.prompt).toBe("What is the vendor reference?");
+  // Only the broken one is left: the new question says so.
+  await expect(page.locator("#ai-extract-notice")).toContainText("1 document needs text extraction");
+});
+
+test("no notice when everything in scope is readable", async ({ page }) => {
+  await start(page, [[phase("indexing"), phase("searching"), sources, phase("thinking"), answer("Fine."), done]]);
+  await ask(page, "What is the reference?");
+  await expect(card(page).locator(".ai-answer")).toHaveText("Fine.");
+  await expect(page.locator("#ai-extract-notice")).toHaveCount(0);
+});

@@ -183,6 +183,7 @@ import {
   ASK_TOO_LARGE,
   indexingNotice,
   type AskScope,
+  type AskContext,
   type RagSource,
 } from "./ask.ts";
 import {
@@ -200,6 +201,16 @@ import {
 } from "./askStream.ts";
 import { installWindowErrorLog } from "./windowErrors.ts";
 import { menuPosition } from "./menuPosition.ts";
+import { extractDoneText, extractNoticeText, extractProgressText, type UnextractedDocument } from "./askExtract.ts";
+import {
+  HIDDEN_NAME_BADGE,
+  deletePermanentlyMessage,
+  keepBothMessage,
+  nameIsTaken,
+  restoreAsSuggestion,
+  trashMenuActions,
+  type TrashMenuAction,
+} from "./trash.ts";
 
 // Errors in the window go to the app's log file, scrubbed (docs/BUG_REPORT.md).
 installWindowErrorLog((report) => void tauriInvoke("log_window_error", report).catch(() => {}));
@@ -246,6 +257,8 @@ type FileSystemItem = {
 
 type TrashItem = {
   name: string;
+  /** Starts with a dot: shown here only, restored only under a new name. */
+  hidden_name?: boolean;
   location: string;
   original_path: string;
   kind: "folder" | "file";
@@ -1006,24 +1019,77 @@ async function restoreSelectedTrashItem() {
   if (!item) return;
 
   try {
-    const restoredPath = await invoke<string>("restore_item", {
-      trashName: item.name,
-    });
-
-    const refreshed = await reloadCurrent();
-
-    if (refreshed && statusEl) {
-      const place = isLocationId(item.location)
-        ? locationLabel(item.location)
-        : "ARXSHIP Drive";
-      statusEl.textContent = `Restored to ${place} / ${restoredPath}.`;
-    }
+    await finishRestore(item, await invoke<string>("restore_item", { trashName: item.name }));
   } catch (error) {
+    // The name is taken where it came from: offer to keep both.
+    if (nameIsTaken(error)) {
+      const choice = await buildDialog({
+        title: keepBothMessage(item.name),
+        confirmLabel: "Keep Both",
+        showInput: false,
+      });
+      if (choice === null) {
+        if (statusEl) statusEl.textContent = `Restore error: ${errorText(error)}`;
+        return;
+      }
+      await restoreTrashItemWith(item, { choice: "keep_both" });
+      return;
+    }
     console.error("[ARXSHIP] Restore failed:", error);
 
     if (statusEl) {
       statusEl.textContent = `Restore error: ${errorText(error)}`;
     }
+  }
+}
+
+/** Restore As…: a name that starts with a dot is refused (by Rust too). */
+async function restoreSelectedTrashItemAs() {
+  const item = selectedTrashItem;
+  if (!item) return;
+  const name = await promptDialog("Restore As", restoreAsSuggestion(item.name), "New name");
+  if (!name?.trim()) return;
+  await restoreTrashItemWith(item, { choice: "as", newName: name.trim() });
+}
+
+async function restoreTrashItemWith(item: TrashItem, args: { choice: "keep_both" | "as"; newName?: string }) {
+  try {
+    await finishRestore(item, await invoke<string>("restore_item", { trashName: item.name, ...args }));
+  } catch (error) {
+    console.error("[ARXSHIP] Restore failed:", error);
+    if (statusEl) statusEl.textContent = `Restore error: ${errorText(error)}`;
+  }
+}
+
+async function finishRestore(item: TrashItem, restoredPath: string) {
+  const refreshed = await reloadCurrent();
+
+  if (refreshed && statusEl) {
+    const place = isLocationId(item.location)
+      ? locationLabel(item.location)
+      : "ARXSHIP Drive";
+    statusEl.textContent = `Restored to ${place} / ${restoredPath}.`;
+  }
+}
+
+async function deleteSelectedTrashItem() {
+  const item = selectedTrashItem;
+  if (!item) return;
+  const confirmed = await buildDialog({
+    title: deletePermanentlyMessage(item.name),
+    confirmLabel: "Delete Permanently",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  try {
+    await invoke("delete_trash_item", { trashName: item.name });
+    selectedTrashItem = null;
+    const refreshed = await reloadCurrent();
+    if (refreshed && statusEl) statusEl.textContent = "Deleted permanently.";
+  } catch (error) {
+    console.error("[ARXSHIP] Delete permanently failed:", error);
+    if (statusEl) statusEl.textContent = `Delete error: ${errorText(error)}`;
   }
 }
 
@@ -1093,6 +1159,13 @@ function renderTrashItems(filter = "") {
     const name = document.createElement("div");
     name.className = "document-name";
     name.textContent = itemData.name;
+    if (itemData.hidden_name) {
+      const badge = document.createElement("span");
+      badge.className = "hidden-name-badge";
+      badge.textContent = HIDDEN_NAME_BADGE;
+      name.appendChild(document.createTextNode(" "));
+      name.appendChild(badge);
+    }
 
     const meta = document.createElement("div");
     meta.className = "document-meta";
@@ -3032,13 +3105,15 @@ function showContextMenu(x: number, y: number) {
 
     menu.innerHTML = "";
 
-    addMenuItem(menu, "Restore", () => {
-      void restoreSelectedTrashItem();
-    });
-
-    addMenuItem(menu, "Get Info", () => {
-      renderTrashInspector(trashItem);
-    });
+    const actions: Record<TrashMenuAction, () => void> = {
+      Restore: () => void restoreSelectedTrashItem(),
+      "Restore As…": () => void restoreSelectedTrashItemAs(),
+      "Delete Permanently…": () => void deleteSelectedTrashItem(),
+      "Get Info": () => renderTrashInspector(trashItem),
+    };
+    for (const action of trashMenuActions(trashItem)) {
+      addMenuItem(menu, action, actions[action]);
+    }
 
     placeContextMenu(menu as HTMLElement, x, y);
     return;
@@ -3147,6 +3222,67 @@ function hideContextMenu() {
 }
 
 const askCoordinator = createAskCoordinator();
+
+/**
+ * Under the answer: how many PDF/DOCX files in the question's scope Ask
+ * could not read, with Extract now (the existing sandboxed extractor, one
+ * file at a time) and then Ask again. Counts only: no file names in it.
+ */
+async function showExtractNotice(card: HTMLElement, context: AskContext, prompt: string, epoch: number): Promise<void> {
+  let pending: UnextractedDocument[];
+  try {
+    pending = await privateInvoke<UnextractedDocument[]>("unextracted_documents", {
+      location: context.location,
+      relativePath: context.relativePath,
+      scope: context.scope,
+    });
+  } catch {
+    return;
+  }
+  const text = extractNoticeText(pending.length);
+  if (!text || auth.epoch !== epoch || !card.isConnected) return;
+  document.querySelector("#ai-extract-notice")?.remove();
+
+  const notice = document.createElement("div");
+  notice.id = "ai-extract-notice";
+  notice.className = "ai-extract-notice";
+  const line = document.createElement("p");
+  line.textContent = text;
+  const extract = document.createElement("button");
+  extract.type = "button";
+  extract.className = "secondary-button";
+  extract.textContent = "Extract now";
+  extract.addEventListener("click", async () => {
+    extract.disabled = true;
+    let done = 0;
+    let failed = 0;
+    for (const [index, document_] of pending.entries()) {
+      if (auth.epoch !== epoch || !notice.isConnected) return;
+      line.textContent = extractProgressText(index + 1, pending.length);
+      try {
+        await whileSignedIn(
+          invoke("extract_document_text", { location: document_.location, relativePath: document_.relative_path }),
+          epoch,
+        );
+        done += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    line.textContent = extractDoneText(done, failed);
+    extract.remove();
+    if (done > 0) {
+      const again = document.createElement("button");
+      again.type = "button";
+      again.className = "secondary-button";
+      again.textContent = "Ask again";
+      again.addEventListener("click", () => void askArxship(prompt));
+      notice.appendChild(again);
+    }
+  });
+  notice.append(line, extract);
+  card.after(notice);
+}
 
 /** The answer card while a question streams (M2): text only, never HTML. */
 function renderAskStream(card: HTMLElement, state: AskStreamState, provider: ProviderId, onStop: () => void): void {
@@ -3852,6 +3988,7 @@ async function askArxship(prompt: string) {
   if (previous !== null) void tauriInvoke("ask_cancel", { id: previous }).catch(() => {});
 
   document.querySelector("#ai-result")?.remove();
+  document.querySelector("#ai-extract-notice")?.remove();
   document.querySelector("#ai-question")?.remove();
 
   const question = document.createElement("div");
@@ -3950,6 +4087,9 @@ async function askArxship(prompt: string) {
     // Rust sends the question with its own session (phase 6), and hands
     // back one checked event at a time (streaming M2).
     const request = askRequest("ask_chat_stream", canReadPrivate(auth), payload);
+
+    // Ask reads PDF and DOCX only once extracted: say how many are not.
+    if (!("error" in request)) void showExtractNotice(loading, context, prompt, askEpoch);
 
     if ("error" in request) {
       showAskMessage(loading, request.error);
@@ -5126,6 +5266,7 @@ function clearPrivateState(): void {
   versionHistoryBody()?.replaceChildren();
   document.querySelector("#ai-question")?.remove();
   document.querySelector("#ai-result")?.remove();
+  document.querySelector("#ai-extract-notice")?.remove();
   document.querySelector("#ai-panel")?.classList.remove("has-thread");
   const input = document.querySelector<HTMLInputElement>("#ai-input");
   const send = document.querySelector<HTMLButtonElement>("#ai-send");

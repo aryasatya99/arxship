@@ -93,7 +93,7 @@ await check("private reads are listed for phases 3–4 and carry no session (pha
   const planned = [
     "list_directory", "get_item_metadata", "search_drive", "tagged_drive_items", "drive_tag_map",
     "item_tags", "list_trash", "list_file_versions", "read_file_version", "file_version_status",
-    "collect_rag_sources", "open_item",
+    "collect_rag_sources", "unextracted_documents", "open_item",
   ];
   assert(JSON.stringify([...PRIVATE_READ_COMMANDS].sort()) === JSON.stringify([...planned].sort()), "planned set");
   for (const command of [...PRIVATE_READ_COMMANDS, ...SESSION_READ_COMMANDS]) {
