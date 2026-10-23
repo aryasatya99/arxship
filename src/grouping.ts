@@ -65,6 +65,19 @@ function startOfDay(date: Date): number {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
 }
 
+const MONTH_LABELS = new Map<string, string>();
+
+/** "September 2026". Formatting a date is slow; each month is formatted once. */
+function monthLabel(date: Date): string {
+  const key = `${date.getFullYear()}-${date.getMonth()}`;
+  let label = MONTH_LABELS.get(key);
+  if (label === undefined) {
+    label = date.toLocaleString("en-US", { month: "long", year: "numeric" });
+    MONTH_LABELS.set(key, label);
+  }
+  return label;
+}
+
 /** Today, Yesterday, Previous 7 Days, Previous 30 Days, then by month (local time). */
 export function dateGroup(modifiedUnix: number, now: Date): { key: string; label: string; rank: number } {
   if (!modifiedUnix) return { key: "unknown", label: "Unknown Date", rank: Number.MAX_SAFE_INTEGER };
@@ -75,7 +88,7 @@ export function dateGroup(modifiedUnix: number, now: Date): { key: string; label
   if (day >= today - DAY) return { key: "yesterday", label: "Yesterday", rank: 1 };
   if (day >= today - 7 * DAY) return { key: "week", label: "Previous 7 Days", rank: 2 };
   if (day >= today - 30 * DAY) return { key: "month", label: "Previous 30 Days", rank: 3 };
-  const label = modified.toLocaleString("en-US", { month: "long", year: "numeric" });
+  const label = monthLabel(modified);
   const months = (now.getFullYear() - modified.getFullYear()) * 12 + (now.getMonth() - modified.getMonth());
   return { key: `${modified.getFullYear()}-${modified.getMonth() + 1}`, label, rank: 4 + Math.max(0, months) };
 }

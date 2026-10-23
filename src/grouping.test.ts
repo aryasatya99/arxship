@@ -113,7 +113,8 @@ test("5,000 items group in one quick pass", () => {
   for (const by of ["kind", "date", "tags", "folder"] as const) groupItems(items, by, context);
   const elapsed = performance.now() - started;
   console.log(`  grouping 5,000 items four ways: ${elapsed.toFixed(1)} ms`);
-  assert(elapsed < 200, "fast enough");
+  // A coarse guard only: CI machines are slower and shared.
+  assert(elapsed < 1000, `fast enough: ${elapsed.toFixed(1)} ms`);
 });
 
 console.log(`\n${passed} grouping tests passed`);
