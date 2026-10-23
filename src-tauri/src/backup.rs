@@ -475,8 +475,8 @@ impl LocalStorageBackend {
 }
 
 /// Check an archive: password, every chunk's authentication, the manifest,
-/// and every entry's kind, size, and hash. Nothing is written.
-#[cfg(test)]
+/// and every entry's kind, size, and hash. Nothing is written. Settings →
+/// Verify backup… (commands/backup.rs) uses it as is.
 pub fn verify_backup(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
     read_archive(path, password, None)
 }
@@ -1021,7 +1021,6 @@ fn checked_manifest(manifest: &BackupManifest) -> Result<BTreeMap<&str, &Manifes
 /// Decrypt and check an archive. With `unpack_to` (an empty private folder),
 /// the vault entries are also written there, never through a link, and the
 /// result is compared with the manifest once more.
-#[cfg(test)]
 fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
     let cancel = AtomicBool::new(false);
     read_archive_with(path, password, unpack_to, &Progress::new(&|_| {}, &cancel), "verifying")

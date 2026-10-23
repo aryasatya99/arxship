@@ -17,6 +17,9 @@ import {
   progressView,
   restoreConsequence,
   SAME_VOLUME_WARNING,
+  VERIFY_OK,
+  verifyFailure,
+  verifyRows,
   STAGES,
   type BackupProgress,
 } from "./backup.ts";
@@ -138,6 +141,21 @@ test("index replies: refusals are shown as the API words them", () => {
   assert(indexReplyError({ status: 409, body: { detail: "The vault's accounts cannot be read." } }) === "The vault's accounts cannot be read.", "409");
   assert(indexReplyError({ status: 401, body: null })?.includes("Sign in again") === true, "401");
   assert(indexReplyError({ status: 503, body: null })?.includes("Start the ARXSHIP API") === true, "down");
+});
+
+test("Verify shows what was checked and fails with Rust's own message", () => {
+  const rows = verifyRows({
+    format_version: 1, app_version: "0.1.0", created_utc: "2026-10-23T00:00:00Z",
+    embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000,
+  });
+  const labels = rows.map(([label]) => label).join(",");
+  assert(labels === "Backed up,Files checked,Size,Made by,Format,Search model", labels);
+  assert(rows[1][1] === "3000" && rows[4][1] === "version 1" && rows[5][1] === "nomic-embed-text", JSON.stringify(rows));
+  assert(verifyRows({ format_version: 1, app_version: "0.1.0", created_utc: "x", embedding_model: "", files: 0, bytes: 0 })[5][1] === "none recorded", "no model");
+  assert(VERIFY_OK.includes("Nothing was changed"), VERIFY_OK);
+  assert(verifyFailure({ code: "wrong_password", message: "The password does not open this backup." }) ===
+    "Verify failed: The password does not open this backup.", "wrong password");
+  assert(verifyFailure("boom") === "Verify failed: The backup could not be read.", "unknown error");
 });
 
 console.log(`${passed} passed`);

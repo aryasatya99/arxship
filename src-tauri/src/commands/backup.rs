@@ -14,8 +14,8 @@ use super::finder;
 use crate::drive::DriveService;
 use crate::native_session;
 use crate::storage::{
-    read_backup_summary, BackupSummary, LocalStorageBackend, PreviousVault, Progress, ProgressEvent, RestoreSummary,
-    StorageError, VerifiedBackup,
+    read_backup_summary, verify_backup, BackupSummary, LocalStorageBackend, PreviousVault, Progress, ProgressEvent,
+    RestoreSummary, StorageError, VerifiedBackup,
 };
 
 pub const PROGRESS_EVENT: &str = "vault-backup-progress";
@@ -25,6 +25,9 @@ pub const PROGRESS_EVENT: &str = "vault-backup-progress";
 pub struct BackupTargets {
     destination: Mutex<Option<PathBuf>>,
     source: Mutex<Option<PathBuf>>,
+    /// Settings → Verify backup: its own slot, never Restore's `source`, so
+    /// a file chosen to verify can never be restored by mistake.
+    verify: Mutex<Option<PathBuf>>,
     cancel: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
 }
@@ -144,6 +147,47 @@ pub async fn choose_backup_file(
     Ok(Some(file_name))
 }
 
+/// Settings → Verify backup…, step 1: choose the file (read-only).
+#[tauri::command]
+pub async fn choose_verify_file(
+    app: tauri::AppHandle,
+    targets: tauri::State<'_, BackupTargets>,
+) -> Result<Option<String>, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
+    let mut dialog = app.dialog().file().add_filter("ARXSHIP backup", &["arxbackup"]);
+    if let Some(folder) = last_folder(&app).or_else(dirs::document_dir) {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_pick_file() else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|_| StorageError::invalid_path("Choose a file on this Mac"))?;
+    let file_name = file_label(&path);
+    *targets.verify.lock().unwrap() = Some(path);
+    Ok(Some(file_name))
+}
+
+/// Step 2: read the whole backup with the password and check every file
+/// against its manifest. Nothing is unpacked or changed; the file stays
+/// chosen, so a mistyped password can be tried again.
+#[tauri::command]
+pub async fn verify_backup_file(
+    targets: tauri::State<'_, BackupTargets>,
+    password: String,
+) -> Result<VerifiedBackup, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
+    let source = chosen_for_verify(&targets)?;
+    tauri::async_runtime::spawn_blocking(move || verify_backup(&source, &password))
+        .await
+        .map_err(|_| StorageError::io("The backup could not be read"))?
+}
+
+fn chosen_for_verify(targets: &BackupTargets) -> Result<PathBuf, StorageError> {
+    targets.verify.lock().unwrap().clone().ok_or_else(|| StorageError::invalid_path("Choose a backup first"))
+}
+
 /// The Restore preview: the password opens the chosen backup; its date,
 /// size, and app version. Nothing changes.
 #[tauri::command]
@@ -246,4 +290,44 @@ fn remember_folder(app: &tauri::AppHandle, folder: &Path) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(file, serde_json::json!({ "last_folder": folder }).to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_and_restore_never_share_a_chosen_file() {
+        let targets = BackupTargets::default();
+        *targets.source.lock().unwrap() = Some(PathBuf::from("/tmp/chosen-for-restore.arxbackup"));
+        let refused = chosen_for_verify(&targets).unwrap_err();
+        assert_eq!(refused.message, "Choose a backup first", "Verify must not pick up Restore's file");
+
+        *targets.verify.lock().unwrap() = Some(PathBuf::from("/tmp/chosen-to-verify.arxbackup"));
+        assert_eq!(chosen_for_verify(&targets).unwrap(), PathBuf::from("/tmp/chosen-to-verify.arxbackup"));
+        assert_eq!(
+            targets.source.lock().unwrap().as_deref(),
+            Some(Path::new("/tmp/chosen-for-restore.arxbackup")),
+            "choosing a file to verify leaves Restore's choice alone"
+        );
+        // Verifying keeps the file chosen (a mistyped password can be retried).
+        assert!(chosen_for_verify(&targets).is_ok());
+    }
+
+    #[test]
+    fn the_verify_commands_only_read() {
+        let source = include_str!("backup.rs");
+        let body = |name: &str| {
+            let start = source.find(&format!("pub async fn {name}(")).unwrap();
+            let end = source[start..].find("\n}\n").unwrap();
+            &source[start..start + end]
+        };
+        for name in ["choose_verify_file", "verify_backup_file"] {
+            let code = body(name);
+            for forbidden in ["restore_backup", "start_vault_restore", "create_backup", "targets.source", "remove", "rename"] {
+                assert!(!code.contains(forbidden), "{name} uses {forbidden}");
+            }
+        }
+        assert!(body("verify_backup_file").contains("verify_backup(&source, &password)"));
+    }
 }

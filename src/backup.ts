@@ -152,6 +152,30 @@ export function previewRows(preview: BackupPreview): [string, string][] {
   ];
 }
 
+/** Settings → Verify backup…: what was checked. */
+export function verifyRows(result: BackupPreview): [string, string][] {
+  return [
+    ["Backed up", formatDate(result.created_utc)],
+    ["Files checked", String(result.files)],
+    ["Size", formatBytes(result.bytes)],
+    ["Made by", `ARXSHIP ${result.app_version}`],
+    ["Format", `version ${result.format_version}`],
+    ["Search model", result.embedding_model || "none recorded"],
+  ];
+}
+
+export const VERIFY_OK = "Backup OK: every file matches its manifest. Nothing was changed.";
+export const VERIFY_RUNNING = "Verifying… the whole backup is read; a large one takes a while.";
+
+/** A failed check, in one sentence: Rust's own fixed message. */
+export function verifyFailure(error: unknown): string {
+  const message =
+    error && typeof error === "object" && typeof (error as { message?: unknown }).message === "string"
+      ? (error as { message: string }).message
+      : "The backup could not be read.";
+  return `Verify failed: ${message}`;
+}
+
 export function restoreConsequence(vaultName = "ARXSHIP-Vault"): string {
   return (
     `Replace the current vault with this backup. The current vault is kept beside it as ` +

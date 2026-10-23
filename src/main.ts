@@ -14,6 +14,10 @@ import {
   previousVaultsMarkup,
   progressView,
   restoreConsequence,
+  VERIFY_OK,
+  VERIFY_RUNNING,
+  verifyFailure,
+  verifyRows,
   type BackupPreview,
   type BackupProgress,
   type BackupStatus,
@@ -5606,7 +5610,7 @@ async function initializeVault(): Promise<void> {
 // Rust opens the file dialogs and keeps the paths; the window sees file
 // names, the manifest summary, and progress events only (commands/backup.rs).
 
-type SettingsView = "overview" | "backup" | "restore" | "confirm" | "progress" | "result";
+type SettingsView = "overview" | "backup" | "restore" | "verify" | "confirm" | "progress" | "result";
 
 let backupStatus: BackupStatus | null = null;
 let backupTarget: BackupTarget | null = null;
@@ -5629,7 +5633,7 @@ function settingsText(selector: string, text: string): void {
 
 function clearBackupSecrets(): void {
   restorePassword = "";
-  for (const id of ["#backup-password", "#backup-confirm", "#restore-password"]) {
+  for (const id of ["#backup-password", "#backup-confirm", "#restore-password", "#verify-password"]) {
     const input = document.querySelector<HTMLInputElement>(id);
     if (input) input.value = "";
   }
@@ -5654,7 +5658,7 @@ function closeSettingsPanel(): void {
 
 async function refreshBackupStatus(): Promise<void> {
   const signedIn = canReadPrivate(auth);
-  for (const id of ["#backup-start", "#restore-start"]) {
+  for (const id of ["#backup-start", "#restore-start", "#verify-start"]) {
     const button = document.querySelector<HTMLButtonElement>(id);
     if (button) button.disabled = !signedIn;
   }
@@ -5844,6 +5848,64 @@ async function beginRestore(): Promise<void> {
   document.querySelector<HTMLInputElement>("#restore-password")?.focus();
 }
 
+// Settings → Verify backup…: read-only. Its file is held in its own slot in
+// Rust (never Restore's), and the password is cleared as soon as it is sent.
+async function beginVerify(): Promise<void> {
+  let name: string | null;
+  try {
+    name = await invoke<string | null>("choose_verify_file");
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+    return;
+  }
+  if (!name) return;
+  clearBackupSecrets();
+  settingsText("#verify-file-name", name);
+  settingsText("#verify-message", "");
+  const result = document.querySelector<HTMLElement>("#verify-result");
+  if (result) {
+    result.hidden = true;
+    result.replaceChildren();
+  }
+  showSettingsView("verify");
+  document.querySelector<HTMLInputElement>("#verify-password")?.focus();
+}
+
+async function runVerify(): Promise<void> {
+  const password = inputValue("#verify-password");
+  if (password.length === 0) return;
+  const input = document.querySelector<HTMLInputElement>("#verify-password");
+  if (input) input.value = "";
+  const submit = document.querySelector<HTMLButtonElement>("#verify-submit");
+  if (submit) submit.disabled = true;
+  const result = document.querySelector<HTMLElement>("#verify-result");
+  if (result) result.hidden = true;
+  settingsText("#verify-message", VERIFY_RUNNING);
+  try {
+    const verified = await invoke<BackupPreview>("verify_backup_file", { password });
+    settingsText("#verify-message", VERIFY_OK);
+    if (result) {
+      result.replaceChildren(
+        ...verifyRows(verified).map(([label, value]) => {
+          const row = document.createElement("div");
+          row.className = "backup-row";
+          const name = document.createElement("span");
+          name.textContent = label;
+          const shown = document.createElement("strong");
+          shown.textContent = value;
+          row.append(name, shown);
+          return row;
+        }),
+      );
+      result.hidden = false;
+    }
+  } catch (error) {
+    settingsText("#verify-message", verifyFailure(error));
+  } finally {
+    if (submit) submit.disabled = false;
+  }
+}
+
 async function openBackupForRestore(): Promise<void> {
   const password = inputValue("#restore-password");
   if (password.length === 0) return;
@@ -5943,6 +6005,11 @@ function setupSettings(): void {
   });
   document.querySelector("#backup-start")?.addEventListener("click", () => void beginBackup());
   document.querySelector("#restore-start")?.addEventListener("click", () => void beginRestore());
+  document.querySelector("#verify-start")?.addEventListener("click", () => void beginVerify());
+  document.querySelector("#verify-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void runVerify();
+  });
   document.querySelector("#backup-form")?.addEventListener("input", renderBackupForm);
   document.querySelector("#backup-form")?.addEventListener("change", renderBackupForm);
   document.querySelector("#backup-form")?.addEventListener("submit", (event) => {
@@ -5958,7 +6025,7 @@ function setupSettings(): void {
     if (submit) submit.disabled = !(event.target as HTMLInputElement).checked;
   });
   document.querySelector("#restore-submit")?.addEventListener("click", () => void runRestore());
-  for (const id of ["#backup-cancel-form", "#restore-cancel-form", "#restore-back", "#backup-result-done"]) {
+  for (const id of ["#backup-cancel-form", "#restore-cancel-form", "#restore-back", "#backup-result-done", "#verify-cancel-form"]) {
     document.querySelector(id)?.addEventListener("click", () => {
       clearBackupSecrets();
       showSettingsView("overview");

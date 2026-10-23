@@ -400,6 +400,7 @@
               <p id="settings-message" class="version-empty" role="status"></p>
               <button id="backup-start" class="secondary-button" type="button">Back Up…</button>
               <button id="restore-start" class="secondary-button" type="button">Restore…</button>
+              <button id="verify-start" class="secondary-button" type="button">Verify Backup…</button>
               <h3 class="settings-heading">Search index</h3>
               <p class="version-empty">After a restore, Ask's index can still hold documents of accounts the vault no longer has. Nobody can reach them; you can remove them.</p>
               <p id="index-cleanup-message" class="version-empty" role="status"></p>
@@ -445,6 +446,18 @@
               <p id="restore-form-message" class="version-empty" role="status"></p>
               <button id="restore-open" class="secondary-button" type="submit">Open Backup</button>
               <button id="restore-cancel-form" class="secondary-button" type="button">Cancel</button>
+            </form>
+
+            <form id="verify-form" data-settings-view="verify" hidden>
+              <p class="version-empty">Verify <strong id="verify-file-name"></strong>. Every file is read and checked; nothing is unpacked or changed.</p>
+              <label>
+                Backup password
+                <input id="verify-password" type="password" autocomplete="off" maxlength="1024" />
+              </label>
+              <p id="verify-message" class="version-empty" role="status"></p>
+              <div id="verify-result" class="backup-preview" hidden></div>
+              <button id="verify-submit" class="secondary-button" type="submit">Verify</button>
+              <button id="verify-cancel-form" class="secondary-button" type="button">Done</button>
             </form>
 
             <div id="restore-confirm" data-settings-view="confirm" hidden>

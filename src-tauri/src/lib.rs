@@ -46,6 +46,8 @@ pub fn run() {
             commands::backup::start_vault_backup,
             commands::backup::choose_backup_file,
             commands::backup::inspect_backup,
+            commands::backup::choose_verify_file,
+            commands::backup::verify_backup_file,
             commands::backup::start_vault_restore,
             commands::backup::cancel_vault_operation,
             commands::backup::delete_previous_vault,

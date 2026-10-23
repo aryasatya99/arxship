@@ -49,6 +49,8 @@ export function installTauriMock(): void {
     pauseBackupAt: "writing" as string | null,
     pauseRestoreAt: "replacing" as string | null,
     restorePassword: "harbor-Lamp-5826-quiet",
+    verifyFile: "ARXSHIP-2026-10-23.arxbackup" as string | null,
+    verifyCorrupt: false,
     orphans: { users: 1, documents: 2, chunks: 5 },
     /** Answer the index calls as the API does when the vault cannot be read. */
     vaultUnreadable: false,
@@ -129,6 +131,13 @@ export function installTauriMock(): void {
       return null;
     },
     choose_backup_file: () => "ARXSHIP-2026-10-20.arxbackup",
+    choose_verify_file: () => state.verifyFile,
+    verify_backup_file: async (args) => {
+      await sleep(60);
+      if (state.verifyCorrupt) throw { code: "backup_corrupt", message: "The backup is damaged, incomplete, or not safe to open." };
+      if (args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
+      return { format_version: 1, app_version: "0.1.0", created_utc: "2026-10-23T00:30:00Z", embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000 };
+    },
     inspect_backup: (args) => {
       if (args.password !== state.restorePassword) {
         throw { code: "wrong_password", message: "The password does not open this backup." };

@@ -20,7 +20,8 @@ mod tags;
 #[path = "backup.rs"]
 mod backup;
 pub use backup::{
-    read_backup_summary, BackupSummary, PreviousVault, Progress, ProgressEvent, RestoreSummary, VerifiedBackup,
+    read_backup_summary, verify_backup, BackupSummary, PreviousVault, Progress, ProgressEvent, RestoreSummary,
+    VerifiedBackup,
 };
 pub use tags::TAGS_ONLY_DRIVE;
 pub use identity::{AccountCreated, AccountRescued, AuthSession};
