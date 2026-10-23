@@ -319,6 +319,21 @@ pub(crate) mod finder {
         )
     }
 
+    /// Version retention for the whole vault, then the space it uses.
+    /// The line holds counts only.
+    pub fn version_storage(drive: &DriveService, token: &str) -> Result<crate::storage::VersionStorage, StorageError> {
+        audited(
+            drive, token, "version_retention", "drive",
+            Vec::new(),
+            || drive.version_storage(),
+            |usage| vec![
+                ("pruned", usage.pruned_versions.to_string()),
+                ("removed_blobs", usage.removed_blobs.to_string()),
+                ("versions", usage.versions.to_string()),
+            ],
+        )
+    }
+
     pub fn delete_from_trash(drive: &DriveService, token: &str, trash_name: &str) -> Result<(), StorageError> {
         let location = trash_origin(drive, trash_name);
         audited(
@@ -905,6 +920,11 @@ pub fn tagged_drive_items(tag: String) -> Result<Vec<FileSystemItem>, StorageErr
     authorized(|token| {
         finder::tagged_drive_items(&DriveService::local()?, token, &tag)
     })
+}
+
+#[tauri::command]
+pub fn version_storage() -> Result<crate::storage::VersionStorage, StorageError> {
+    authorized(|token| finder::version_storage(&DriveService::local()?, token))
 }
 
 #[tauri::command]
@@ -2351,6 +2371,42 @@ mod tests {
     }
 
     #[test]
+    fn open_saves_a_version_first_and_is_refused_without_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, drive, owner) = phase3_fixture();
+        let file = base.join("vault/documents/Plans/brief.pdf");
+        fs::write(&file, b"%PDF-1.7\nfirst\n").unwrap();
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans/brief.pdf");
+        result.unwrap();
+        assert_eq!(launched.len(), 1);
+        let versions = drive.list_versions("drive", "Plans/brief.pdf").unwrap();
+        assert_eq!((versions.len(), versions[0].origin.as_str()), (1, "open"));
+
+        // Another app changed it, and the version store cannot be written.
+        fs::write(&file, b"%PDF-1.7\nsecond\n").unwrap();
+        let blobs = base.join("vault/versions/blobs");
+        let set_mode = |mode: u32| {
+            for dir in std::iter::once(blobs.clone()).chain(fs::read_dir(&blobs).unwrap().flatten().map(|entry| entry.path())) {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        set_mode(0o500);
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans/brief.pdf");
+        set_mode(0o700);
+        let err = result.unwrap_err();
+        assert_eq!(err.message, crate::storage::OPEN_WITHOUT_SNAPSHOT);
+        assert!(launched.is_empty(), "nothing opens without a version");
+        assert_eq!(drive.list_versions("drive", "Plans/brief.pdf").unwrap().len(), 1);
+
+        // Once a version can be saved, it opens again.
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans/brief.pdf");
+        result.unwrap();
+        assert_eq!(launched.len(), 1);
+        assert_eq!(drive.list_versions("drive", "Plans/brief.pdf").unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn open_launches_ordinary_documents_after_sign_in() {
         let (base, drive, owner) = phase3_fixture();
         let documents = fs::canonicalize(base.join("vault/documents")).unwrap();
@@ -2951,6 +3007,9 @@ mod audit_tests {
         let doomed = finder::delete_to_trash(&drive, &session, "drive", "Folder/b 2.txt").unwrap();
         finder::delete_from_trash(&drive, &session, &doomed).unwrap();
         expect(last(&base), "trash_delete", "success", &[("trash", &doomed)]);
+        // Version retention: counts only.
+        finder::version_storage(&drive, &session).unwrap();
+        expect(last(&base), "version_retention", "success", &[("pruned", "0"), ("removed_blobs", "0")]);
 
         // K. a failed mutation is recorded as failed, never as success.
         assert!(finder::rename(&drive, &session, "drive", "missing.txt", "x.txt").is_err());

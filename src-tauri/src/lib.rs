@@ -85,6 +85,7 @@ pub fn run() {
             commands::drive_tag_map,
             commands::tagged_drive_items,
             commands::file_version_status,
+            commands::version_storage,
             commands::restore_file_version,
             commands::register_account,
             commands::login,

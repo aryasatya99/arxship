@@ -115,6 +115,9 @@ export function installTauriMock(): void {
     initialize_vault: () => "ARXSHIP-Vault",
     resume_session: () => ({ username: "naufal", expires_unix: Math.floor(now / 1000) + 3600 }),
     vault_backup_status: () => state.status,
+    version_storage: () => ({
+      files: 3, versions: 7, bytes: 2_400_000, pruned_versions: 2, removed_blobs: 2, max_versions: 50, max_age_days: 30,
+    }),
     choose_backup_destination: () => ({ file_name: "ARXSHIP-2026-10-22.arxbackup", same_volume: true }),
     start_vault_backup: async () => {
       cancelled = false;
@@ -189,6 +192,7 @@ export function installTauriMock(): void {
     // Rust always answers with a map (no tags yet: an empty one).
     drive_tag_map: () => ({}),
     open_item: (args) => {
+      failing("open_item");
       const path = String(args.relativePath ?? "");
       const entry = findEntry(path);
       if (!entry) throw { code: "not_found", message: "Item not found" };

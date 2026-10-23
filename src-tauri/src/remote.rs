@@ -944,6 +944,7 @@ fn versions_from_json(value: &serde_json::Value) -> Result<Vec<FileVersion>, Sto
                 sha256: text(version, "content_hash")?,
                 size_bytes: version["size_bytes"].as_u64().unwrap_or(0),
                 created_unix: version["created_unix"].as_u64().unwrap_or(0),
+                origin: String::new(),
             })
         })
         .collect()
@@ -1051,6 +1052,7 @@ impl StorageBackend for RemoteStorageBackend {
             sha256: text(&value, "content_hash")?,
             size_bytes: value["size_bytes"].as_u64().unwrap_or(0),
             created_unix: 0,
+            origin: String::new(),
         })
     }
 

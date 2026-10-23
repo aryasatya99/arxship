@@ -120,6 +120,9 @@ import {
   type RestoreOutcome,
   type VersionStatus,
   type FileVersion,
+  type VersionStorage,
+  versionRetentionText,
+  versionStorageText,
   type VersionTarget,
 } from "./versions.ts";
 import {
@@ -5820,6 +5823,8 @@ async function refreshBackupStatus(): Promise<void> {
   if (!signedIn) {
     backupStatus = null;
     renderBackupStatus();
+    settingsText("#version-retention", "");
+    settingsText("#version-storage", "");
     return;
   }
   try {
@@ -5828,6 +5833,20 @@ async function refreshBackupStatus(): Promise<void> {
     settingsText("#settings-message", errorText(error));
   }
   renderBackupStatus();
+  await refreshVersionStorage();
+}
+
+/** Runs version retention, then shows the space Version History uses. */
+async function refreshVersionStorage(): Promise<void> {
+  settingsText("#version-retention", versionRetentionText({ max_versions: 50, max_age_days: 30 }));
+  settingsText("#version-storage", "Checking versions…");
+  try {
+    const usage = await invoke<VersionStorage>("version_storage");
+    settingsText("#version-retention", versionRetentionText(usage));
+    settingsText("#version-storage", versionStorageText(usage));
+  } catch (error) {
+    settingsText("#version-storage", errorText(error));
+  }
 }
 
 function renderBackupStatus(): void {

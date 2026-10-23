@@ -283,6 +283,41 @@ export function versionsAfterRestore(
   return [...previous, created];
 }
 
+/** Space used by Version History after retention (`version_storage`). */
+export interface VersionStorage {
+  files: number;
+  versions: number;
+  bytes: number;
+  max_versions: number;
+  max_age_days: number;
+}
+
+function sizeText(bytes: number): string {
+  if (bytes < 1000) return `${bytes} bytes`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let value = bytes / 1000;
+  let unit = 0;
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000;
+    unit += 1;
+  }
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`;
+}
+
+export function versionStorageText(usage: VersionStorage): string {
+  if (usage.versions === 0) return "No versions are stored yet.";
+  const versions = usage.versions === 1 ? "1 version" : `${usage.versions} versions`;
+  const files = usage.files === 1 ? "1 file" : `${usage.files} files`;
+  return `Versions use ${sizeText(usage.bytes)}: ${versions} of ${files}.`;
+}
+
+export function versionRetentionText(usage: Pick<VersionStorage, "max_versions" | "max_age_days">): string {
+  return (
+    `Each file keeps up to ${usage.max_versions} versions, none older than ${usage.max_age_days} days. ` +
+    "The newest version and restored or merged versions are always kept."
+  );
+}
+
 export function formatVersionSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
 

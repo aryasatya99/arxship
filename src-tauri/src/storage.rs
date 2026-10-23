@@ -151,6 +151,24 @@ pub struct FileVersion {
     pub sha256: String,
     pub size_bytes: u64,
     pub created_unix: u64,
+    /// Why it was saved: "open" (just before ARXSHIP opened the file in
+    /// another app), "restore", "merge", or empty (saved, imported, captured).
+    /// Restored and merged versions are never pruned.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+}
+
+/// Space used by Version History, after retention ran. `bytes` counts each
+/// stored content once; APFS clones may share it with the live files.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VersionStorage {
+    pub files: usize,
+    pub versions: usize,
+    pub bytes: u64,
+    pub pruned_versions: usize,
+    pub removed_blobs: usize,
+    pub max_versions: usize,
+    pub max_age_days: u64,
 }
 
 /// The current Drive file compared with its newest recorded version.
@@ -602,6 +620,18 @@ const RECENTS_LIMIT: usize = 50;
 const MAX_RAG_FILES: usize = 200;
 const MAX_RAG_BYTES: u64 = 512 * 1024;
 const MAX_VERSION_BYTES: u64 = 32 * 1024 * 1024;
+/// Before ARXSHIP hands a Drive file to another app it saves the file as a
+/// version: an APFS clone, which costs no space until either copy changes.
+/// Without clones (not APFS) the copy is limited to MAX_VERSION_BYTES.
+/// Larger files are not opened from ARXSHIP.
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Version retention per file: at most this many versions, none older than
+/// this. The newest version, restored and merged versions, and versions a
+/// fork still refers to are never pruned automatically.
+pub const VERSION_KEEP_COUNT: usize = 50;
+pub const VERSION_KEEP_DAYS: u64 = 30;
+pub const OPEN_WITHOUT_SNAPSHOT: &str = "ARXSHIP could not save a version of this file before opening it, so it was not opened. Without that version, changes made in another app could not be undone.";
+static SNAPSHOT_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MAX_FORK_FILES: usize = 200;
 /// Prototype cap on active fork records in one vault.
 const MAX_ACTIVE_FORKS: usize = 32;
@@ -699,6 +729,139 @@ mod restore_fault {
             std::fs::write(path, bytes).unwrap();
         }
     }
+}
+
+#[cfg(test)]
+mod snapshot_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NO_CLONE: Cell<bool> = const { Cell::new(false) };
+        static LIMIT: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub fn set_limit(value: Option<u64>) {
+        LIMIT.with(|cell| cell.set(value));
+    }
+
+    pub fn limit() -> Option<u64> {
+        LIMIT.with(|cell| cell.get())
+    }
+
+    /// Act as if the volume cannot clone (not APFS).
+    pub fn set_no_clone(value: bool) {
+        NO_CLONE.with(|cell| cell.set(value));
+    }
+
+    pub fn no_clone() -> bool {
+        NO_CLONE.with(|cell| cell.get())
+    }
+}
+
+/// APFS clone of one file; false when the volume cannot clone.
+#[cfg(target_os = "macos")]
+fn clone_file(source: &Path, destination: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if snapshot_fault::no_clone() {
+        return false;
+    }
+    // <sys/clonefile.h>; not exported by the libc crate.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let (Ok(source), Ok(destination)) = (
+        std::ffi::CString::new(source.as_os_str().as_bytes()),
+        std::ffi::CString::new(destination.as_os_str().as_bytes()),
+    ) else {
+        return false;
+    };
+    unsafe { libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_file(_source: &Path, _destination: &Path) -> bool {
+    false
+}
+
+/// sha256 and size of a file, read in blocks.
+fn hash_file(path: &Path) -> Result<(String, u64), StorageError> {
+    let mut file = File::open(path).map_err(|_| StorageError::io("Failed to read file"))?;
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut size = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(|_| StorageError::io("Failed to read file"))?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += read as u64;
+    }
+    let hash = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok((hash, size))
+}
+
+/// MAX_SNAPSHOT_BYTES; tests lower it to exercise the limit.
+fn snapshot_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = snapshot_fault::limit() {
+        return limit;
+    }
+    MAX_SNAPSHOT_BYTES
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Which versions retention removes: expired ones first, then the oldest
+/// until at most VERSION_KEEP_COUNT remain. `pinned` holds content hashes a
+/// fork refers to. Returns how many were removed.
+fn prune_versions(record: &mut VersionRecord, now: u64, pinned: &HashSet<String>) -> usize {
+    let last = record.versions.len().saturating_sub(1);
+    let protected: Vec<bool> = record
+        .versions
+        .iter()
+        .enumerate()
+        .map(|(index, version)| {
+            index == last
+                || version.origin == "restore"
+                || version.origin == "merge"
+                || pinned.contains(&version.sha256)
+        })
+        .collect();
+    let mut keep: Vec<bool> = record
+        .versions
+        .iter()
+        .zip(&protected)
+        .map(|(version, protected)| {
+            *protected || now.saturating_sub(version.created_unix) <= VERSION_KEEP_DAYS * 86_400
+        })
+        .collect();
+    let mut kept = keep.iter().filter(|kept| **kept).count();
+    for index in 0..keep.len() {
+        if kept <= VERSION_KEEP_COUNT {
+            break;
+        }
+        if keep[index] && !protected[index] {
+            keep[index] = false;
+            kept -= 1;
+        }
+    }
+    let before = record.versions.len();
+    let mut flags = keep.into_iter();
+    record.versions.retain(|_| flags.next().unwrap_or(true));
+    before - record.versions.len()
+}
+
+fn retention_due(record: &VersionRecord, now: u64) -> bool {
+    record.versions.len() > VERSION_KEEP_COUNT
+        || record
+            .versions
+            .iter()
+            .any(|version| now.saturating_sub(version.created_unix) > VERSION_KEEP_DAYS * 86_400)
 }
 
 thread_local! {
@@ -911,6 +1074,16 @@ pub trait StorageBackend: Send + Sync {
         _scope: &str,
     ) -> Result<Vec<UnextractedDocument>, StorageError> {
         Ok(Vec::new())
+    }
+    /// Save a file as a version just before another app opens it, when it
+    /// lives in ARXSHIP Drive and its bytes differ from the newest version.
+    /// An error means the file must not be opened.
+    fn snapshot_opened_file(&self, _canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
+        Ok(None)
+    }
+    /// Apply version retention to every file and report the space used.
+    fn version_storage(&self) -> Result<VersionStorage, StorageError> {
+        Err(StorageError::unsupported("Version History is local"))
     }
     /// Snapshot the current Drive file. Unchanged bytes keep the latest version.
     fn record_version(
@@ -3263,65 +3436,358 @@ impl LocalStorageBackend {
         Ok(bytes)
     }
 
-    /// Append `bytes` as the next version unless they equal the newest one.
-    /// History is only ever extended.
-    fn append_version_bytes(
+    /// Append already stored content as the next version unless it equals
+    /// the newest one, then apply retention to this file. Ids keep counting
+    /// past pruned versions, so an id is never reused.
+    fn append_stored_version(
         &self,
         record: &mut VersionRecord,
-        bytes: &[u8],
+        sha256: String,
+        size_bytes: u64,
+        origin: &str,
     ) -> Result<FileVersion, StorageError> {
-        let sha256 = Self::content_hash(bytes);
-        let size_bytes = bytes.len() as u64;
-
         if let Some(latest) = record.versions.last() {
             if latest.sha256 == sha256 && latest.size_bytes == size_bytes {
                 return Ok(latest.clone());
             }
         }
 
-        self.store_version_blob(&sha256, bytes)?;
+        let next = record
+            .versions
+            .iter()
+            .filter_map(|version| version.id.strip_prefix('v')?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
         let version = FileVersion {
-            id: format!("v{}", record.versions.len() + 1),
+            id: format!("v{next}"),
             sha256,
             size_bytes,
-            created_unix: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_secs())
-                .unwrap_or(0),
+            created_unix: now_unix(),
+            origin: origin.to_string(),
         };
         record.versions.push(version.clone());
+        let now = now_unix();
+        // Retention never blocks saving: when the fork references cannot be
+        // read, nothing is pruned this time.
+        if retention_due(record, now) {
+            if let Ok(pinned) = self.fork_pinned_hashes() {
+                prune_versions(record, now, &pinned);
+            }
+        }
         self.write_version_record(record)?;
         Ok(version)
     }
 
-    /// Live file bytes that can be saved as a version. A file over the
-    /// version limit is refused before it is read.
-    fn read_capturable(entry: &ConfinedEntry) -> Result<Vec<u8>, StorageError> {
+    /// Content hashes that fork records refer to. Their versions stay.
+    fn fork_pinned_hashes(&self) -> Result<HashSet<String>, StorageError> {
+        let mut pinned = HashSet::new();
+        let Some(records) = self.vault_root().ok().map(|vault| vault.join("forks/records")) else {
+            return Ok(pinned);
+        };
+        if !records.is_dir() {
+            return Ok(pinned);
+        }
+        let entries = fs::read_dir(&records).map_err(|_| StorageError::io("Failed to read forks"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| StorageError::io("Failed to read forks"))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if Self::is_hidden(&name) || !name.ends_with(".json") {
+                continue;
+            }
+            let bytes = fs::read(entry.path()).map_err(|_| StorageError::io("Failed to read forks"))?;
+            let record: ForkStored = serde_json::from_slice(&bytes)
+                .map_err(|_| StorageError::io("Fork record is unreadable"))?;
+            pinned.extend(record.entries.into_iter().map(|entry| entry.sha256));
+        }
+        Ok(pinned)
+    }
+
+    /// Clone (or, without APFS, copy) a file into the version store. The
+    /// hash is taken from the stored copy, which nothing else writes, so it
+    /// names exactly the bytes kept even if the live file changes meanwhile.
+    fn store_file_blob(&self, source: &Path) -> Result<(String, u64), StorageError> {
+        let (blobs, _) = self.versions_store()?;
+        let temporary = blobs.join(format!(
+            ".snapshot-{}-{}.tmp",
+            std::process::id(),
+            SNAPSHOT_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_file(&temporary);
+
+        if !clone_file(source, &temporary) {
+            let size = fs::metadata(source)
+                .map_err(|_| StorageError::io("Failed to read file"))?
+                .len();
+            if size > MAX_VERSION_BYTES {
+                return Err(StorageError::unsupported("File is too large to version"));
+            }
+            if fs::copy(source, &temporary).is_err() {
+                let _ = fs::remove_file(&temporary);
+                return Err(StorageError::io("Failed to store version"));
+            }
+        }
+
+        let stored = (|| {
+            let (hash, size) = hash_file(&temporary)?;
+            if size > snapshot_limit() {
+                return Err(StorageError::unsupported("File is too large to version"));
+            }
+            let prefix = blobs.join(&hash[..2]);
+            if !prefix.exists() {
+                fs::create_dir(&prefix).map_err(|_| StorageError::io("Failed to store version"))?;
+            }
+            let prefix = self.canonicalize_existing(&prefix)?;
+            self.ensure_inside(&prefix, &blobs)?;
+            let path = prefix.join(&hash);
+            if path.exists() {
+                let _ = fs::remove_file(&temporary);
+            } else {
+                fs::rename(&temporary, &path).map_err(|_| StorageError::io("Failed to store version"))?;
+            }
+            Ok((hash, size))
+        })();
+
+        if stored.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        stored
+    }
+
+    /// Path of one stored content, checked to be inside the store.
+    fn version_blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
+        if !Self::valid_content_id(hash) {
+            return Err(StorageError::invalid_path("Version content id is invalid"));
+        }
+
+        let (blobs, _) = self.versions_store()?;
+        let path = blobs.join(&hash[..2]).join(hash);
+
+        if !path.exists() {
+            return Err(StorageError::not_found("Version content does not exist"));
+        }
+
+        let canonical = self.canonicalize_existing(&path)?;
+        self.ensure_inside(&canonical, &blobs)?;
+        Ok(canonical)
+    }
+
+    /// Save a Drive file as a version before another app opens it, unless
+    /// its bytes equal the newest version. `None`: nothing new was needed.
+    fn snapshot_drive_file(&self, logical: &str, canonical: &Path) -> Result<Option<FileVersion>, StorageError> {
+        if canonical.is_dir() {
+            return Err(StorageError::unsupported("Version history is for files"));
+        }
+
+        let mut record = self
+            .read_version_record("drive", logical)?
+            .unwrap_or(VersionRecord {
+                location: "drive".to_string(),
+                relative_path: logical.to_string(),
+                versions: Vec::new(),
+            });
+        self.capture_file(&mut record, canonical, "open")
+    }
+
+    /// `snapshot_opened_file` by Drive location, for tests and callers that
+    /// hold a logical path.
+    pub fn snapshot_before_open(
+        &self,
+        location: &str,
+        relative_path: &str,
+    ) -> Result<Option<FileVersion>, StorageError> {
+        self.require_drive_versions(location)?;
+        let _primary = self.enter_primary()?;
+        let logical = self.normalize_logical(relative_path)?;
+
+        if logical.is_empty() {
+            return Err(StorageError::unsupported("Version history is for files"));
+        }
+
+        let entry = self.confined_entry(location, &logical)?;
+        self.snapshot_drive_file(&entry.logical, &entry.canonical)
+    }
+
+    /// `record_version` with a reason kept on the version ("merge", …).
+    fn record_version_as(
+        &self,
+        location: &str,
+        relative_path: &str,
+        origin: &str,
+    ) -> Result<FileVersion, StorageError> {
+        self.require_drive_versions(location)?;
+        let _primary = self.enter_primary()?;
+        let logical = self.normalize_logical(relative_path)?;
+
+        if logical.is_empty() {
+            return Err(StorageError::unsupported("Version history is for files"));
+        }
+
+        let entry = self.confined_entry(location, &logical)?;
+
+        if entry.canonical.is_dir() {
+            return Err(StorageError::unsupported("Version history is for files"));
+        }
+
+        let mut record = self
+            .read_version_record(location, &entry.logical)?
+            .unwrap_or(VersionRecord {
+                location: location.to_string(),
+                relative_path: entry.logical.clone(),
+                versions: Vec::new(),
+            });
+
+        match self.capture_file(&mut record, &entry.canonical, origin)? {
+            Some(version) => Ok(version),
+            None => Ok(record.versions.last().cloned().unwrap_or_else(|| unreachable!())),
+        }
+    }
+
+    /// Store a live file as the next version of `record` unless its bytes
+    /// equal the newest version (`None`). The file is cloned where APFS
+    /// allows, so its size limit is the snapshot limit, not memory.
+    fn capture_file(
+        &self,
+        record: &mut VersionRecord,
+        canonical: &Path,
+        origin: &str,
+    ) -> Result<Option<FileVersion>, StorageError> {
+        let size = fs::metadata(canonical)
+            .map_err(|_| StorageError::io("Failed to read file"))?
+            .len();
+        if size > snapshot_limit() {
+            return Err(StorageError::unsupported("File is too large to version"));
+        }
+
+        let (current, current_size) = hash_file(canonical)?;
+        if record
+            .versions
+            .last()
+            .is_some_and(|latest| latest.sha256 == current && latest.size_bytes == current_size)
+        {
+            return Ok(None);
+        }
+
+        let (sha256, size_bytes) = self.store_file_blob(canonical)?;
+        self.append_stored_version(record, sha256, size_bytes, origin)
+            .map(Some)
+    }
+
+    /// Prune every file's history by the retention rules and remove stored
+    /// content no version refers to. Content stays while a merge journal is
+    /// pending (its recovery may bring older history back) or while any
+    /// history cannot be read.
+    fn sweep_versions(&self) -> Result<VersionStorage, StorageError> {
+        let (blobs, records) = self.versions_store()?;
+        let pinned = self.fork_pinned_hashes()?;
+        let now = now_unix();
+        let mut referenced = HashSet::new();
+        let mut usage = VersionStorage {
+            files: 0,
+            versions: 0,
+            bytes: 0,
+            pruned_versions: 0,
+            removed_blobs: 0,
+            max_versions: VERSION_KEEP_COUNT,
+            max_age_days: VERSION_KEEP_DAYS,
+        };
+        let mut complete = true;
+
+        let entries = fs::read_dir(&records).map_err(|_| StorageError::io("Failed to read version history"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| StorageError::io("Failed to read version history"))?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if Self::is_hidden(&name) || !name.ends_with(".json") {
+                continue;
+            }
+            let record = fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<VersionRecord>(&bytes).ok())
+                .filter(|record| {
+                    Self::version_record_name(&record.location, &record.relative_path).ok().as_deref()
+                        == Some(name.as_str())
+                });
+            let Some(mut record) = record else {
+                complete = false;
+                continue;
+            };
+            if retention_due(&record, now) {
+                let pruned = prune_versions(&mut record, now, &pinned);
+                if pruned > 0 {
+                    self.write_version_record(&record)?;
+                    usage.pruned_versions += pruned;
+                }
+            }
+            usage.files += 1;
+            usage.versions += record.versions.len();
+            referenced.extend(record.versions.into_iter().map(|version| version.sha256));
+        }
+
+        let collect = complete && !self.merge_journal_pending();
+        for prefix in fs::read_dir(&blobs).map_err(|_| StorageError::io("Failed to read version history"))?.flatten() {
+            if !prefix.path().is_dir() {
+                continue;
+            }
+            for blob in fs::read_dir(prefix.path()).map_err(|_| StorageError::io("Failed to read version history"))?.flatten() {
+                let name = blob.file_name().to_string_lossy().to_string();
+                if !Self::valid_content_id(&name) {
+                    continue;
+                }
+                if referenced.contains(&name) {
+                    usage.bytes += blob.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                } else if collect && fs::remove_file(blob.path()).is_ok() {
+                    usage.removed_blobs += 1;
+                }
+            }
+        }
+
+        Ok(usage)
+    }
+
+    fn merge_journal_pending(&self) -> bool {
+        let Ok(vault) = self.vault_root() else {
+            return true;
+        };
+        let records = vault.join("metadata/merge-journal/records");
+        match fs::read_dir(&records) {
+            Ok(entries) => entries
+                .flatten()
+                .any(|entry| !Self::is_hidden(&entry.file_name().to_string_lossy())),
+            Err(err) => err.kind() != ErrorKind::NotFound,
+        }
+    }
+
+    /// Hash and size of a live file that can be saved as a version. A file
+    /// over the snapshot limit is refused before it is read.
+    fn hash_capturable(entry: &ConfinedEntry) -> Result<(String, u64), StorageError> {
         let size_bytes = fs::metadata(&entry.canonical)
             .map_err(|_| StorageError::io("Failed to read file"))?
             .len();
 
-        if size_bytes > MAX_VERSION_BYTES {
+        if size_bytes > snapshot_limit() {
             return Err(StorageError::unsupported(RESTORE_TOO_LARGE));
         }
 
-        let bytes = fs::read(&entry.canonical).map_err(|_| StorageError::io("Failed to read file"))?;
+        let (hash, size) = hash_file(&entry.canonical)?;
 
-        if bytes.len() as u64 > MAX_VERSION_BYTES {
+        if size > snapshot_limit() {
             return Err(StorageError::unsupported(RESTORE_TOO_LARGE));
         }
 
-        Ok(bytes)
+        Ok((hash, size))
     }
 
-    /// Replace a Drive file only if it still holds `expected_sha256`. The
-    /// new bytes are staged first and the live file is re-read right before
-    /// the rename, so an external writer is caught as late as the
-    /// filesystem allows. On any mismatch nothing is overwritten.
+    /// Replace a Drive file with stored content `target` (hash
+    /// `target_sha256`) only if it still holds `expected_sha256`. The new
+    /// bytes are staged first (a clone where APFS allows) and checked, and
+    /// the live file is re-read right before the rename, so an external
+    /// writer is caught as late as the filesystem allows. On any mismatch
+    /// nothing is overwritten.
     fn replace_confined_file_if_unchanged(
         &self,
         entry: &ConfinedEntry,
-        bytes: &[u8],
+        target: &Path,
+        target_sha256: &str,
         expected_sha256: &str,
     ) -> Result<(), StorageError> {
         let root = self.documents_root()?;
@@ -3347,16 +3813,22 @@ impl LocalStorageBackend {
             ));
         }
 
-        if let Err(_err) = fs::write(&temporary, bytes) {
+        let _ = fs::remove_file(&temporary);
+        if !clone_file(target, &temporary) && fs::copy(target, &temporary).is_err() {
             let _ = fs::remove_file(&temporary);
             return Err(StorageError::io("Failed to restore version"));
+        }
+
+        if !hash_file(&temporary).is_ok_and(|(hash, _)| hash == target_sha256) {
+            let _ = fs::remove_file(&temporary);
+            return Err(StorageError::invalid_path("Version content id is invalid"));
         }
 
         #[cfg(test)]
         restore_fault::before_final_check(&entry.canonical);
 
-        let unchanged = Self::read_capturable(entry)
-            .map(|live| Self::content_hash(&live) == expected_sha256)
+        let unchanged = Self::hash_capturable(entry)
+            .map(|(live, _)| live == expected_sha256)
             .unwrap_or(false);
 
         if !unchanged {
@@ -7461,7 +7933,7 @@ impl LocalStorageBackend {
                 let bytes = self.workspace_blob(hash)?;
                 let created = self.write_drive_bytes(path, &bytes)?;
                 preimage.created_dirs.extend(created);
-                self.record_version("drive", path)?;
+                self.record_version_as("drive", path, "merge")?;
                 Ok(MergeApplied {
                     change_type: change_type.clone(),
                     path: path.clone(),
@@ -9601,38 +10073,34 @@ impl StorageBackend for LocalStorageBackend {
         location: &str,
         relative_path: &str,
     ) -> Result<FileVersion, StorageError> {
-        self.require_drive_versions(location)?;
+        self.record_version_as(location, relative_path, "")
+    }
+
+    fn version_storage(&self) -> Result<VersionStorage, StorageError> {
         let _primary = self.enter_primary()?;
-        let logical = self.normalize_logical(relative_path)?;
+        self.sweep_versions()
+    }
+
+    fn snapshot_opened_file(&self, canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
+        let root = self.documents_root()?;
+
+        // Files outside ARXSHIP Drive have no Version History.
+        if self.ensure_inside(canonical_path, &root).is_err() {
+            return Ok(None);
+        }
+
+        let logical = canonical_path
+            .strip_prefix(&root)
+            .unwrap_or(Path::new(""))
+            .to_string_lossy()
+            .replace('\\', "/");
 
         if logical.is_empty() {
             return Err(StorageError::unsupported("Version history is for files"));
         }
 
-        let entry = self.confined_entry(location, &logical)?;
-
-        if entry.canonical.is_dir() {
-            return Err(StorageError::unsupported("Version history is for files"));
-        }
-
-        let size_bytes = fs::metadata(&entry.canonical)
-            .map_err(|_| StorageError::io("Failed to read file"))?
-            .len();
-
-        if size_bytes > MAX_VERSION_BYTES {
-            return Err(StorageError::unsupported("File is too large to version"));
-        }
-
-        let bytes = fs::read(&entry.canonical).map_err(|_| StorageError::io("Failed to read file"))?;
-        let mut record = self
-            .read_version_record(location, &entry.logical)?
-            .unwrap_or(VersionRecord {
-                location: location.to_string(),
-                relative_path: entry.logical.clone(),
-                versions: Vec::new(),
-            });
-
-        self.append_version_bytes(&mut record, &bytes)
+        let _primary = self.enter_primary()?;
+        self.snapshot_drive_file(&logical, canonical_path)
     }
 
     fn list_versions(
@@ -9718,7 +10186,12 @@ impl StorageBackend for LocalStorageBackend {
             .find(|version| version.id == version_id)
             .ok_or_else(|| StorageError::not_found("Version does not exist"))?
             .clone();
-        let target_bytes = self.verified_version_bytes(&version)?;
+        let target = self.version_blob_path(&version.sha256)?;
+        if !hash_file(&target)
+            .is_ok_and(|(hash, size)| hash == version.sha256 && size == version.size_bytes)
+        {
+            return Err(StorageError::invalid_path("Version content id is invalid"));
+        }
         let entry = self.confined_entry(location, &logical)?;
 
         if entry.canonical.is_dir() {
@@ -9731,9 +10204,8 @@ impl StorageBackend for LocalStorageBackend {
             ));
         }
 
-        // The live bytes are read and checked before anything is written.
-        let current = Self::read_capturable(&entry)?;
-        let current_sha256 = Self::content_hash(&current);
+        // The live bytes are hashed and checked before anything is written.
+        let (current_sha256, current_size) = Self::hash_capturable(&entry)?;
 
         if !Self::valid_content_id(expected_current_sha256)
             || current_sha256 != expected_current_sha256
@@ -9741,7 +10213,7 @@ impl StorageBackend for LocalStorageBackend {
             return Err(StorageError::conflict(RESTORE_STALE_VIEW));
         }
 
-        if version.sha256 == current_sha256 && version.size_bytes == current.len() as u64 {
+        if version.sha256 == current_sha256 && version.size_bytes == current_size {
             return Ok(RestoreOutcome {
                 status: "unchanged".to_string(),
                 version,
@@ -9751,18 +10223,23 @@ impl StorageBackend for LocalStorageBackend {
 
         let mut record = record;
         let matches_latest = record.versions.last().is_some_and(|latest| {
-            latest.sha256 == current_sha256 && latest.size_bytes == current.len() as u64
+            latest.sha256 == current_sha256 && latest.size_bytes == current_size
         });
         let captured = if matches_latest {
             None
         } else if capture_current {
-            Some(self.append_version_bytes(&mut record, &current)?)
+            let (sha256, size_bytes) = self.store_file_blob(&entry.canonical)?;
+            if sha256 != current_sha256 {
+                return Err(StorageError::conflict(RESTORE_CHANGED_DURING));
+            }
+            Some(self.append_stored_version(&mut record, sha256, size_bytes, "")?)
         } else {
             return Err(StorageError::conflict(RESTORE_MODIFIED_OUTSIDE));
         };
 
-        self.replace_confined_file_if_unchanged(&entry, &target_bytes, &current_sha256)?;
-        let restored = self.append_version_bytes(&mut record, &target_bytes)?;
+        self.replace_confined_file_if_unchanged(&entry, &target, &version.sha256, &current_sha256)?;
+        let restored =
+            self.append_stored_version(&mut record, version.sha256.clone(), version.size_bytes, "restore")?;
         self.note_primary_mutation(location, &entry.logical, "restore", &restored.id)?;
         Ok(RestoreOutcome {
             status: "restored".to_string(),
@@ -9793,7 +10270,7 @@ impl StorageBackend for LocalStorageBackend {
         let record = self.read_version_record(location, &entry.logical)?;
         let latest = record.as_ref().and_then(|record| record.versions.last());
         let latest_id = latest.map(|latest| latest.id.clone()).unwrap_or_default();
-        let current = match Self::read_capturable(&entry) {
+        let (current_sha256, current_size) = match Self::hash_capturable(&entry) {
             Ok(current) => current,
             Err(err) if err.code == "unsupported" => {
                 let size_bytes = fs::metadata(&entry.canonical)
@@ -9808,12 +10285,11 @@ impl StorageBackend for LocalStorageBackend {
             }
             Err(err) => return Err(err),
         };
-        let current_sha256 = Self::content_hash(&current);
         let state = match latest {
             None => "unrecorded",
             Some(latest)
                 if latest.sha256 == current_sha256
-                    && latest.size_bytes == current.len() as u64 =>
+                    && latest.size_bytes == current_size =>
             {
                 "current"
             }
@@ -9824,7 +10300,7 @@ impl StorageBackend for LocalStorageBackend {
             state: state.to_string(),
             latest_id,
             current_sha256,
-            size_bytes: current.len() as u64,
+            size_bytes: current_size,
         })
     }
 
@@ -12953,6 +13429,207 @@ mod tests {
             .all(|item| item.name != "versions"));
     }
 
+    fn version_blob_count(vault: &TestVault) -> usize {
+        let Ok(prefixes) = fs::read_dir(vault.root.join("versions/blobs")) else {
+            return 0;
+        };
+        prefixes
+            .flatten()
+            .filter(|prefix| prefix.path().is_dir())
+            .map(|prefix| {
+                fs::read_dir(prefix.path())
+                    .unwrap()
+                    .flatten()
+                    .filter(|blob| !blob.file_name().to_string_lossy().starts_with('.'))
+                    .count()
+            })
+            .sum()
+    }
+
+    fn history_ids(backend: &LocalStorageBackend, path: &str) -> Vec<String> {
+        backend
+            .list_versions("drive", path)
+            .unwrap()
+            .into_iter()
+            .map(|version| version.id)
+            .collect()
+    }
+
+    /// Move every version of `record` back by `days`, as if made long ago.
+    fn age_versions(vault: &TestVault, record: &str, days: u64, merge_id: Option<&str>) {
+        let path = vault.root.join("versions/records").join(record);
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for version in value["versions"].as_array_mut().unwrap() {
+            let created = version["created_unix"].as_u64().unwrap();
+            version["created_unix"] = serde_json::json!(created - days * 86_400);
+            if Some(version["id"].as_str().unwrap()) == merge_id {
+                version["origin"] = serde_json::json!("merge");
+            }
+        }
+        fs::write(&path, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn opening_snapshots_changed_bytes_once_and_skips_unchanged_ones() {
+        let (vault, backend) = TestVault::new();
+        let source = write_source(&std::env::temp_dir(), "open-notes.txt", b"one");
+        backend.import_file("drive", source.to_str().unwrap(), "").unwrap();
+        // The bytes still match v1: nothing new is stored.
+        assert_eq!(backend.snapshot_before_open("drive", "open-notes.txt").unwrap(), None);
+        assert_eq!(history_ids(&backend, "open-notes.txt"), ["v1"]);
+
+        fs::write(backend.documents_path().join("open-notes.txt"), b"two").unwrap();
+        let taken = backend
+            .snapshot_before_open("drive", "open-notes.txt")
+            .unwrap()
+            .expect("changed bytes are saved");
+        assert_eq!((taken.id.as_str(), taken.origin.as_str(), taken.size_bytes), ("v2", "open", 3));
+        assert_eq!(backend.read_version("drive", "open-notes.txt", "v2").unwrap(), b"two");
+        // Opening again without a change adds nothing.
+        assert_eq!(backend.snapshot_before_open("drive", "open-notes.txt").unwrap(), None);
+        assert_eq!(history_ids(&backend, "open-notes.txt"), ["v1", "v2"]);
+        assert_eq!(version_blob_count(&vault), 2);
+        // No stray temporary files in the store.
+        assert!(fs::read_dir(vault.root.join("versions/blobs"))
+            .unwrap()
+            .flatten()
+            .all(|entry| entry.path().is_dir()));
+
+        // A file without history gets its first version.
+        fs::write(backend.documents_path().join("fresh.txt"), b"fresh").unwrap();
+        assert_eq!(backend.snapshot_before_open("drive", "fresh.txt").unwrap().unwrap().id, "v1");
+        // Folders are navigated, never snapshotted.
+        backend.create_folder("drive", "", "Box").unwrap();
+        assert_code(backend.snapshot_before_open("drive", "Box"), "unsupported");
+    }
+
+    #[cfg(target_os = "macos")]
+    fn free_space(path: &Path) -> u64 {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut stats) }, 0);
+        (stats.f_bavail as u64) * (stats.f_frsize as u64)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn large_files_are_snapshotted_as_clones_and_can_be_restored() {
+        let (vault, backend) = TestVault::new();
+        let size = 128 * 1024 * 1024usize;
+        let mut original = vec![0u8; size];
+        for (index, byte) in original.iter_mut().enumerate().step_by(4096) {
+            *byte = (index / 4096 % 251) as u8;
+        }
+        let live = backend.documents_path().join("render.mov");
+        fs::write(&live, &original).unwrap();
+        fs::File::open(&live).unwrap().sync_all().unwrap();
+
+        let before = free_space(&vault.root);
+        let taken = backend.snapshot_before_open("drive", "render.mov").unwrap().unwrap();
+        let used = before.saturating_sub(free_space(&vault.root));
+        eprintln!("snapshot of a {} MiB file used {} KiB", size >> 20, used >> 10);
+        assert!(used < 16 * 1024 * 1024, "a clone, not a copy: {used} bytes used");
+        assert_eq!(taken.size_bytes, size as u64);
+        assert_eq!(backend.version_status("drive", "render.mov").unwrap().state, "current");
+
+        // Another app saves over it; the snapshot brings it back.
+        fs::write(&live, b"cut").unwrap();
+        let status = backend.version_status("drive", "render.mov").unwrap();
+        assert_eq!(status.state, "modified_outside");
+        let outcome = backend
+            .restore_version("drive", "render.mov", "v1", &status.current_sha256, true)
+            .unwrap();
+        assert_eq!(outcome.status, "restored");
+        assert_eq!(outcome.captured.unwrap().size_bytes, 3);
+        assert_eq!(outcome.version.origin, "restore");
+        assert!(fs::read(&live).unwrap() == original, "the original bytes are back");
+        assert_eq!(backend.version_status("drive", "render.mov").unwrap().state, "current");
+    }
+
+    #[test]
+    fn without_clones_small_files_are_copied_and_large_ones_are_refused() {
+        let (_vault, backend) = TestVault::new();
+        snapshot_fault::set_no_clone(true);
+        fs::write(backend.documents_path().join("memo.txt"), b"memo").unwrap();
+        let small = backend.snapshot_before_open("drive", "memo.txt");
+        fs::write(
+            backend.documents_path().join("big.bin"),
+            vec![7u8; (MAX_VERSION_BYTES + 1) as usize],
+        )
+        .unwrap();
+        let large = backend.snapshot_before_open("drive", "big.bin");
+        snapshot_fault::set_no_clone(false);
+
+        assert_eq!(small.unwrap().unwrap().id, "v1");
+        assert_code(large, "unsupported");
+        assert!(history_ids(&backend, "big.bin").is_empty());
+    }
+
+    #[test]
+    fn version_retention_keeps_fifty_or_thirty_days_and_protects_some() {
+        let (vault, backend) = TestVault::new();
+        let live = backend.documents_path().join("log.txt");
+        for n in 1..=55 {
+            fs::write(&live, n.to_string()).unwrap();
+            backend.record_version("drive", "log.txt").unwrap();
+        }
+        // At most 50 per file: the oldest go first.
+        let ids = history_ids(&backend, "log.txt");
+        assert_eq!((ids.len(), ids[0].as_str(), ids[49].as_str()), (50, "v6", "v55"));
+        assert_code(backend.read_version("drive", "log.txt", "v5"), "not_found");
+        // Ids keep counting; a pruned id is never reused.
+        fs::write(&live, b"56").unwrap();
+        assert_eq!(backend.record_version("drive", "log.txt").unwrap().id, "v56");
+        assert_eq!(history_ids(&backend, "log.txt")[0], "v7");
+
+        // A restored version, a merged one, and one a fork is pinned to stay.
+        let status = backend.version_status("drive", "log.txt").unwrap();
+        let restored = backend
+            .restore_version("drive", "log.txt", "v7", &status.current_sha256, false)
+            .unwrap();
+        assert_eq!((restored.version.id.as_str(), restored.version.origin.as_str()), ("v57", "restore"));
+        backend.create_fork(LOCAL_PRINCIPAL_ID, "drive", "log.txt", "v8").unwrap();
+        fs::write(&live, b"58").unwrap();
+        backend.record_version("drive", "log.txt").unwrap();
+        // Another file shares the bytes of v9.
+        fs::write(backend.documents_path().join("other.txt"), b"9").unwrap();
+        backend.record_version("drive", "other.txt").unwrap();
+
+        // A month later only the protected versions and each newest remain.
+        age_versions(&vault, "drive__log.txt.json", 31, Some("v20"));
+        age_versions(&vault, "drive__other.txt.json", 31, None);
+        let usage = backend.version_storage().unwrap();
+        assert_eq!(history_ids(&backend, "log.txt"), ["v8", "v20", "v57", "v58"]);
+        assert_eq!(history_ids(&backend, "other.txt"), ["v1"]);
+        assert_eq!(backend.read_version("drive", "other.txt", "v1").unwrap(), b"9");
+        assert_eq!(backend.read_version("drive", "log.txt", "v57").unwrap(), b"7");
+        // Unreferenced bytes are removed; shared ones stay.
+        assert_eq!(version_blob_count(&vault), 5);
+        assert_eq!((usage.files, usage.versions, usage.bytes), (2, 5, 1 + 2 + 1 + 2 + 1));
+        assert_eq!((usage.pruned_versions, usage.removed_blobs), (46, 57 - 5));
+        assert_eq!(usage.max_versions, 50);
+        assert_eq!(usage.max_age_days, 30);
+    }
+
+    #[test]
+    fn an_unfinished_merge_keeps_every_version_blob() {
+        let (vault, backend) = TestVault::new();
+        let live = backend.documents_path().join("plan.txt");
+        for n in 1..=3 {
+            fs::write(&live, n.to_string()).unwrap();
+            backend.record_version("drive", "plan.txt").unwrap();
+        }
+        age_versions(&vault, "drive__plan.txt.json", 31, None);
+        let journal = vault.root.join("metadata/merge-journal/records");
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join("mj_pending.json"), b"{}").unwrap();
+        backend.version_storage().unwrap();
+        // The history is pruned, but a recovery may still need the bytes.
+        assert_eq!(history_ids(&backend, "plan.txt"), ["v3"]);
+        assert_eq!(version_blob_count(&vault), 3);
+    }
+
     #[test]
     fn orphaned_destination_version_history_blocks_relocate() {
         let (vault, backend) = TestVault::new();
@@ -13249,7 +13926,9 @@ mod tests {
     fn an_oversized_external_file_is_never_overwritten() {
         let (vault, backend) = TestVault::new();
         let logical = history_abc_then_external_d(&backend);
-        let huge = vec![b'z'; (32 * 1024 * 1024) + 1];
+        // Over the snapshot limit (lowered here; 4 GiB in the app).
+        snapshot_fault::set_limit(Some(1024 * 1024));
+        let huge = vec![b'z'; (1024 * 1024) + 1];
         fs::write(backend.documents_path().join(&logical), &huge).unwrap();
         let blobs_before = walk_count(&vault.root.join("versions/blobs"));
 
@@ -13266,6 +13945,7 @@ mod tests {
             assert_eq!(error.message, RESTORE_TOO_LARGE);
         }
 
+        snapshot_fault::set_limit(None);
         assert_eq!(live(&backend, &logical).len(), huge.len());
         assert_eq!(version_ids(&backend, &logical), ["v1", "v2", "v3"]);
         assert_eq!(walk_count(&vault.root.join("versions/blobs")), blobs_before);
@@ -13415,19 +14095,24 @@ mod tests {
         assert_eq!(error.code, "invalid_path");
         assert_eq!(backend.read_file_bytes("drive", "safe.txt").unwrap(), b"safe");
 
-        let huge = vec![b'a'; (32 * 1024 * 1024) + 1];
-        let huge_hash = LocalStorageBackend::content_hash(&huge);
-        backend.store_version_blob(&huge_hash, &huge).unwrap();
-        record["versions"][0]["sha256"] = serde_json::Value::String(huge_hash);
+        // A blob whose size differs from its record is refused too.
+        let other = b"other bytes".to_vec();
+        let other_hash = LocalStorageBackend::content_hash(&other);
+        backend.store_version_blob(&other_hash, &other).unwrap();
+        record["versions"][0]["sha256"] = serde_json::Value::String(other_hash);
         fs::write(&record_path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
         assert_code(
             backend.restore_version("drive", "safe.txt", "v1", &live_sha(&backend, "safe.txt"), false),
-            "unsupported",
+            "invalid_path",
         );
         assert_eq!(backend.read_file_bytes("drive", "safe.txt").unwrap(), b"safe");
 
-        fs::write(backend.documents_path().join("safe.txt"), &huge).unwrap();
-        assert_code(backend.record_version("drive", "safe.txt"), "unsupported");
+        // A file over the snapshot limit is never saved.
+        snapshot_fault::set_limit(Some(1024 * 1024));
+        fs::write(backend.documents_path().join("safe.txt"), vec![b'a'; (1024 * 1024) + 1]).unwrap();
+        let refused = backend.record_version("drive", "safe.txt");
+        snapshot_fault::set_limit(None);
+        assert_code(refused, "unsupported");
         assert_eq!(backend.list_versions("drive", "safe.txt").unwrap().len(), 1);
     }
 

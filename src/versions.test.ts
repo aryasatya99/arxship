@@ -24,6 +24,8 @@ import {
   currentFileNotice,
   restoreDialog,
   versionStatusRequest,
+  versionRetentionText,
+  versionStorageText,
   RESTORE_STALE_MESSAGE,
   type FileVersion,
   type VersionTarget,
@@ -274,6 +276,25 @@ test("restore sends the live-file hash and an explicit capture flag", () => {
 
   const status = versionStatusRequest(driveFile);
   assert("command" in status && status.command === "file_version_status", "status command");
+});
+
+test("version storage reads as space, versions and files", () => {
+  const limits = { max_versions: 50, max_age_days: 30 };
+  assert(versionStorageText({ files: 0, versions: 0, bytes: 0, ...limits }) === "No versions are stored yet.", "empty");
+  assert(
+    versionStorageText({ files: 1, versions: 1, bytes: 512, ...limits }) === "Versions use 512 bytes: 1 version of 1 file.",
+    "singular",
+  );
+  assert(
+    versionStorageText({ files: 31, versions: 240, bytes: 12_345_678, ...limits }) ===
+      "Versions use 12.3 MB: 240 versions of 31 files.",
+    "plural",
+  );
+  assert(
+    versionRetentionText(limits) ===
+      "Each file keeps up to 50 versions, none older than 30 days. The newest version and restored or merged versions are always kept.",
+    "retention",
+  );
 });
 
 console.log(`\n${passed} version tests passed`);

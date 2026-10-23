@@ -9,7 +9,7 @@ pub struct DriveService {
     backend: Box<dyn StorageBackend>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct OpenResult {
     pub action: String,
     pub relative_path: String,
@@ -190,6 +190,11 @@ impl DriveService {
                 relative_path,
             } => {
                 crate::open_policy::check_launchable(&path)?;
+                // Another app may change the file: keep its current bytes
+                // first. Without that version the file is not opened.
+                self.backend
+                    .snapshot_opened_file(&path)
+                    .map_err(|err| StorageError::new(err.code, crate::storage::OPEN_WITHOUT_SNAPSHOT))?;
                 launch(&path)?;
 
                 let _ = self.backend.note_opened_file(&path);
@@ -238,6 +243,10 @@ impl DriveService {
         relative_path: &str,
     ) -> Result<crate::storage::FileVersion, StorageError> {
         self.backend.record_version(location, relative_path)
+    }
+
+    pub fn version_storage(&self) -> Result<crate::storage::VersionStorage, StorageError> {
+        self.backend.version_storage()
     }
 
     pub fn list_versions(
