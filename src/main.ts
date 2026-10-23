@@ -99,6 +99,7 @@ import {
   type TagId,
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
+import { appIconSrc, openedWithText, type AppChoice } from "./openWith.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -3471,6 +3472,12 @@ function showContextMenu(x: number, y: number) {
     addMenuItem(menu, "Ask ARXSHIP", openAiPanel);
   }
 
+  if (!isVaultAliasEntry(resultLocation(item), item.relative_path)) {
+    addMenuItem(menu, "Open With…", () => {
+      void openWithPanel(item);
+    });
+  }
+
   if (canShowFork(item)) {
     addMenuItem(menu, "Create Fork", () => {
       void openForkSheet(item);
@@ -5107,6 +5114,78 @@ async function openProjectsShortcut() {
 }
 
 /** Toolbar and sidebar controls of the Finder-like shell. */
+let openWithToken = 0;
+
+function closeOpenWithPanel() {
+  openWithToken += 1;
+  document.querySelector("#open-with-panel")?.classList.remove("visible");
+}
+
+/** The apps macOS lists for the item (default first); one click opens it there. */
+async function openWithPanel(item: FileSystemItem) {
+  const panel = document.querySelector("#open-with-panel");
+  const list = document.querySelector("#open-with-list");
+  if (!panel || !list) return;
+  const token = ++openWithToken;
+  const location = resultLocation(item);
+  settingsTextIn("#open-with-target", `Open “${item.name}” with:`);
+  settingsTextIn("#open-with-message", "Looking for apps…");
+  list.innerHTML = "";
+  panel.classList.add("visible");
+
+  let apps: AppChoice[];
+  try {
+    apps = await privateInvoke<AppChoice[]>("open_with_apps", { location, relativePath: item.relative_path });
+  } catch (error) {
+    if (token === openWithToken) settingsTextIn("#open-with-message", errorText(error));
+    return;
+  }
+  if (token !== openWithToken) return;
+  settingsTextIn("#open-with-message", apps.length ? "" : "No app on this Mac can open this item.");
+  for (const app of apps) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "open-with-app";
+    const icon = document.createElement("img");
+    icon.alt = "";
+    icon.width = 24;
+    icon.height = 24;
+    const src = appIconSrc(app);
+    if (src) icon.src = src;
+    const name = document.createElement("span");
+    name.textContent = app.name;
+    button.append(icon, name);
+    if (app.is_default) {
+      const badge = document.createElement("span");
+      badge.className = "open-with-default";
+      badge.textContent = "Default";
+      button.append(badge);
+    }
+    button.addEventListener("click", () => void openItemWithApp(item, app));
+    list.appendChild(button);
+  }
+}
+
+async function openItemWithApp(item: FileSystemItem, app: AppChoice) {
+  closeOpenWithPanel();
+  try {
+    const result = await invoke<OpenResult>("open_item_with_app", {
+      location: resultLocation(item),
+      relativePath: item.relative_path,
+      bundleId: app.bundle_id,
+    });
+    if (statusEl) statusEl.textContent = openedWithText(item.name, app.name, result.action);
+  } catch (error) {
+    console.error("[ARXSHIP] Open With failed:", error);
+    if (statusEl) statusEl.textContent = `Open error: ${errorText(error)}`;
+  }
+}
+
+function settingsTextIn(selector: string, text: string) {
+  const element = document.querySelector(selector);
+  if (element) element.textContent = text;
+}
+
 let externalRefresh: number | null = null;
 
 /**
@@ -5156,6 +5235,8 @@ function setupShell() {
   });
 
   void listen<DriveChange[]>("drive-items-changed", (event) => onDriveChanges(event.payload));
+  document.querySelector("#close-open-with")?.addEventListener("click", closeOpenWithPanel);
+  document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 
   document.querySelector("#more-new-folder")?.addEventListener("click", () => {
     void createFolder();

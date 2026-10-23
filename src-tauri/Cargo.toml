@@ -57,5 +57,7 @@ strip = true
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSURL", "NSArray", "NSBundle", "NSDictionary", "NSFileManager", "NSGeometry", "NSData"] }
+# "Open With…" and Share through LaunchServices and AppKit (F2-M3, F2-M4).
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-graphics", "NSWorkspace", "NSRunningApplication", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSSharingService", "NSView", "NSResponder"] }
 objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }

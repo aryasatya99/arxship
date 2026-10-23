@@ -2444,3 +2444,35 @@ body.dragging * {
 .ai-extract-notice p {
   margin: 0 0 6px;
 }
+
+/* ---------- Open With ---------- */
+
+.open-with-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+}
+
+.open-with-app {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  text-align: left;
+}
+
+.open-with-app:hover {
+  background: var(--selected-bg);
+}
+
+.open-with-default {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: 11px;
+}

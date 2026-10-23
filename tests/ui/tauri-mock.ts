@@ -228,6 +228,17 @@ export function installTauriMock(): void {
       }
       return result;
     },
+    open_with_apps: () => [
+      { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBORw0KGgo=" },
+      { name: "Visual Studio Code", bundle_id: "com.microsoft.VSCode", is_default: false, icon_png_base64: "" },
+    ],
+    open_item_with_app: (args) => {
+      failing("open_item_with_app");
+      const path = String(args.relativePath ?? "");
+      const entry = findEntry(path);
+      if (!entry) throw { code: "not_found", message: "Item not found" };
+      return { action: entry.kind === "folder" ? "open_project" : "open", relative_path: path };
+    },
     view_group_by: (args) => state.views[`${args.location}:${args.relativePath}`] ?? "",
     set_view_group_by: (args) => {
       failing("set_view_group_by");

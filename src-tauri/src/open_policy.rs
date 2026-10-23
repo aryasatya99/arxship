@@ -86,6 +86,75 @@ pub fn check_launchable(canonical: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Never opened from ARXSHIP, even by an explicit "Open With…": types that
+/// run, install, or point elsewhere when opened.
+pub const NEVER_OPEN_WITH: &[&str] = &[
+    "app", "command", "tool", "terminal", "pkg", "mpkg", "workflow", "action", "scpt", "scptd",
+    "applescript", "jar", "webloc", "inetloc", "fileloc", "url", "prefpane", "kext", "plugin",
+    "bundle", "mobileconfig", "xpc", "dmg", "osax", "service",
+];
+
+/// Apps that run what they open (a script in Terminal runs). "Open With…"
+/// never offers or uses them.
+pub const RUNNER_APPS: &[&str] = &[
+    "com.apple.Terminal",
+    "com.googlecode.iterm2",
+    "dev.warp.Warp-Stable",
+    "com.apple.ScriptEditor2",
+    "com.apple.Automator",
+    "org.python.PythonLauncher",
+    "com.apple.installer",
+    "com.apple.JavaLauncher",
+];
+
+pub const NOT_OPENABLE_WITH: &str =
+    "ARXSHIP does not open this item in that app. Open it from Finder if you trust it.";
+
+/// Programs: Mach-O (all forms), ELF, Windows PE. Unlike plain Open, a
+/// script ("#!") may be opened by an explicit choice, in an editor.
+const BINARY_SIGNATURES: &[&[u8]] = &[
+    &[0xfe, 0xed, 0xfa, 0xce],
+    &[0xfe, 0xed, 0xfa, 0xcf],
+    &[0xce, 0xfa, 0xed, 0xfe],
+    &[0xcf, 0xfa, 0xed, 0xfe],
+    &[0xca, 0xfe, 0xba, 0xbe],
+    &[0x7f, b'E', b'L', b'F'],
+    b"MZ",
+];
+
+/// The rule for an explicit "Open With…": professional and code files may
+/// go to an app the person chose (and LaunchServices lists for them);
+/// programs, installers, links, and runner apps never.
+pub fn check_open_with(canonical: &Path, bundle_id: &str) -> Result<(), StorageError> {
+    let refused = || StorageError::unsupported(NOT_OPENABLE_WITH);
+    if RUNNER_APPS.contains(&bundle_id) {
+        return Err(refused());
+    }
+    let metadata = std::fs::symlink_metadata(canonical).map_err(|_| refused())?;
+    let extension = canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    if NEVER_OPEN_WITH.contains(&extension.as_str()) {
+        return Err(refused());
+    }
+    if metadata.file_type().is_dir() {
+        return Ok(());
+    }
+    if !metadata.file_type().is_file() {
+        return Err(refused());
+    }
+    let mut head = Vec::with_capacity(4);
+    std::fs::File::open(canonical)
+        .and_then(|file| file.take(4).read_to_end(&mut head))
+        .map_err(|_| refused())?;
+    if BINARY_SIGNATURES.iter().any(|signature| head.starts_with(signature)) {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -110,6 +179,46 @@ mod tests {
                 "refused"
             }
         }
+    }
+
+    #[test]
+    fn open_with_takes_professional_and_code_files_but_never_programs_or_runners() {
+        let dir = scratch();
+        for (name, bytes) in [
+            ("plan.dwg", &b"AC1032"[..]),
+            ("model.f3d", b"PK\x03\x04"),
+            ("art.psd", b"8BPS"),
+            ("logo.ai", b"%PDF-1.5"),
+            ("cut.prproj", b"\x1f\x8b"),
+            ("scene.blend", b"BLENDER"),
+            ("main.rs", b"fn main() {}"),
+            ("deploy.sh", b"#!/bin/sh\necho hi"),
+        ] {
+            fs::write(dir.join(name), bytes).unwrap();
+            assert!(check_open_with(&dir.join(name), "com.example.Editor").is_ok(), "{name}");
+            // Plain Open still refuses all but documents and media.
+            assert_eq!(verdict(&dir.join(name)), "refused", "{name}");
+        }
+        // A script never goes to an app that runs it.
+        for runner in RUNNER_APPS {
+            assert!(check_open_with(&dir.join("deploy.sh"), runner).is_err(), "{runner}");
+        }
+        // Programs, installers and links are refused whatever the app.
+        fs::write(dir.join("tool.bin"), [0xcf, 0xfa, 0xed, 0xfe, 7]).unwrap();
+        fs::write(dir.join("setup.exe"), b"MZ\x90\x00").unwrap();
+        for name in ["run.command", "install.pkg", "go.webloc", "x.workflow"] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        for name in ["tool.bin", "setup.exe", "run.command", "install.pkg", "go.webloc", "x.workflow"] {
+            let err = check_open_with(&dir.join(name), "com.example.Editor").unwrap_err();
+            assert_eq!((err.code, err.message.as_str()), ("unsupported", NOT_OPENABLE_WITH), "{name}");
+        }
+        // A folder may open as a project; an app bundle never.
+        fs::create_dir(dir.join("Project")).unwrap();
+        fs::create_dir(dir.join("Tool.app")).unwrap();
+        assert!(check_open_with(&dir.join("Project"), "com.microsoft.VSCode").is_ok());
+        assert!(check_open_with(&dir.join("Tool.app"), "com.microsoft.VSCode").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

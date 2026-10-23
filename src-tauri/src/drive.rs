@@ -20,6 +20,71 @@ impl DriveService {
         Self { backend }
     }
 
+    /// Apps that may open an item: LaunchServices' list, without runners
+    /// and without apps the "Open With…" policy refuses for it.
+    pub fn open_with_apps(
+        &self,
+        location: &str,
+        relative_path: &str,
+        catalog: &dyn crate::apps::AppCatalog,
+    ) -> Result<Vec<crate::apps::AppChoice>, StorageError> {
+        let path = self.backend.item_host_path(location, relative_path)?;
+        Ok(catalog
+            .apps_for(&path)
+            .into_iter()
+            .filter(|app| crate::open_policy::check_open_with(&path, &app.bundle_id).is_ok())
+            .map(|app| crate::apps::AppChoice {
+                icon_png_base64: catalog.icon_png(&app.app_path).map(|png| crate::apps::base64(&png)).unwrap_or_default(),
+                name: app.name,
+                bundle_id: app.bundle_id,
+                is_default: app.is_default,
+            })
+            .collect())
+    }
+
+    /// Open an item in the app the person chose. The app must be one
+    /// LaunchServices lists for it, and the policy must allow the pair. A
+    /// file is saved as a version first (refused without one) and its folder
+    /// is watched; a folder opens as a project and is never versioned
+    /// automatically.
+    pub fn open_item_with_app(
+        &self,
+        location: &str,
+        relative_path: &str,
+        bundle_id: &str,
+        catalog: &dyn crate::apps::AppCatalog,
+    ) -> Result<OpenResult, StorageError> {
+        let refused = || StorageError::unsupported(crate::open_policy::NOT_OPENABLE_WITH);
+        let path = self.backend.item_host_path(location, relative_path)?;
+        crate::open_policy::check_open_with(&path, bundle_id)?;
+        let app = catalog
+            .apps_for(&path)
+            .into_iter()
+            .find(|app| app.bundle_id == bundle_id)
+            .ok_or_else(refused)?;
+        let logical = self.backend.drive_relative(&path).unwrap_or_else(|| relative_path.to_string());
+
+        if path.is_dir() {
+            if self.backend.drive_relative(&path).is_some() {
+                crate::watcher::global().mark_project(&path);
+            }
+            catalog.open(&path, &app.app_path)?;
+            return Ok(OpenResult { action: "open_project".to_string(), relative_path: logical });
+        }
+
+        self.backend
+            .snapshot_opened_file(&path)
+            .map_err(|err| StorageError::new(err.code, crate::storage::OPEN_WITHOUT_SNAPSHOT))?;
+        catalog.open(&path, &app.app_path)?;
+        let _ = self.backend.note_opened_file(&path);
+        if self.backend.drive_relative(&path).is_some() {
+            if let Some(folder) = path.parent() {
+                let _ = crate::watcher::global().watch_folder(folder);
+            }
+        }
+        Ok(OpenResult { action: "open".to_string(), relative_path: logical })
+    }
+
     pub fn backend(&self) -> &dyn StorageBackend {
         self.backend.as_ref()
     }

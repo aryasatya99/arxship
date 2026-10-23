@@ -14,6 +14,7 @@ mod ask_stream;
 mod remote;
 mod storage;
 mod watcher;
+mod apps;
 
 use tauri::Manager;
 
@@ -99,6 +100,8 @@ pub fn run() {
             commands::set_view_group_by,
             commands::tagged_drive_items,
             commands::file_version_status,
+            commands::open_with_apps,
+            commands::open_item_with_app,
             commands::version_retention,
             commands::clean_up_versions,
             commands::set_version_auto_cleanup,

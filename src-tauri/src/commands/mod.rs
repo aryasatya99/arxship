@@ -513,6 +513,27 @@ pub(crate) mod finder {
         private_read(drive, token, || drive.open_item(location, path))
     }
 
+    pub fn open_with_apps(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        catalog: &dyn crate::apps::AppCatalog,
+    ) -> Result<Vec<crate::apps::AppChoice>, StorageError> {
+        private_read(drive, token, || drive.open_with_apps(location, path, catalog))
+    }
+
+    pub fn open_item_with_app(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        bundle_id: &str,
+        catalog: &dyn crate::apps::AppCatalog,
+    ) -> Result<crate::drive::OpenResult, StorageError> {
+        private_read(drive, token, || drive.open_item_with_app(location, path, bundle_id, catalog))
+    }
+
     /// `open_item` with the launcher passed in, for tests.
     #[cfg(test)]
     pub fn open_item_with(
@@ -1010,6 +1031,22 @@ pub fn clean_up_versions(expected_versions: usize, expected_bytes: u64) -> Resul
 #[tauri::command]
 pub fn set_version_auto_cleanup(enabled: bool) -> Result<(), StorageError> {
     authorized(|token| finder::set_version_auto_cleanup(&DriveService::local()?, token, enabled))
+}
+
+#[tauri::command]
+pub fn open_with_apps(location: String, relative_path: String) -> Result<Vec<crate::apps::AppChoice>, StorageError> {
+    authorized(|token| finder::open_with_apps(&DriveService::local()?, token, &location, &relative_path, &crate::apps::SystemApps))
+}
+
+#[tauri::command]
+pub fn open_item_with_app(
+    location: String,
+    relative_path: String,
+    bundle_id: String,
+) -> Result<crate::drive::OpenResult, StorageError> {
+    authorized(|token| {
+        finder::open_item_with_app(&DriveService::local()?, token, &location, &relative_path, &bundle_id, &crate::apps::SystemApps)
+    })
 }
 
 #[tauri::command]
@@ -2455,6 +2492,103 @@ mod tests {
         (result, launched)
     }
 
+    /// LaunchServices stand-in: every app opens every item; opens are recorded.
+    struct FakeCatalog {
+        apps: Vec<crate::apps::AppEntry>,
+        opened: std::cell::RefCell<Vec<(PathBuf, String)>>,
+    }
+
+    impl FakeCatalog {
+        fn new() -> Self {
+            let app = |name: &str, bundle_id: &str, is_default: bool| crate::apps::AppEntry {
+                name: name.to_string(),
+                bundle_id: bundle_id.to_string(),
+                app_path: PathBuf::from(format!("/Applications/{name}.app")),
+                is_default,
+            };
+            Self {
+                apps: crate::apps::offered(vec![
+                    app("Preview", "com.apple.Preview", true),
+                    app("Visual Studio Code", "com.microsoft.VSCode", false),
+                    app("Terminal", "com.apple.Terminal", false),
+                ]),
+                opened: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::apps::AppCatalog for FakeCatalog {
+        fn apps_for(&self, _target: &Path) -> Vec<crate::apps::AppEntry> {
+            self.apps.clone()
+        }
+        fn icon_png(&self, _app_path: &Path) -> Option<Vec<u8>> {
+            Some(vec![0x89, b'P', b'N', b'G'])
+        }
+        fn open(&self, target: &Path, app_path: &Path) -> Result<(), crate::storage::StorageError> {
+            self.opened.borrow_mut().push((target.to_path_buf(), app_path.display().to_string()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn open_with_lists_apps_and_opens_only_a_listed_allowed_one_after_a_version() {
+        let (base, drive, owner) = phase3_fixture();
+        let documents = fs::canonicalize(base.join("vault/documents")).unwrap();
+        fs::write(documents.join("Plans/site.dwg"), b"AC1032 drawing").unwrap();
+        fs::write(documents.join("Plans/run.command"), b"#!/bin/sh").unwrap();
+        fs::write(documents.join("Plans/tool"), [0xcf, 0xfa, 0xed, 0xfe, 0]).unwrap();
+        let catalog = FakeCatalog::new();
+
+        // Listed: the default first, never a runner, with an icon.
+        let apps = finder::open_with_apps(&drive, &owner, "drive", "Plans/site.dwg", &catalog).unwrap();
+        let ids: Vec<&str> = apps.iter().map(|app| app.bundle_id.as_str()).collect();
+        assert_eq!(ids, ["com.apple.Preview", "com.microsoft.VSCode"]);
+        assert!(apps[0].is_default && apps[0].icon_png_base64 == "iVBORw==");
+        let json = serde_json::to_string(&apps).unwrap();
+        assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
+
+        // Opened in the chosen app, after a version was saved.
+        let opened = finder::open_item_with_app(&drive, &owner, "drive", "Plans/site.dwg", "com.microsoft.VSCode", &catalog).unwrap();
+        assert_eq!((opened.action.as_str(), opened.relative_path.as_str()), ("open", "Plans/site.dwg"));
+        assert_eq!(
+            catalog.opened.borrow().as_slice(),
+            [(documents.join("Plans/site.dwg"), "/Applications/Visual Studio Code.app".to_string())]
+        );
+        let versions = drive.list_versions("drive", "Plans/site.dwg").unwrap();
+        assert_eq!((versions.len(), versions[0].origin.as_str()), (1, "open"));
+        // Plain Open still refuses a drawing.
+        let (result, launched) = open_recorded(&drive, &owner, "drive", "Plans/site.dwg");
+        assert!(result.is_err() && launched.is_empty());
+
+        // Refused: an app not listed, a runner, a program, a script type, Trash, signed out.
+        for (path, bundle) in [
+            ("Plans/site.dwg", "com.example.NotListed"),
+            ("Plans/site.dwg", "com.apple.Terminal"),
+            ("Plans/tool", "com.microsoft.VSCode"),
+            ("Plans/run.command", "com.microsoft.VSCode"),
+        ] {
+            let err = finder::open_item_with_app(&drive, &owner, "drive", path, bundle, &catalog).unwrap_err();
+            assert_eq!(err.message, crate::open_policy::NOT_OPENABLE_WITH, "{path} {bundle}");
+        }
+        assert!(finder::open_item_with_app(&drive, &owner, "trash", "old-plan.txt", "com.apple.Preview", &catalog).is_err());
+        assert!(finder::open_item_with_app(&drive, "not-a-session", "drive", "Plans/site.dwg", "com.apple.Preview", &catalog).is_err());
+        assert_eq!(catalog.opened.borrow().len(), 1, "nothing else was opened");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_opened_with_an_app_is_a_project_and_is_never_versioned() {
+        let (base, drive, owner) = phase3_fixture();
+        let documents = fs::canonicalize(base.join("vault/documents")).unwrap();
+        let catalog = FakeCatalog::new();
+        let opened = finder::open_item_with_app(&drive, &owner, "drive", "Plans", "com.microsoft.VSCode", &catalog).unwrap();
+        assert_eq!(opened.action, "open_project");
+        assert!(crate::watcher::global().is_project(&documents.join("Plans/plan.txt")));
+        assert!(drive.list_versions("drive", "Plans/plan.txt").unwrap().is_empty(), "no version for a project");
+        crate::watcher::global().stop();
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn open_saves_a_version_first_and_is_refused_without_one() {
         use std::os::unix::fs::PermissionsExt;
@@ -2628,6 +2762,25 @@ mod tests {
         let with = &drive[drive.find("pub fn open_item_with(").unwrap()..];
         let policy = with.find("crate::open_policy::check_launchable(&path)?").expect("policy runs");
         assert!(policy < with.find("launch(&path)?").unwrap(), "policy before launch");
+        // "Open With…" launches through NSWorkspace in one place, reached only
+        // from `open_item_with_app`, after its policy, the app check, and the version.
+        let apps = include_str!("../apps.rs");
+        let apps = apps.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(apps.matches("openURLs_withApplicationAtURL").count(), 1);
+        let mut workspace_opens = Vec::new();
+        for (name, text) in sources {
+            let text = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            if text.contains("openURLs_withApplicationAtURL") || text.contains("NSWorkspace::sharedWorkspace().open") {
+                workspace_opens.push(name);
+            }
+        }
+        assert!(workspace_opens.is_empty(), "NSWorkspace opens outside apps.rs: {workspace_opens:?}");
+        let with_app = &drive[drive.find("pub fn open_item_with_app(").unwrap()..drive.find("pub fn backend(").unwrap()];
+        let policy = with_app.find("check_open_with(&path, bundle_id)?").expect("policy runs");
+        let listed = with_app.find(".find(|app| app.bundle_id == bundle_id)").expect("the app must be listed");
+        let snapshot = with_app.find("snapshot_opened_file(&path)").expect("a version first");
+        let file_open = with_app.rfind("catalog.open(&path, &app.app_path)?").unwrap();
+        assert!(policy < listed && listed < snapshot && snapshot < file_open, "policy, app, version, then open");
         // The window cannot call the opener plugin itself: no capability grants it.
         let capabilities = include_str!("../../capabilities/default.json");
         assert!(!capabilities.contains("opener"), "a window capability grants the opener plugin");

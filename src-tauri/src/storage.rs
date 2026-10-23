@@ -1130,6 +1130,11 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<Vec<UnextractedDocument>, StorageError> {
         Ok(Vec::new())
     }
+    /// The resolved host path of an existing item, for Rust-side launching
+    /// only (it never reaches the window).
+    fn item_host_path(&self, _location: &str, _relative_path: &str) -> Result<PathBuf, StorageError> {
+        Err(StorageError::unsupported("Open With is local"))
+    }
     /// The Drive path of a file or folder given by its host path, when it
     /// lies inside ARXSHIP Drive (not Trash, not vault metadata).
     fn drive_relative(&self, _canonical_path: &Path) -> Option<String> {
@@ -10268,6 +10273,20 @@ impl StorageBackend for LocalStorageBackend {
         settings.auto_cleanup = enabled;
         settings.since_unix = if enabled { now_unix() } else { 0 };
         self.write_retention_settings(&settings)
+    }
+
+    fn item_host_path(&self, location: &str, relative_path: &str) -> Result<PathBuf, StorageError> {
+        let logical = self.normalize_logical(relative_path)?;
+        if logical.is_empty() {
+            return Err(StorageError::invalid_path("Choose a file or folder"));
+        }
+        if Self::parse_location(location)? == FsLocation::Trash {
+            return Err(StorageError::unsupported("Items in Trash cannot be opened"));
+        }
+        if Self::parse_location(location)? == FsLocation::Recents {
+            return self.item_host_path("drive", &logical);
+        }
+        Ok(self.confined_entry(location, &logical)?.canonical)
     }
 
     fn drive_relative(&self, canonical_path: &Path) -> Option<String> {
