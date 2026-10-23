@@ -85,6 +85,22 @@ impl DriveService {
         Ok(OpenResult { action: "open".to_string(), relative_path: logical })
     }
 
+    /// Show the share sheet for one Drive or This Mac file (not a folder,
+    /// not Trash). A copy leaves the vault only through the service the
+    /// person then picks.
+    pub fn share_item(
+        &self,
+        location: &str,
+        relative_path: &str,
+        presenter: &dyn crate::apps::SharePresenter,
+    ) -> Result<(), StorageError> {
+        let path = self.backend.item_host_path(location, relative_path)?;
+        if !path.is_file() {
+            return Err(StorageError::unsupported("Share works for one file at a time"));
+        }
+        presenter.present(&path)
+    }
+
     pub fn backend(&self) -> &dyn StorageBackend {
         self.backend.as_ref()
     }

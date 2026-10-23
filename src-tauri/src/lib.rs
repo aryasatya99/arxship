@@ -101,6 +101,7 @@ pub fn run() {
             commands::tagged_drive_items,
             commands::file_version_status,
             commands::open_with_apps,
+            commands::share_item,
             commands::open_item_with_app,
             commands::version_retention,
             commands::clean_up_versions,

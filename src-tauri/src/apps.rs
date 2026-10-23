@@ -78,6 +78,59 @@ pub fn base64(bytes: &[u8]) -> String {
 /// macOS LaunchServices through NSWorkspace.
 pub struct SystemApps;
 
+/// The system share sheet (F2-M4), or a stand-in in tests.
+pub trait SharePresenter {
+    /// Show the picker for one file. Nothing is sent until the person picks
+    /// a service and confirms it there.
+    fn present(&self, file: &Path) -> Result<(), StorageError>;
+}
+
+/// NSSharingServicePicker over the app window.
+pub struct WindowShare(pub tauri::WebviewWindow);
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    /// The picker on screen, kept alive while it shows (main thread only).
+    static PICKER: std::cell::RefCell<Option<objc2::rc::Retained<objc2_app_kit::NSSharingServicePicker>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "macos")]
+impl SharePresenter for WindowShare {
+    fn present(&self, file: &Path) -> Result<(), StorageError> {
+        use objc2::rc::Retained;
+        use objc2::AnyThread;
+        use objc2_app_kit::{NSSharingServicePicker, NSView};
+        use objc2_foundation::{NSArray, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL};
+
+        let failed = || StorageError::io("Failed to show the share sheet");
+        let view = self.0.ns_view().map_err(|_| failed())? as usize;
+        let path = file.to_str().ok_or_else(failed)?.to_string();
+        self.0
+            .run_on_main_thread(move || {
+                // SAFETY: Tauri's window view, used on the main thread while the window lives.
+                let Some(view) = (unsafe { (view as *mut NSView).as_ref() }) else { return };
+                let url: Retained<NSURL> = NSURL::fileURLWithPath(&NSString::from_str(&path));
+                let item: Retained<objc2::runtime::AnyObject> = url.into();
+                let items = NSArray::from_retained_slice(&[item]);
+                let picker = unsafe { NSSharingServicePicker::initWithItems(NSSharingServicePicker::alloc(), &items) };
+                let bounds = view.bounds();
+                let top = if view.isFlipped() { 56.0 } else { bounds.size.height - 56.0 };
+                let anchor = NSRect::new(NSPoint::new(bounds.size.width / 2.0, top), NSSize::new(1.0, 1.0));
+                picker.showRelativeToRect_ofView_preferredEdge(anchor, view, NSRectEdge::MinY);
+                PICKER.with(|slot| *slot.borrow_mut() = Some(picker));
+            })
+            .map_err(|_| failed())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl SharePresenter for WindowShare {
+    fn present(&self, _file: &Path) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Share is available on macOS"))
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use super::*;

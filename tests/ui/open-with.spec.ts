@@ -67,3 +67,22 @@ test("a refused Open With is shown, and Cancel opens nothing", async ({ page }) 
     "Open error: ARXSHIP does not open this item in that app. Open it from Finder if you trust it.",
   );
 });
+
+test("Share says a copy leaves the vault, then shows the picker; only for files", async ({ page }) => {
+  await start(page);
+  await item(page, "Projects").click({ button: "right" });
+  await expect(page.locator("#context-menu").getByRole("button", { name: "Share…" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await item(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Share…" }).click();
+  const dialog = page.locator(".modal");
+  await expect(dialog).toContainText("A copy of “readme.txt” will leave the vault");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await calls(page, "share_item")).toHaveLength(0);
+
+  await item(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Share…" }).click();
+  await page.locator(".modal").getByRole("button", { name: "Continue" }).click();
+  expect(await calls(page, "share_item")).toEqual([{ location: "drive", relativePath: "readme.txt" }]);
+});

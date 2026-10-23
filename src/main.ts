@@ -99,7 +99,7 @@ import {
   type TagId,
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
-import { appIconSrc, openedWithText, type AppChoice } from "./openWith.ts";
+import { appIconSrc, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -3478,6 +3478,12 @@ function showContextMenu(x: number, y: number) {
     });
   }
 
+  if (item.kind === "file") {
+    addMenuItem(menu, "Share…", () => {
+      void shareItem(item);
+    });
+  }
+
   if (canShowFork(item)) {
     addMenuItem(menu, "Create Fork", () => {
       void openForkSheet(item);
@@ -5178,6 +5184,24 @@ async function openItemWithApp(item: FileSystemItem, app: AppChoice) {
   } catch (error) {
     console.error("[ARXSHIP] Open With failed:", error);
     if (statusEl) statusEl.textContent = `Open error: ${errorText(error)}`;
+  }
+}
+
+/** The system share sheet for one file, after saying a copy leaves the vault. */
+async function shareItem(item: FileSystemItem) {
+  const confirmed = await buildDialog({
+    title: "Share a copy?",
+    message: shareConfirmText(item.name),
+    confirmLabel: "Continue",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  try {
+    await invoke("share_item", { location: resultLocation(item), relativePath: item.relative_path });
+  } catch (error) {
+    console.error("[ARXSHIP] Share failed:", error);
+    if (statusEl) statusEl.textContent = `Share error: ${errorText(error)}`;
   }
 }
 

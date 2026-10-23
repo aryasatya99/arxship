@@ -228,6 +228,11 @@ export function installTauriMock(): void {
       }
       return result;
     },
+    share_item: (args) => {
+      failing("share_item");
+      const entry = findEntry(String(args.relativePath ?? ""));
+      if (!entry || entry.kind !== "file") throw { code: "unsupported", message: "Share works for one file at a time" };
+    },
     open_with_apps: () => [
       { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBORw0KGgo=" },
       { name: "Visual Studio Code", bundle_id: "com.microsoft.VSCode", is_default: false, icon_png_base64: "" },

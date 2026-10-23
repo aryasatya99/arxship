@@ -1,4 +1,4 @@
-import { appIconSrc, openedWithText } from "./openWith.ts";
+import { appIconSrc, openedWithText, shareConfirmText } from "./openWith.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
@@ -13,4 +13,6 @@ assert(
 const app = { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBOR" };
 assert(appIconSrc(app) === "data:image/png;base64,iVBOR", "icon");
 assert(appIconSrc({ ...app, icon_png_base64: "" }) === "", "no icon");
-console.log("openWith tests passed (4 checks)");
+assert(shareConfirmText("a.pdf").startsWith("A copy of “a.pdf” will leave the vault"), "share");
+assert(shareConfirmText("a.pdf").includes("Nothing is sent until you choose"), "share is not sending yet");
+console.log("openWith tests passed (6 checks)");

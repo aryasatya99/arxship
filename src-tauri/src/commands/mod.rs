@@ -534,6 +534,23 @@ pub(crate) mod finder {
         private_read(drive, token, || drive.open_item_with_app(location, path, bundle_id, catalog))
     }
 
+    /// One line per share, with no path: which file left is not recorded,
+    /// only that one was offered to the share sheet.
+    pub fn share_item(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        presenter: &dyn crate::apps::SharePresenter,
+    ) -> Result<(), StorageError> {
+        audited(
+            drive, token, "share", location,
+            vec![("items", "1".to_string())],
+            || drive.share_item(location, path, presenter),
+            |_| Vec::new(),
+        )
+    }
+
     /// `open_item` with the launcher passed in, for tests.
     #[cfg(test)]
     pub fn open_item_with(
@@ -1031,6 +1048,13 @@ pub fn clean_up_versions(expected_versions: usize, expected_bytes: u64) -> Resul
 #[tauri::command]
 pub fn set_version_auto_cleanup(enabled: bool) -> Result<(), StorageError> {
     authorized(|token| finder::set_version_auto_cleanup(&DriveService::local()?, token, enabled))
+}
+
+#[tauri::command]
+pub fn share_item(window: tauri::WebviewWindow, location: String, relative_path: String) -> Result<(), StorageError> {
+    authorized(|token| {
+        finder::share_item(&DriveService::local()?, token, &location, &relative_path, &crate::apps::WindowShare(window))
+    })
 }
 
 #[tauri::command]
@@ -3168,6 +3192,41 @@ mod audit_tests {
 
     fn valid_op(op: &str) -> bool {
         op.len() == 35 && op.starts_with("op_") && op[3..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    struct FakeShare(std::cell::RefCell<Vec<PathBuf>>);
+
+    impl crate::apps::SharePresenter for FakeShare {
+        fn present(&self, file: &Path) -> Result<(), crate::storage::StorageError> {
+            self.0.borrow_mut().push(file.to_path_buf());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn share_shows_the_picker_for_one_file_and_writes_one_line_without_a_path() {
+        let (base, drive) = scratch();
+        let documents = base.join("vault/documents");
+        fs::create_dir_all(documents.join("Plans")).unwrap();
+        fs::write(documents.join("Plans/plan.txt"), b"PLAN").unwrap();
+        fs::write(documents.join("old-plan.txt"), b"OLD").unwrap();
+        drive.register_account("sharer", "Vx3#Harbor-Quill-4").unwrap();
+        let owner = drive.login("sharer", "Vx3#Harbor-Quill-4").unwrap().session_id;
+        finder::delete_to_trash(&drive, &owner, "drive", "old-plan.txt").unwrap();
+        let documents = fs::canonicalize(documents).unwrap();
+        let share = FakeShare(std::cell::RefCell::new(Vec::new()));
+        finder::share_item(&drive, &owner, "drive", "Plans/plan.txt", &share).unwrap();
+        assert_eq!(share.0.borrow().as_slice(), [documents.join("Plans/plan.txt")]);
+        let line = last(&base);
+        assert_eq!((line["mutation"].as_str(), line["result"].as_str(), line.get("items").map(String::as_str)), ("share", "success", Some("1")));
+        assert!(!line.values().any(|value| value.contains("plan")), "no path: {line:?}");
+
+        // Not a folder, not Trash, not signed out: nothing is shown.
+        assert!(finder::share_item(&drive, &owner, "drive", "Plans", &share).is_err());
+        assert!(finder::share_item(&drive, &owner, "trash", "old-plan.txt", &share).is_err());
+        assert!(finder::share_item(&drive, "not-a-session", "drive", "Plans/plan.txt", &share).is_err());
+        assert_eq!(share.0.borrow().len(), 1);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

@@ -15,3 +15,10 @@ export function openedWithText(itemName: string, appName: string, action: string
 export function appIconSrc(app: AppChoice): string {
   return app.icon_png_base64 ? `data:image/png;base64,${app.icon_png_base64}` : "";
 }
+
+export function shareConfirmText(itemName: string): string {
+  return (
+    `A copy of “${itemName}” will leave the vault through the service you pick next (AirDrop, Mail, Messages, …). ` +
+    "ARXSHIP cannot take it back. Nothing is sent until you choose a service and confirm it there."
+  );
+}
