@@ -11704,9 +11704,12 @@ mod tests {
         assert!(names.contains(&"SUB".to_string()) && names.contains(&"Case-Notes.TXT".to_string()), "{names:?}");
         assert!(!names.contains(&"Sub".to_string()), "{names:?}");
 
-        // A different item with that name (in any case) still conflicts.
-        assert_code(backend.rename("drive", "other-name.txt", "case-notes.txt"), "already_exists");
+        // A different item with that name still conflicts; in another case
+        // only where the volume ignores case (APFS, not ext4 in CI).
         assert_code(backend.rename("drive", "other-name.txt", "Case-Notes.TXT"), "already_exists");
+        if backend.documents_path().join("case-notes.txt").exists() {
+            assert_code(backend.rename("drive", "other-name.txt", "case-notes.txt"), "already_exists");
+        }
     }
 
     #[test]
