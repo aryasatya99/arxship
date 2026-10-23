@@ -421,6 +421,8 @@ export function installTauriMock(): void {
         }
       },
       askPaused: () => askRuns.some((run) => run.release !== null),
+      /** Deliver a Rust event to the window's listen() handlers. */
+      emit,
     },
   });
 }

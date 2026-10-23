@@ -13,6 +13,7 @@ mod app_log;
 mod ask_stream;
 mod remote;
 mod storage;
+mod watcher;
 
 use tauri::Manager;
 
@@ -30,6 +31,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            use tauri::Emitter;
+            let handle = app.handle().clone();
+            // Settled changes of Drive files edited in other apps: paths and
+            // version ids only, for the window to refresh its listing.
+            watcher::set_emitter(Box::new(move |changes| {
+                let _ = handle.emit("drive-items-changed", changes);
+            }));
+            Ok(())
+        })
         .manage(commands::PendingNativeDrop::new())
         .manage(commands::backup::BackupTargets::default())
         .on_webview_event(|webview, event| {

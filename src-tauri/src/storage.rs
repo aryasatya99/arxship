@@ -1130,6 +1130,16 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<Vec<UnextractedDocument>, StorageError> {
         Ok(Vec::new())
     }
+    /// The Drive path of a file or folder given by its host path, when it
+    /// lies inside ARXSHIP Drive (not Trash, not vault metadata).
+    fn drive_relative(&self, _canonical_path: &Path) -> Option<String> {
+        None
+    }
+    /// A Drive file changed in another app: save it as a version when its
+    /// bytes differ from the newest one.
+    fn record_external_change(&self, _canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
+        Ok(None)
+    }
     /// Save a file as a version just before another app opens it, when it
     /// lives in ARXSHIP Drive and its bytes differ from the newest version.
     /// An error means the file must not be opened.
@@ -9102,6 +9112,17 @@ impl LocalStorageBackend {
             return Ok(Self::failed_result(workspace_id));
         }
 
+        // A file another app holds open (an Office lock beside it) is not
+        // overwritten or removed: refused before anything is written.
+        let documents = self.documents_root()?;
+        for action in &actions {
+            if let PlannedAction::Write { path, .. } | PlannedAction::Delete { path } = action {
+                if crate::watcher::open_elsewhere(&documents.join(path)) {
+                    return Err(StorageError::conflict(crate::watcher::FILE_OPEN_ELSEWHERE));
+                }
+            }
+        }
+
         let owner_principal_id = fork.owner.principal_id.clone();
         let source_fork_id = fork.fork_id.clone();
         let mut preimage = self.snapshot_actions(&actions)?;
@@ -10249,6 +10270,31 @@ impl StorageBackend for LocalStorageBackend {
         self.write_retention_settings(&settings)
     }
 
+    fn drive_relative(&self, canonical_path: &Path) -> Option<String> {
+        let root = self.documents_root().ok()?;
+        self.ensure_inside(canonical_path, &root).ok()?;
+        let logical = canonical_path.strip_prefix(&root).ok()?.to_string_lossy().replace('\\', "/");
+        (!logical.is_empty()).then_some(logical)
+    }
+
+    fn record_external_change(&self, canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
+        let Some(logical) = self.drive_relative(canonical_path) else {
+            return Ok(None);
+        };
+        if crate::watcher::ignored_path(Path::new(&logical)) || !canonical_path.is_file() {
+            return Ok(None);
+        }
+        let _primary = self.enter_primary()?;
+        let mut record = self
+            .read_version_record("drive", &logical)?
+            .unwrap_or(VersionRecord {
+                location: "drive".to_string(),
+                relative_path: logical.clone(),
+                versions: Vec::new(),
+            });
+        self.capture_file(&mut record, canonical_path, "external")
+    }
+
     fn snapshot_opened_file(&self, canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
         let root = self.documents_root()?;
 
@@ -10355,6 +10401,10 @@ impl StorageBackend for LocalStorageBackend {
             .ok_or_else(|| StorageError::not_found("Version does not exist"))?
             .clone();
         let target = self.version_blob_path(&version.sha256)?;
+        let live = self.confined_entry(location, &logical)?;
+        if crate::watcher::open_elsewhere(&live.canonical) {
+            return Err(StorageError::conflict(crate::watcher::FILE_OPEN_ELSEWHERE));
+        }
         if !hash_file(&target)
             .is_ok_and(|(hash, size)| hash == version.sha256 && size == version.size_bytes)
         {
@@ -19101,6 +19151,39 @@ mod tests {
             "accepted"
         );
         let _ = vault;
+    }
+
+    #[test]
+    fn a_file_open_in_office_is_not_overwritten_by_a_merge_or_a_restore() {
+        let (_vault, backend) = TestVault::new();
+        let workspace_id = original_project(&backend);
+        let root = backend.documents_path();
+        allow_project(&backend, &workspace_id);
+        backend
+            .write_workspace_file(LOCAL_PRINCIPAL_ID, &workspace_id, "Documents/Project/a.txt", b"FROM AGENT")
+            .unwrap();
+        // Excel and PowerPoint keep "~$" plus the whole name beside the file.
+        fs::write(root.join("Documents/Project/~$a.txt"), b"lock").unwrap();
+        let refused = backend.merge_workspace(LOCAL_PRINCIPAL_ID, &workspace_id).unwrap_err();
+        assert_eq!((refused.code, refused.message.as_str()), ("conflict", crate::watcher::FILE_OPEN_ELSEWHERE));
+        assert_eq!(fs::read(root.join("Documents/Project/a.txt")).unwrap(), b"ORIGINAL");
+
+        backend.record_version("drive", "Documents/Project/a.txt").unwrap();
+        fs::write(root.join("Documents/Project/a.txt"), b"EDITED IN WORD").unwrap();
+        backend.record_version("drive", "Documents/Project/a.txt").unwrap();
+        let status = backend.version_status("drive", "Documents/Project/a.txt").unwrap();
+        let refused = backend
+            .restore_version("drive", "Documents/Project/a.txt", "v1", &status.current_sha256, true)
+            .unwrap_err();
+        assert_eq!(refused.message, crate::watcher::FILE_OPEN_ELSEWHERE);
+        assert_eq!(fs::read(root.join("Documents/Project/a.txt")).unwrap(), b"EDITED IN WORD");
+
+        // Closed in Word: both work again.
+        fs::remove_file(root.join("Documents/Project/~$a.txt")).unwrap();
+        backend
+            .restore_version("drive", "Documents/Project/a.txt", "v1", &status.current_sha256, true)
+            .unwrap();
+        assert_eq!(fs::read(root.join("Documents/Project/a.txt")).unwrap(), b"ORIGINAL");
     }
 
     #[test]

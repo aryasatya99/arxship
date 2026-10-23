@@ -20,6 +20,10 @@ impl DriveService {
         Self { backend }
     }
 
+    pub fn backend(&self) -> &dyn StorageBackend {
+        self.backend.as_ref()
+    }
+
     pub fn local() -> Result<Self, StorageError> {
         Ok(Self::new(Box::new(
             crate::storage::LocalStorageBackend::new()?,
@@ -196,6 +200,12 @@ impl DriveService {
                     .snapshot_opened_file(&path)
                     .map_err(|err| StorageError::new(err.code, crate::storage::OPEN_WITHOUT_SNAPSHOT))?;
                 launch(&path)?;
+                // Watch its folder: saves in the other app become versions.
+                if self.backend.drive_relative(&path).is_some() {
+                    if let Some(folder) = path.parent() {
+                        let _ = crate::watcher::global().watch_folder(folder);
+                    }
+                }
 
                 let _ = self.backend.note_opened_file(&path);
 

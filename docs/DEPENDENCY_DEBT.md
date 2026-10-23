@@ -34,3 +34,7 @@ Plan: move `api_proxy.rs`, `remote.rs`, and `ask_stream.rs` to `ureq` 3 when it 
 ## Other warnings
 
 `cargo audit` also lists unmaintained or unsound warnings in Tauri's Linux GTK stack (`glib`, `zvariant`, and others). They come from `tauri` itself and are not used by the macOS build's own code.
+
+## notify 8.2.0 (added 2026-10-23)
+
+Pinned `=8.2.0`, `default-features = false`, feature `macos_fsevent` only. It watches the folders of Drive files ARXSHIP opened in another app (FSEvents, no polling). New transitive crates: `fsevent-sys`, `notify-types`, `walkdir` (and `bitflags`, `log`, `libc`, already present). `cargo audit` on 2026-10-23: no advisory for any of them; the six allowed warnings (see Other warnings) are unchanged.

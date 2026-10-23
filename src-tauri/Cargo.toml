@@ -25,6 +25,9 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+# FSEvents watch of folders whose files ARXSHIP opened in other apps (F2-M2).
+# Pinned: it runs a native callback for every file change in those folders.
+notify = { version = "=8.2.0", default-features = false, features = ["macos_fsevent"] }
 argon2 = "0.5"
 getrandom = "0.3"
 dirs = "6"

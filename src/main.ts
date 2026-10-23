@@ -98,6 +98,7 @@ import {
   tagQuery,
   type TagId,
 } from "./tags.ts";
+import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -5106,6 +5107,31 @@ async function openProjectsShortcut() {
 }
 
 /** Toolbar and sidebar controls of the Finder-like shell. */
+let externalRefresh: number | null = null;
+
+/**
+ * Drive files saved in other apps, once settled (Rust records the versions).
+ * The listing that shows one refreshes once per burst of changes.
+ */
+function onDriveChanges(changes: DriveChange[]) {
+  if (!canReadPrivate(auth) || viewMode === "trash") return;
+  const status = changeStatusText(changes);
+  if (!changesTouchView(changes, { location: currentLocation, relativePath: currentPath, searching: searchResults !== null })) {
+    if (status && statusEl) statusEl.textContent = status;
+    return;
+  }
+  if (externalRefresh !== null) window.clearTimeout(externalRefresh);
+  externalRefresh = window.setTimeout(() => {
+    externalRefresh = null;
+    void reloadCurrent().then((applied) => {
+      if (applied && status && statusEl) statusEl.textContent = status;
+      if (applied && selectedItem && changes.some((change) => change.relative_path === selectedItem?.relative_path)) {
+        void showItemInfo(selectedItem);
+      }
+    });
+  }, 250);
+}
+
 function setupShell() {
   const moreButton = document.querySelector<HTMLButtonElement>("#more-button");
   const moreMenu = document.querySelector<HTMLElement>("#more-menu");
@@ -5128,6 +5154,8 @@ function setupShell() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") closeMoreMenu();
   });
+
+  void listen<DriveChange[]>("drive-items-changed", (event) => onDriveChanges(event.payload));
 
   document.querySelector("#more-new-folder")?.addEventListener("click", () => {
     void createFolder();

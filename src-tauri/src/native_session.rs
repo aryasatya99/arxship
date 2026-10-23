@@ -80,6 +80,8 @@ impl NativeSession {
 
     /// A new sign-in replaces whatever was active (account switch).
     fn begin(&self, token: Zeroizing<String>) {
+        // Another account's watches end with its session.
+        crate::watcher::stop_all();
         *self.slot() = Some(token);
     }
 
@@ -88,11 +90,13 @@ impl NativeSession {
         let mut slot = self.slot();
         if slot.as_deref().map(String::as_str) == Some(token) {
             *slot = None;
+            crate::watcher::stop_all();
         }
     }
 
     /// Clear and return the active session (sign-out).
     fn take(&self) -> Option<Zeroizing<String>> {
+        crate::watcher::stop_all();
         self.slot().take()
     }
 }
