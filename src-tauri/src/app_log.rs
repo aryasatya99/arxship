@@ -321,6 +321,16 @@ mod tests {
     }
 
     #[test]
+    fn start_and_stop_are_both_logged() {
+        let lib = include_str!("lib.rs");
+        assert!(lib.contains("app_log::write(\"INFO\", \"app\", &format!(\"started ARXSHIP"), "start is logged");
+        // `Builder::run` never returns: "stopped" must come from RunEvent::Exit.
+        let exit = lib.find("tauri::RunEvent::Exit").expect("the exit event is handled");
+        assert!(lib[exit..].contains("app_log::write(\"INFO\", \"app\", \"stopped\")"), "stop is logged on exit");
+        assert!(!lib.contains(".run(tauri::generate_context!())"), "run(context) exits without returning");
+    }
+
+    #[test]
     fn a_flood_of_window_errors_is_cut_off_each_minute() {
         let start = Instant::now();
         *WINDOW_BUDGET.lock().unwrap() = None;

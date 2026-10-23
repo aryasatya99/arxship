@@ -149,7 +149,12 @@ pub fn run() {
             remote::remote_read_version,
             remote::remote_restore_version
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ARXSHIP");
-    app_log::write("INFO", "app", "stopped");
+        .build(tauri::generate_context!())
+        .expect("error while building ARXSHIP")
+        // `run` exits the process itself; the last event is the place to log.
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app_log::write("INFO", "app", "stopped");
+            }
+        });
 }

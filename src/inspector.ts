@@ -119,6 +119,15 @@ export function extractionErrorText(code: string, message: string): string {
   return message;
 }
 
+/** The status line after Extract: the file's name, never an internal path. */
+export function extractionStatus(name: string, truncated: boolean, failedUnits: number): string {
+  const notes = [
+    truncated ? "text was cut at the size limit" : "",
+    failedUnits > 0 ? `${failedUnits} page(s) could not be read` : "",
+  ].filter(Boolean);
+  return `Text extracted from ${name}${notes.length ? ` (${notes.join("; ")})` : ""}. Ask ARXSHIP can now read it.`;
+}
+
 export function extractionPreview(
   sourceName: string,
   text: string,

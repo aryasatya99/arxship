@@ -41,7 +41,7 @@
               <circle cx="6" cy="6" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/>
               <path d="M9.5 9.5 L13 13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
-            <input id="search-input" type="search" placeholder="Search" aria-label="Search" data-tauri-drag-region="false" />
+            <input id="search-input" type="search" placeholder="Search" aria-label="Search" autocapitalize="off" autocorrect="off" spellcheck="false" data-tauri-drag-region="false" />
             <select id="search-scope" aria-label="Search scope">
               <option value="folder">This Folder</option>
               <option value="drive">Drive</option>
@@ -277,7 +277,7 @@
             <form id="account-form">
               <label>
                 Name
-                <input id="account-name" type="text" autocomplete="username" maxlength="32" />
+                <input id="account-name" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="32" />
               </label>
               <label>
                 Password

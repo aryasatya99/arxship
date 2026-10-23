@@ -82,6 +82,7 @@ import {
 } from "./open.ts";
 import {
   extractionPreview,
+  extractionStatus,
   extractionRequest,
   extractionErrorText,
   isExtractable,
@@ -198,6 +199,7 @@ import {
   type StreamEnd,
 } from "./askStream.ts";
 import { installWindowErrorLog } from "./windowErrors.ts";
+import { menuPosition } from "./menuPosition.ts";
 
 // Errors in the window go to the app's log file, scrubbed (docs/BUG_REPORT.md).
 installWindowErrorLog((report) => void tauriInvoke("log_window_error", report).catch(() => {}));
@@ -1467,10 +1469,11 @@ function renderSearchResults(scope: SearchScope = currentSearchScope()) {
   updateCounts(results.length);
 
   if (documentCountEl) documentCountEl.textContent = label;
+  // The footer count already says it; the status line beside it does not repeat it.
   if (footerCountEl) footerCountEl.textContent = label;
 
   if (statusEl) {
-    statusEl.textContent = label;
+    statusEl.textContent = "Ready";
   }
 
   if (results.length === 0) {
@@ -2606,6 +2609,10 @@ function buildDialog(options: {
       input = document.createElement("input");
       input.className = "modal-input";
       input.type = "text";
+      // Names and paths are typed exactly: no macOS autocorrect or capitals.
+      input.setAttribute("autocapitalize", "off");
+      input.setAttribute("autocorrect", "off");
+      input.spellcheck = false;
       input.value = options.inputValue ?? "";
       input.placeholder = options.placeholder ?? "";
       modal.appendChild(input);
@@ -2946,11 +2953,7 @@ async function extractPdf(item: FileSystemItem) {
     renderInspector(item);
 
     if (statusEl) {
-      const notes = [
-        extraction.truncated ? "text was cut at the size limit" : "",
-        extraction.failed_units > 0 ? `${extraction.failed_units} page(s) could not be read` : "",
-      ].filter(Boolean);
-      statusEl.textContent = `Extracted text saved to ${savedPath}${notes.length ? ` (${notes.join("; ")})` : ""}`;
+      statusEl.textContent = extractionStatus(item.name, extraction.truncated, extraction.failed_units);
     }
   } catch (error) {
     const code =
@@ -3037,12 +3040,7 @@ function showContextMenu(x: number, y: number) {
       renderTrashInspector(trashItem);
     });
 
-    const trashMenu = menu as HTMLElement;
-
-    trashMenu.style.left = `${x}px`;
-    trashMenu.style.top = `${y}px`;
-
-    trashMenu.classList.add("visible");
+    placeContextMenu(menu as HTMLElement, x, y);
     return;
   }
 
@@ -3122,12 +3120,24 @@ function showContextMenu(x: number, y: number) {
     "⌘I",
   );
 
-  const element = menu as HTMLElement;
+  placeContextMenu(menu as HTMLElement, x, y);
+}
 
-  element.style.left = `${x}px`;
-  element.style.top = `${y}px`;
-
-  element.classList.add("visible");
+/** Show the menu, measure it, and keep it inside the window. */
+function placeContextMenu(menu: HTMLElement, x: number, y: number): void {
+  menu.style.maxHeight = "";
+  menu.style.overflowY = "";
+  menu.style.left = "0px";
+  menu.style.top = "0px";
+  menu.classList.add("visible");
+  const box = menu.getBoundingClientRect();
+  const at = menuPosition({ x, y }, { width: box.width, height: box.height }, { width: window.innerWidth, height: window.innerHeight });
+  menu.style.left = `${at.left}px`;
+  menu.style.top = `${at.top}px`;
+  if (at.maxHeight !== null) {
+    menu.style.maxHeight = `${at.maxHeight}px`;
+    menu.style.overflowY = "auto";
+  }
 }
 
 function hideContextMenu() {
@@ -3190,6 +3200,8 @@ function renderAskStream(card: HTMLElement, state: AskStreamState, provider: Pro
   }
 
   card.replaceChildren(...parts);
+  // The answer may arrive below a long question: show where it starts.
+  if (state.answer !== null) card.querySelector(".ai-answer")?.scrollIntoView({ block: "nearest" });
 }
 
 function showAskMessage(loading: HTMLElement, message: string): void {

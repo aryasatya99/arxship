@@ -464,13 +464,25 @@ fn only_a_loopback_address_is_ever_contacted() {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            while reader.read_line(&mut line).unwrap() > 2 {
-                line.clear();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
             }
+            // Read the whole request first: closing with unread bytes resets
+            // the connection, and the client could lose the reply.
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
             ok_head(&mut stream);
             chunk(&mut stream, "{\"type\":\"done\"}\n");
             last_chunk(&mut stream);
+            closed_by_client(&mut stream, Duration::from_secs(5));
         });
         let (result, events) = ask(&session, &base, 61, Limits::DEFAULT);
         server.join().unwrap();

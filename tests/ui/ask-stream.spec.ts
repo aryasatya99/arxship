@@ -144,3 +144,11 @@ test("a refusal before the stream keeps its message (too large)", async ({ page 
   await expect(card(page)).toContainText("Too much text in this scope for one question.");
   await expect(page.locator("#ai-stop")).toHaveCount(0);
 });
+
+test("after a long question the answer is scrolled into view when it arrives", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 600 });
+  await start(page, [[phase("indexing"), phase("searching"), sources, phase("thinking"), phase("writing"), answer("THE ANSWER"), done]]);
+  await ask(page, `Summarize ${"very ".repeat(400)}briefly.`);
+  await expect(card(page).locator(".ai-answer")).toHaveText("THE ANSWER");
+  await expect(card(page).locator(".ai-answer")).toBeInViewport();
+});

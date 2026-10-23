@@ -159,3 +159,29 @@ test("5. search results of an earlier query never replace the current ones", asy
   await page.fill("#search-input", "");
   await expect(names(page)).toContainText(["Projects", "Notes", "readme.txt"]);
 });
+
+test("6. a context menu opened near the window's bottom-right corner stays inside the window", async ({ page }) => {
+  await page.setViewportSize({ width: 800, height: 600 });
+  await start(page);
+  // A right-click at the very corner of the window, as on an item in the bottom row.
+  await item(page, "readme.txt").evaluate((element) => {
+    element.dispatchEvent(new MouseEvent("contextmenu", { clientX: 780, clientY: 590, bubbles: true, cancelable: true }));
+  });
+  const menu = page.locator("#context-menu");
+  await expect(menu).toBeVisible();
+  const box = (await menu.boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(600);
+  expect(box.x + box.width).toBeLessThanOrEqual(800);
+  await expect(menu.getByText("Move to Trash", { exact: true })).toBeInViewport();
+});
+
+test("7. search results are counted once in the footer, and names are not selectable in WebKit", async ({ page }) => {
+  await start(page);
+  await page.fill("#search-input", "todo");
+  await expect(names(page)).toHaveText(["todo.txt"]);
+  await expect(page.locator("#footer-count")).toContainText("1 result");
+  await expect(page.locator("#status")).toHaveText("Ready");
+  const css = await page.evaluate(async () => (await (await fetch("/src/styles.css")).text()));
+  const block = css.slice(css.indexOf(".document-item {"), css.indexOf("}", css.indexOf(".document-item {")));
+  expect(block).toContain("-webkit-user-select: none");
+});

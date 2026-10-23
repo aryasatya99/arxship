@@ -14,6 +14,7 @@ import {
   validateModelProposal,
   askActionCardMarkup,
   classifyAsk,
+  RENAME_BY_NAME_HINT,
   inspectorView,
   automationStateMarkup,
   workspaceActivityMarkup,
@@ -893,6 +894,18 @@ test("user-typed traversal and host targets are refused before any proposal", ()
     const decided = proposal(prompt);
     assert(decided.kind !== "proposal", `refused: ${prompt}`);
   }
+});
+
+test("rename by name gets a hint instead of becoming a question", () => {
+  const folder = { scope: "current_folder" as const, relativePath: "Finance", name: "Finance" };
+  for (const text of ["Rename notes.txt to agent.txt", "please rename report-2026.pdf to final.pdf."]) {
+    const decided = classifyAsk(text, folder);
+    assert(decided.kind === "message", `${text}: ${decided.kind}`);
+    if (decided.kind === "message") assert(decided.message === RENAME_BY_NAME_HINT, decided.message);
+  }
+  // The supported phrasings are unchanged.
+  assert(classifyAsk("Rename this file to x.txt", { scope: "file", relativePath: "Finance/a.txt", name: "a.txt" }).kind === "action", "this file");
+  assert(classifyAsk("What did the memo say about renaming?", folder).kind === "question", "a question about renaming");
 });
 
 console.log(`${passed} passed`);

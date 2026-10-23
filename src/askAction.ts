@@ -91,6 +91,9 @@ export type WorkspaceResourceRef = {
 const AMBIGUOUS_FILE = "Which file should be renamed?";
 const AMBIGUOUS_FOLDER = "Which folder should receive this file?";
 
+export const RENAME_BY_NAME_HINT =
+  "To rename a file, select it, then ask \u201crename this file to \u2026\u201d.";
+
 export function classifyAsk(
   prompt: string,
   context: AskActionContext,
@@ -177,6 +180,12 @@ export function classifyAsk(
       "rename",
       { new_name: cleanName(renameIt[1]) },
     );
+  }
+
+  // "Rename notes.txt to x.txt": the file is named, not selected. Say how
+  // instead of answering it as a question about the documents.
+  if (/^(?:please\s+)?rename\s+(?!this\s+file\b|it\b)\S.*\s+to\s+\S/i.test(text)) {
+    return { kind: "message", message: RENAME_BY_NAME_HINT };
   }
 
   if (/^(?:please\s+)?rename\s+it\.?$/i.test(text)) {

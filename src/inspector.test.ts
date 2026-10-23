@@ -3,6 +3,7 @@ import {
   closeInspector,
   extractionIdentity,
   extractionPreview,
+  extractionStatus,
   extractionRequest,
   failInspector,
   folderCountRequest,
@@ -188,6 +189,12 @@ test("a hostile file name renders as literal text in the Inspector Kind row", ()
   );
   assert(escapeHtml(`<a href="x" onclick='y'>&`) ===
     "&lt;a href=&quot;x&quot; onclick=&#039;y&#039;&gt;&amp;", "escapes all five characters");
+});
+
+test("the status after Extract names the file, never a vault path", () => {
+  assert(extractionStatus("report.pdf", false, 0) === "Text extracted from report.pdf. Ask ARXSHIP can now read it.", "plain");
+  assert(extractionStatus("report.pdf", true, 2) === "Text extracted from report.pdf (text was cut at the size limit; 2 page(s) could not be read). Ask ARXSHIP can now read it.", "notes");
+  assert(!extractionStatus("a.pdf", false, 0).includes("extracted/"), "no internal path");
 });
 
 console.log(`${passed} passed`);

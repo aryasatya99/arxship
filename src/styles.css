@@ -498,6 +498,8 @@ input {
   border-radius: var(--radius);
   border: 1px solid transparent;
   cursor: default;
+  /* WKWebView still selects the name on a right- or double-click without the prefix. */
+  -webkit-user-select: none;
   user-select: none;
   transition:
     background 0.12s ease,

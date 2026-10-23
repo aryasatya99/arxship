@@ -1345,6 +1345,35 @@ fn validate_item_name(name: &str, empty_error: &str) -> Result<String, StorageEr
     Ok(name.to_string())
 }
 
+/// A name a person chooses (new folder, rename): one starting with a dot
+/// would be hidden from every listing, so it is refused with a reason.
+fn refuse_hidden_name(name: &str) -> Result<(), StorageError> {
+    if name.starts_with('.') {
+        return Err(StorageError::invalid_name(
+            "Names that start with a dot are hidden in ARXSHIP. Choose another name.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether two paths are the same item (a case-only rename on a
+/// case-insensitive volume finds the item itself under its new name).
+fn same_item(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (left, right);
+        false
+    }
+}
+
 /// Finder-like conflict resolution: never overwrite — pick
 /// "name (1).ext", "name (2).ext", ... until the name is free.
 fn unique_child_name(directory: &Path, file_name: &str) -> String {
@@ -2247,7 +2276,14 @@ impl LocalStorageBackend {
                     stack.push((canonical.clone(), relative.clone()));
                 }
 
-                if !Self::query_matches(&name, &relative, extension, kind, needle) {
+                // The path is matched below the searched folder only: its
+                // own name (and the folders above it) would match everything.
+                let below = if logical_prefix.is_empty() {
+                    relative.as_str()
+                } else {
+                    relative.strip_prefix(&format!("{logical_prefix}/")).unwrap_or(&relative)
+                };
+                if !Self::query_matches(&name, below, extension, kind, needle) {
                     continue;
                 }
 
@@ -3305,7 +3341,9 @@ impl LocalStorageBackend {
             return Err(StorageError::outside_root("Path is outside the allowed root"));
         }
 
-        if destination_record.exists() {
+        // A case-only rename: the "existing" record is this item's own.
+        let source_record = versions.join(Self::version_record_name(location, from)?);
+        if destination_record.exists() && !same_item(&source_record, &destination_record) {
             return Err(StorageError::already_exists("Version history already exists"));
         }
 
@@ -3373,7 +3411,12 @@ impl LocalStorageBackend {
 
         for (old_path, record) in pending {
             self.write_version_record(&record)?;
-            fs::remove_file(&old_path).map_err(|_| StorageError::io("Failed to update version history"))?;
+            // After a case-only rename the old name is the record just
+            // written (case-insensitive volume): removing it would lose it.
+            let destination = versions.join(Self::version_record_name(&record.location, &record.relative_path)?);
+            if !same_item(&old_path, &destination) {
+                fs::remove_file(&old_path).map_err(|_| StorageError::io("Failed to update version history"))?;
+            }
         }
 
         Ok(())
@@ -5804,6 +5847,7 @@ impl LocalStorageBackend {
         new_name: &str,
     ) -> Result<ForkRead, StorageError> {
         let new_name = validate_item_name(new_name, "Invalid name")?;
+        refuse_hidden_name(&new_name)?;
         self.authorize_workspace_operation(principal_id, workspace_id, "drive", relative_path, "delete")?;
         let workspace = self.read_workspace_record(workspace_id)?;
         Self::require_active_status(&workspace.status)?;
@@ -8977,6 +9021,7 @@ impl StorageBackend for LocalStorageBackend {
     ) -> Result<String, StorageError> {
         self.reject_vault_alias(location, relative_path)?;
         let name = validate_item_name(name, "Folder name cannot be empty")?;
+        refuse_hidden_name(&name)?;
         let (parent, parent_logical, _) = self.confine_directory(location, relative_path)?;
         let folder = parent.join(&name);
 
@@ -9001,6 +9046,7 @@ impl StorageBackend for LocalStorageBackend {
     ) -> Result<String, StorageError> {
         self.reject_vault_alias(location, relative_path)?;
         let new_name = validate_item_name(new_name, "New name cannot be empty")?;
+        refuse_hidden_name(&new_name)?;
         self.reject_anchor(location, relative_path)?;
         let entry = self.confined_entry(location, relative_path)?;
         let destination = entry.parent.join(&new_name);
@@ -9010,7 +9056,9 @@ impl StorageBackend for LocalStorageBackend {
             None
         };
 
-        if fs::symlink_metadata(&destination).is_ok() {
+        // A case-only rename finds the item itself on a case-insensitive
+        // volume: that is not a conflict. Any other item is.
+        if fs::symlink_metadata(&destination).is_ok() && !same_item(&entry.entry, &destination) {
             return Err(StorageError::already_exists(
                 "An item with this name already exists",
             ));
@@ -10140,6 +10188,7 @@ impl StorageBackend for LocalStorageBackend {
         new_name: &str,
     ) -> Result<ForkRead, StorageError> {
         let new_name = validate_item_name(new_name, "Invalid name")?;
+        refuse_hidden_name(&new_name)?;
         self.authorize_workspace_operation(principal_id, workspace_id, "drive", relative_path, "delete")?;
         let logical = self.normalize_logical(relative_path)?;
         let destination = self.join_relative(&Self::parent_logical(&logical), &new_name);
@@ -11606,6 +11655,71 @@ mod tests {
             }
             OpenIntent::Navigate { .. } => panic!("file was prepared as a folder"),
         }
+    }
+
+    #[test]
+    fn searching_a_folder_never_matches_the_folders_own_name() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "_bugtest-area").unwrap();
+        backend.create_folder("drive", "_bugtest-area", "Sub").unwrap();
+        for (name, folder) in [("plain.txt", "_bugtest-area"), ("bugtest-notes.txt", "_bugtest-area"), ("memo.txt", "_bugtest-area/Sub")] {
+            let source = write_source(&std::env::temp_dir(), name, b"x");
+            backend.import_file("drive", source.to_str().unwrap(), folder).unwrap();
+        }
+        let names = |items: Vec<FileSystemItem>| {
+            let mut names: Vec<String> = items.into_iter().map(|item| item.name).collect();
+            names.sort();
+            names
+        };
+        // Inside the folder: only what matches below it.
+        assert_eq!(names(backend.search("drive", "_bugtest-area", "bugtest", "folder").unwrap()), vec!["bugtest-notes.txt"]);
+        // A path below the searched folder still matches.
+        assert_eq!(names(backend.search("drive", "_bugtest-area", "sub/memo", "folder").unwrap()), vec!["memo.txt"]);
+        // From the Drive root, folders inside the searched area still match
+        // by path (search_finds_nested_and_hides_dotfiles), so all of it does.
+        assert_eq!(names(backend.search("drive", "", "bugtest", "folder").unwrap()).len(), 5);
+    }
+
+    #[test]
+    fn a_case_only_rename_changes_the_case_and_other_names_still_conflict() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Sub").unwrap();
+        let source = write_source(&std::env::temp_dir(), "case-notes.txt", b"c");
+        backend.import_file("drive", source.to_str().unwrap(), "").unwrap();
+        let other = write_source(&std::env::temp_dir(), "other-name.txt", b"o");
+        backend.import_file("drive", other.to_str().unwrap(), "").unwrap();
+
+        backend.record_version("drive", "case-notes.txt").unwrap();
+        let before = backend.list_versions("drive", "case-notes.txt").unwrap().len();
+        assert!(before >= 1);
+
+        assert_eq!(backend.rename("drive", "Sub", "SUB").unwrap(), "SUB");
+        assert_eq!(backend.rename("drive", "case-notes.txt", "Case-Notes.TXT").unwrap(), "Case-Notes.TXT");
+        assert_eq!(
+            backend.list_versions("drive", "Case-Notes.TXT").unwrap().len(),
+            before,
+            "the version history survives a case-only rename"
+        );
+        let names: Vec<String> = backend.list_directory("drive", "").unwrap().into_iter().map(|item| item.name).collect();
+        assert!(names.contains(&"SUB".to_string()) && names.contains(&"Case-Notes.TXT".to_string()), "{names:?}");
+        assert!(!names.contains(&"Sub".to_string()), "{names:?}");
+
+        // A different item with that name (in any case) still conflicts.
+        assert_code(backend.rename("drive", "other-name.txt", "case-notes.txt"), "already_exists");
+        assert_code(backend.rename("drive", "other-name.txt", "Case-Notes.TXT"), "already_exists");
+    }
+
+    #[test]
+    fn names_that_would_be_hidden_are_refused_when_chosen() {
+        let (_vault, backend) = TestVault::new();
+        assert_code(backend.create_folder("drive", "", ".hidden"), "invalid_name");
+        backend.create_folder("drive", "", "Visible").unwrap();
+        assert_code(backend.rename("drive", "Visible", ".secret"), "invalid_name");
+        // Dots elsewhere in a name are fine.
+        backend.create_folder("drive", "", "v1.2 notes.").unwrap();
+        assert_eq!(backend.rename("drive", "Visible", "still.visible").unwrap(), "still.visible");
+        let err = backend.create_folder("drive", "", ".hidden").unwrap_err();
+        assert!(err.message.contains("start with a dot"), "{}", err.message);
     }
 
     #[test]
