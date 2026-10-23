@@ -3801,8 +3801,10 @@ impl LocalStorageBackend {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<VersionRecord>(&bytes).ok())
                 .filter(|record| {
-                    Self::version_record_name(&record.location, &record.relative_path).ok().as_deref()
-                        == Some(name.as_str())
+                    // A name that differs only in case is the same file on a
+                    // case-insensitive volume (left by an earlier case-only rename).
+                    Self::version_record_name(&record.location, &record.relative_path)
+                        .is_ok_and(|expected| expected.to_lowercase() == name.to_lowercase())
                 });
             let Some(mut record) = record else {
                 preview.blocked = CLEANUP_UNREADABLE.to_string();
@@ -4105,6 +4107,9 @@ impl LocalStorageBackend {
             let destination = versions.join(Self::version_record_name(&record.location, &record.relative_path)?);
             if !same_item(&old_path, &destination) {
                 fs::remove_file(&old_path).map_err(|_| StorageError::io("Failed to update version history"))?;
+            } else if old_path.file_name() != destination.file_name() {
+                // Writing kept the old spelling of the name; give the file the new one.
+                fs::rename(&old_path, &destination).map_err(|_| StorageError::io("Failed to update version history"))?;
             }
         }
 
@@ -13958,6 +13963,29 @@ mod tests {
 
         backend.set_version_auto_cleanup(false).unwrap();
         assert!(!backend.version_retention().unwrap().auto_cleanup);
+    }
+
+    #[test]
+    fn a_case_only_rename_renames_the_history_file_and_old_names_still_count() {
+        let (vault, backend) = TestVault::new();
+        fs::write(backend.documents_path().join("report.txt"), b"one").unwrap();
+        backend.record_version("drive", "report.txt").unwrap();
+        backend.rename("drive", "report.txt", "Report.txt").unwrap();
+        let names: Vec<String> = fs::read_dir(vault.root.join("versions/records"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        assert_eq!(names, ["drive__Report.txt.json"], "the file name follows the new case");
+        assert_eq!(history_ids(&backend, "Report.txt"), ["v1"]);
+
+        // A history file left with the old case by an earlier version still
+        // counts: on a case-insensitive volume it is the same file.
+        let records = vault.root.join("versions/records");
+        fs::rename(records.join("drive__Report.txt.json"), records.join("drive__report.txt.json")).unwrap();
+        let preview = backend.version_retention().unwrap();
+        assert_eq!((preview.blocked.as_str(), preview.files, preview.versions), ("", 1, 1));
     }
 
     #[test]
