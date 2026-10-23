@@ -66,8 +66,12 @@ export function installTauriMock(): void {
     listDelay: null as unknown,
     searchDelay: null as unknown,
     trash: null as unknown,
+    /** Drive tags by path, as `drive_tag_map` answers. */
+    tags: {} as Record<string, string[]>,
+    /** Group By per folder view, keyed "location:path". */
+    views: {} as Record<string, string>,
   };
-  type Entry = { name: string; kind: "folder" | "file"; size_bytes: number };
+  type Entry = { name: string; kind: "folder" | "file"; size_bytes: number; modified_unix?: number };
   const drive: Record<string, Entry[]> = {
     "": [
       { name: "Projects", kind: "folder", size_bytes: 0 },
@@ -93,7 +97,7 @@ export function installTauriMock(): void {
     kind: entry.kind,
     size_bytes: entry.size_bytes,
     extension: entry.kind === "file" && entry.name.includes(".") ? entry.name.slice(entry.name.lastIndexOf(".") + 1) : "",
-    modified_unix: Math.floor(now / 1000) - 3600,
+    modified_unix: entry.modified_unix ?? Math.floor(now / 1000) - 3600,
     created_unix: Math.floor(now / 1000) - 7200,
   });
   const failing = (command: string) => {
@@ -190,7 +194,39 @@ export function installTauriMock(): void {
       return (drive[path] ?? []).map((entry) => toItem(path, entry));
     },
     // Rust always answers with a map (no tags yet: an empty one).
-    drive_tag_map: () => ({}),
+    drive_tag_map: () => ({ ...state.tags }),
+    set_items_tag: (args) => {
+      failing("set_items_tag");
+      const result: Record<string, string[]> = {};
+      for (const path of args.relativePaths as string[]) {
+        const tags = new Set(state.tags[path] ?? []);
+        if (args.enabled) tags.add(String(args.tag));
+        else tags.delete(String(args.tag));
+        const order = ["red", "orange", "yellow", "green", "blue", "purple", "gray"];
+        const sorted = order.filter((tag) => tags.has(tag));
+        if (sorted.length) state.tags[path] = sorted;
+        else delete state.tags[path];
+        result[path] = sorted;
+      }
+      return result;
+    },
+    view_group_by: (args) => state.views[`${args.location}:${args.relativePath}`] ?? "",
+    set_view_group_by: (args) => {
+      failing("set_view_group_by");
+      const key = `${args.location}:${args.relativePath}`;
+      if (args.groupBy === "none") delete state.views[key];
+      else state.views[key] = String(args.groupBy);
+    },
+    move_item: (args) => {
+      const source = String(args.sourceRelativePath);
+      const destination = String(args.destinationRelativePath);
+      const from = drive[parentOf(source)] ?? [];
+      const index = from.findIndex((entry) => entry.name === baseName(source));
+      if (index < 0) throw { code: "not_found", message: "Item not found" };
+      const [entry] = from.splice(index, 1);
+      (drive[destination] ??= []).push(entry);
+      return join(destination, entry.name);
+    },
     open_item: (args) => {
       failing("open_item");
       const path = String(args.relativePath ?? "");

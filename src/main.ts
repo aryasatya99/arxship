@@ -99,6 +99,27 @@ import {
   type TagId,
 } from "./tags.ts";
 import {
+  EMPTY_SELECTION,
+  MAX_BULK_TAG_ITEMS,
+  bulkTagMessage,
+  bulkTagState,
+  clickSelection,
+  contextSelection,
+  pruneSelection,
+  selectAll,
+  selectionSummary,
+  singleSelection,
+  type Selection,
+} from "./selection.ts";
+import {
+  groupByAllowed,
+  groupHeaderText,
+  groupItems,
+  parseGroupBy,
+  type GroupBy,
+  type ItemGroup,
+} from "./grouping.ts";
+import {
   applyVersionRestore,
   beginVersionRequest,
   createVersionSession,
@@ -326,6 +347,16 @@ let searchInput: HTMLInputElement | null;
 
 let items: FileSystemItem[] = [];
 let selectedItem: FileSystemItem | null = null;
+/**
+ * Every selected item. `selectedItem` stays the primary one (last clicked):
+ * the Inspector, Ask, rename and drag use it alone, as before.
+ */
+let selection: Selection = EMPTY_SELECTION;
+let groupBy: GroupBy = "none";
+const collapsedGroups = new Set<string>();
+/** The view whose Group By was last read from the vault ("location:path"). */
+let groupByView = "";
+let groupByRequest = 0;
 
 let viewMode: "drive" | "trash" = "drive";
 let trashItems: TrashItem[] = [];
@@ -1377,8 +1408,8 @@ function buildDriveGridItem(
   item.appendChild(name);
   item.appendChild(meta);
 
-  item.addEventListener("click", () => {
-    selectItem(itemData);
+  item.addEventListener("click", (event) => {
+    clickItem(itemData, event);
   });
 
   item.addEventListener("dblclick", () => {
@@ -1387,6 +1418,14 @@ function buildDriveGridItem(
 
   item.addEventListener("contextmenu", (event) => {
     event.preventDefault();
+
+    const next = contextSelection(currentSelection(), itemData.relative_path);
+    if (next.paths.length > 1) {
+      selection = next;
+      applySelection();
+      showSelectionMenu(event.clientX, event.clientY);
+      return;
+    }
 
     selectItem(itemData);
 
@@ -1566,15 +1605,11 @@ function renderSearchResults(scope: SearchScope = currentSearchScope()) {
     return;
   }
 
-  for (const itemData of results) {
-    documentListEl.appendChild(
-      buildDriveGridItem(itemData, searchResultLocationLabel(itemData)),
-    );
-  }
+  appendGrouped(results, searchResultLocationLabel, true, "search:");
 
   syncSelectionHighlight();
   updateSidebarActive();
-  void refreshDriveTags();
+  if (!repaintingForTags) void refreshDriveTags();
 }
 
 function renderDocuments(filter = "") {
@@ -1638,41 +1673,303 @@ function renderDocuments(filter = "") {
     return;
   }
 
-  for (const itemData of filtered) {
-    documentListEl.appendChild(
-      buildDriveGridItem(
-        itemData,
-        itemData.kind === "folder"
-          ? "Folder"
-          : formatBytes(itemData.size_bytes),
-      ),
-    );
-  }
+  appendGrouped(
+    filtered,
+    (itemData) => (itemData.kind === "folder" ? "Folder" : formatBytes(itemData.size_bytes)),
+    currentLocation === "recents",
+    currentLocation === "recents" ? "recents:" : `${currentLocation}:${currentPath}`,
+  );
 
   syncSelectionHighlight();
-  void refreshDriveTags();
+  if (!repaintingForTags) void refreshDriveTags();
+}
+
+/**
+ * The listing, in groups when Group By is set. `view` names the folder
+ * view ("location:path", "recents:" or "search:") whose setting applies.
+ * Rendering is measured as "arxship-listing-render".
+ */
+function appendGrouped(
+  list: FileSystemItem[],
+  meta: (item: FileSystemItem) => string,
+  spansFolders: boolean,
+  view: string,
+) {
+  if (!documentListEl) return;
+  const started = performance.now();
+  loadGroupBy(view);
+  syncGroupByControl(spansFolders);
+
+  const by = groupByAllowed(groupBy, spansFolders) ? groupBy : "none";
+  const groups = groupItems(list, by, {
+    now: new Date(),
+    tagsOf: (path) => driveTags.get(path) ?? [],
+    rootLabel: locationLabel(currentLocation === "recents" ? "drive" : currentLocation),
+  });
+  const fragment = document.createDocumentFragment();
+
+  for (const group of groups) {
+    if (by !== "none") fragment.appendChild(groupHeader(group));
+    if (by !== "none" && collapsedGroups.has(group.key)) continue;
+    for (const itemData of group.items) fragment.appendChild(buildDriveGridItem(itemData, meta(itemData)));
+  }
+
+  documentListEl.appendChild(fragment);
+  performance.measure("arxship-listing-render", { start: started, end: performance.now() });
+}
+
+function groupHeader(group: ItemGroup<FileSystemItem>): HTMLElement {
+  const collapsed = collapsedGroups.has(group.key);
+  const header = document.createElement("button");
+  header.type = "button";
+  header.className = "group-header";
+  header.dataset.groupKey = group.key;
+  header.setAttribute("aria-expanded", String(!collapsed));
+  header.textContent = `${collapsed ? "▸" : "▾"} ${groupHeaderText(group)}`;
+  header.addEventListener("click", () => {
+    if (collapsedGroups.has(group.key)) collapsedGroups.delete(group.key);
+    else collapsedGroups.add(group.key);
+    rerenderListing();
+  });
+  return header;
+}
+
+/** Draw the current listing again from what the window holds (no reads). */
+function rerenderListing() {
+  if (viewMode === "trash") return;
+  repaintingForTags = true;
+  try {
+    if (searchResults !== null) renderSearchResults();
+    else renderDocuments("");
+  } finally {
+    repaintingForTags = false;
+  }
+}
+
+let repaintingForTags = false;
+
+function syncGroupByControl(spansFolders: boolean) {
+  const control = document.querySelector<HTMLSelectElement>("#group-by");
+  if (!control) return;
+  const folder = control.querySelector<HTMLOptionElement>('option[value="folder"]');
+  if (folder) folder.disabled = !spansFolders;
+  control.value = groupByAllowed(groupBy, spansFolders) ? groupBy : "none";
+}
+
+function groupByPlace(view: string): { location: string; relativePath: string } {
+  const at = view.indexOf(":");
+  return { location: view.slice(0, at), relativePath: view.slice(at + 1) };
+}
+
+/** Read the view's Group By from the vault once per view. */
+function loadGroupBy(view: string) {
+  if (view === groupByView || !canReadPrivate(auth)) return;
+  groupByView = view;
+  groupBy = "none";
+  collapsedGroups.clear();
+  const request = ++groupByRequest;
+  void privateInvoke<string>("view_group_by", groupByPlace(view))
+    .then((value) => {
+      if (request !== groupByRequest || groupByView !== view) return;
+      const stored = parseGroupBy(value) ?? "none";
+      if (stored === groupBy) return;
+      groupBy = stored;
+      rerenderListing();
+    })
+    .catch((error) => {
+      console.error("[ARXSHIP] Group By unavailable:", error);
+    });
+}
+
+async function changeGroupBy(value: string) {
+  const next = parseGroupBy(value);
+  if (!next || viewMode === "trash") return;
+  groupBy = next;
+  collapsedGroups.clear();
+  groupByRequest += 1;
+  rerenderListing();
+  if (!groupByView) return;
+  try {
+    await invoke("set_view_group_by", { ...groupByPlace(groupByView), groupBy: next });
+  } catch (error) {
+    console.error("[ARXSHIP] Group By not saved:", error);
+    if (statusEl) statusEl.textContent = `Group By error: ${errorText(error)}`;
+  }
+}
+
+/** Paths of the rows on screen, in their order (an item under two tags once). */
+function visibleOrder(): string[] {
+  if (!documentListEl) return [];
+  const seen = new Set<string>();
+  documentListEl.querySelectorAll<HTMLElement>(".document-item[data-relative-path]").forEach((row) => {
+    seen.add(row.dataset.relativePath ?? "");
+  });
+  seen.delete("");
+  return [...seen];
+}
+
+function shownItem(path: string): FileSystemItem | null {
+  return (searchResults ?? items).find((item) => item.relative_path === path) ?? null;
+}
+
+/**
+ * The selection as it stands: other code may set `selectedItem` alone (or
+ * clear it), which turns the selection into that one item (or none).
+ */
+function currentSelection(): Selection {
+  if (!selectedItem) return EMPTY_SELECTION;
+  if (selection.primary !== selectedItem.relative_path || !selection.paths.includes(selectedItem.relative_path)) {
+    return singleSelection(selectedItem.relative_path);
+  }
+  return selection;
+}
+
+function selectedPaths(): string[] {
+  return [...currentSelection().paths];
 }
 
 function syncSelectionHighlight() {
   if (!documentListEl || viewMode === "trash") return;
 
+  selection = pruneSelection(currentSelection(), visibleOrder());
+  const chosen = new Set(selection.paths);
+
   documentListEl
     .querySelectorAll<HTMLElement>(".document-item")
     .forEach((row) => {
-      row.classList.toggle(
-        "selected",
-        !!selectedItem &&
-          row.dataset.relativePath === selectedItem.relative_path,
-      );
+      row.classList.toggle("selected", chosen.has(row.dataset.relativePath ?? ""));
     });
 }
 
 function selectItem(item: FileSystemItem) {
   selectedItem = item;
+  selection = singleSelection(item.relative_path);
   openTagPickerFor = null;
   syncSelectionHighlight();
   syncAskToSelection();
   void showItemInfo(item);
+}
+
+/** ⌘-click toggles, ⇧-click selects a range; a plain click selects one. */
+function clickItem(item: FileSystemItem, event: MouseEvent) {
+  const toggle = event.metaKey;
+  const range = event.shiftKey;
+  if (!toggle && !range) {
+    selectItem(item);
+    return;
+  }
+  selection = clickSelection(currentSelection(), visibleOrder(), item.relative_path, { toggle, range });
+  applySelection();
+}
+
+/** Show `selection`: the primary item drives the Inspector and Ask. */
+function applySelection() {
+  selectedItem = selection.primary ? shownItem(selection.primary) : null;
+  if (!selectedItem) selection = EMPTY_SELECTION;
+  openTagPickerFor = null;
+  syncSelectionHighlight();
+  syncAskToSelection();
+  if (selection.paths.length > 1) renderSelectionInspector();
+  else if (selectedItem) void showItemInfo(selectedItem);
+  else renderEmptyInspector();
+}
+
+function selectAllShown() {
+  if (viewMode === "trash") return;
+  selection = selectAll(visibleOrder());
+  applySelection();
+}
+
+/** Bulk tags apply to ARXSHIP Drive items only. */
+function selectionIsDrive(): boolean {
+  return selectedPaths().every((path) => {
+    const item = shownItem(path);
+    return item !== null && resultLocation(item) === "drive";
+  });
+}
+
+function addBulkTagButtons(container: Element, paths: string[], asMenu: boolean) {
+  for (const tag of TAG_DEFINITIONS) {
+    const all = bulkTagState(paths, tag.id, (path) => driveTags.get(path) ?? []) === "all";
+    const label = `${all ? "Remove" : "Add"} Tag “${tag.name}”`;
+    const run = () => void changeTagForMany(paths, tag.id, !all);
+    if (asMenu) {
+      addMenuItem(container, label, run);
+    } else {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary-button bulk-tag-button";
+      button.textContent = label;
+      button.addEventListener("click", run);
+      container.appendChild(button);
+    }
+  }
+}
+
+function showSelectionMenu(x: number, y: number) {
+  const menu = document.querySelector("#context-menu");
+  if (!menu) return;
+  const paths = selectedPaths();
+  menu.innerHTML = "";
+  const summary = document.createElement("div");
+  summary.className = "context-menu-summary";
+  summary.textContent = selectionSummary(paths.length);
+  menu.appendChild(summary);
+  if (selectionIsDrive()) {
+    addMenuSeparator(menu);
+    addBulkTagButtons(menu, paths, true);
+  }
+  placeContextMenu(menu as HTMLElement, x, y);
+}
+
+function renderSelectionInspector() {
+  const inspector = document.querySelector("#inspector-content");
+  if (!inspector) return;
+  inspectorToken += 1;
+  const paths = selectedPaths();
+  inspector.innerHTML = `
+    <div class="inspector-empty">
+      <h3></h3>
+      <p>Tags apply to every selected item. Open, rename and other actions work on one item.</p>
+      <div class="bulk-tags"></div>
+    </div>
+  `;
+  const heading = inspector.querySelector("h3");
+  if (heading) heading.textContent = selectionSummary(paths.length);
+  const tags = inspector.querySelector(".bulk-tags");
+  if (tags && selectionIsDrive()) addBulkTagButtons(tags, paths, false);
+}
+
+async function changeTagForMany(paths: string[], id: TagId, enabled: boolean) {
+  if (paths.length > MAX_BULK_TAG_ITEMS) {
+    if (statusEl) statusEl.textContent = `Tag error: Tag at most ${MAX_BULK_TAG_ITEMS} items at a time`;
+    return;
+  }
+  try {
+    const result = await invoke<Record<string, string[]>>("set_items_tag", {
+      location: "drive",
+      relativePaths: paths,
+      tag: id,
+      enabled,
+    });
+    for (const [path, tags] of Object.entries(result)) {
+      const sorted = sortTags(tags);
+      if (sorted.length === 0) driveTags.delete(path);
+      else driveTags.set(path, sorted);
+    }
+  } catch (error) {
+    console.error("[ARXSHIP] Tags not changed:", error);
+    if (statusEl) statusEl.textContent = `Tag error: ${errorText(error)}`;
+    return;
+  }
+
+  paintGridTags();
+  if (groupBy === "tags") rerenderListing();
+  if (currentSelection().paths.length > 1) renderSelectionInspector();
+  if (statusEl) statusEl.textContent = bulkTagMessage(tagDefinition(id)?.name ?? id, paths.length, enabled);
+
+  const filter = searchResults !== null ? parseTagQuery(searchInput?.value ?? "") : null;
+  if (filter) await runSearch(searchInput?.value.trim() ?? "");
 }
 
 function formatDateTime(unixSeconds: number | null): string {
@@ -4582,7 +4879,9 @@ async function refreshDriveTags() {
   if (!canReadPrivate(auth)) return;
   try {
     const map = await privateInvoke<Record<string, string[]>>("drive_tag_map");
+    const before = JSON.stringify([...driveTags]);
     driveTags = new Map(Object.entries(map).map(([path, tags]) => [path, sortTags(tags)]));
+    if (groupBy === "tags" && JSON.stringify([...driveTags]) !== before) rerenderListing();
   } catch (error) {
     console.error("[ARXSHIP] Tags unavailable:", error);
     driveTags = new Map();
@@ -5163,11 +5462,29 @@ function setupEvents() {
 
     if (
       keyboardEvent.metaKey &&
+      !keyboardEvent.shiftKey &&
+      keyboardEvent.key.toLowerCase() === "a" &&
+      !isTyping &&
+      !document.querySelector(".modal")
+    ) {
+      keyboardEvent.preventDefault();
+
+      selectAllShown();
+    }
+
+    if (
+      keyboardEvent.metaKey &&
       keyboardEvent.key === "Backspace" &&
       selectedItem &&
       !isTyping
     ) {
       keyboardEvent.preventDefault();
+
+      // Moving many items at once is not offered: never move only one of them.
+      if (currentSelection().paths.length > 1) {
+        if (statusEl) statusEl.textContent = "Select one item to move it to Trash.";
+        return;
+      }
 
       void deleteSelectedItem();
     }
@@ -5243,6 +5560,12 @@ function clearPrivateState(): void {
   searchResults = empty.searchResults;
   driveTags = empty.driveTags;
   openTagPickerFor = empty.openTagPickerFor;
+  // Selections and folder view settings belong to the session that read them.
+  selection = EMPTY_SELECTION;
+  groupBy = "none";
+  groupByView = "";
+  groupByRequest += 1;
+  collapsedGroups.clear();
   versionStatusView = empty.versionStatusView;
   pendingAgentAction = empty.pendingAgentAction;
   extractionViews = empty.extractionViews;
@@ -6181,6 +6504,9 @@ async function cleanUpSearchIndex(context: "settings" | "after-restore"): Promis
 
 function setupSettings(): void {
   document.querySelector("#more-settings")?.addEventListener("click", () => void openSettingsPanel());
+  document.querySelector<HTMLSelectElement>("#group-by")?.addEventListener("change", (event) => {
+    void changeGroupBy((event.target as HTMLSelectElement).value);
+  });
   document.querySelector("#close-settings-panel")?.addEventListener("click", closeSettingsPanel);
   document.querySelector("#settings-panel")?.addEventListener("click", (event) => {
     if (event.target === event.currentTarget) closeSettingsPanel();

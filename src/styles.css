@@ -322,6 +322,53 @@ input {
   outline: none;
 }
 
+.group-by {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text-secondary);
+  font-size: 11px;
+  height: 26px;
+  max-width: 120px;
+  padding: 0 4px;
+  outline: none;
+}
+
+/* A group header spans the whole grid row. */
+.group-header {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 2px;
+  border: none;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: default;
+}
+
+.group-header:first-child {
+  margin-top: 0;
+}
+
+.context-menu-summary {
+  padding: 6px 12px 4px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.bulk-tags {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 12px;
+}
+
 #search-input::-webkit-search-cancel-button {
   -webkit-appearance: none;
 }
@@ -504,6 +551,13 @@ input {
   transition:
     background 0.12s ease,
     border-color 0.12s ease;
+}
+
+/* Large folders: rows outside the visible area are not laid out or painted
+   until they scroll near (a CSS form of list virtualization). */
+.document-grid > .document-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 132px;
 }
 
 .document-item:hover {

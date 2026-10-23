@@ -23,6 +23,10 @@ pub const TAG_DEFINITIONS: &[(&str, &str)] = &[
 
 pub const TAGS_ONLY_DRIVE: &str = "Tags belong to ARXSHIP Drive files and folders.";
 const MAX_TAG_METADATA_SOURCES: usize = 50;
+/// Most items one bulk tag change touches.
+pub const MAX_BULK_TAG_ITEMS: usize = 1000;
+/// "Group By" values a folder view can keep. "none" clears the setting.
+const GROUP_BY_VALUES: &[&str] = &["kind", "date", "tags", "folder"];
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct TagStore {
@@ -32,6 +36,14 @@ pub(super) struct TagStore {
     /// Trash name -> (path inside the trashed item, "" for itself) -> tag ids.
     #[serde(default)]
     trashed: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    /// Folder view "Group By", keyed "drive:<path>", "<place>:<path>",
+    /// "recents:" or "search:". Drive keys follow renames and moves.
+    #[serde(default)]
+    views: BTreeMap<String, String>,
+}
+
+fn drive_view_key(logical: &str) -> String {
+    format!("drive:{logical}")
 }
 
 fn tag_order(id: &str) -> Option<usize> {
@@ -172,6 +184,118 @@ impl LocalStorageBackend {
         Ok(tags)
     }
 
+    /// Add or remove one tag on many Drive items at once. Every path is
+    /// checked before anything is written; one bad path refuses them all.
+    /// Returns each item's tags after the change.
+    pub(super) fn set_items_tag_inner(
+        &self,
+        location: &str,
+        relative_paths: &[String],
+        tag: &str,
+        enabled: bool,
+    ) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
+        if tag_order(tag).is_none() {
+            return Err(StorageError::invalid_path("Tag is not available"));
+        }
+        if relative_paths.is_empty() {
+            return Err(StorageError::invalid_path("Choose a file or folder to tag"));
+        }
+        if relative_paths.len() > MAX_BULK_TAG_ITEMS {
+            return Err(StorageError::invalid_path(format!(
+                "Tag at most {MAX_BULK_TAG_ITEMS} items at a time"
+            )));
+        }
+
+        let _primary = self.enter_primary()?;
+        let mut targets = Vec::new();
+        for path in relative_paths {
+            let logical = self.tag_target(location, path)?;
+            if !targets.contains(&logical) {
+                targets.push(logical);
+            }
+        }
+
+        let mut store = self.read_tag_store()?;
+        let mut result = BTreeMap::new();
+        for logical in targets {
+            let mut tags = store.items.get(&logical).cloned().unwrap_or_default();
+            if enabled {
+                tags.push(tag.to_string());
+            } else {
+                tags.retain(|existing| existing != tag);
+            }
+            let tags = clean_tags(&tags);
+            if tags.is_empty() {
+                store.items.remove(&logical);
+            } else {
+                store.items.insert(logical.clone(), tags.clone());
+            }
+            result.insert(logical, tags);
+        }
+
+        self.write_tag_store(&store)?;
+        Ok(result)
+    }
+
+    /// The store key of a folder view: an existing folder in a known place,
+    /// or the Recents and search-results views.
+    fn view_key(&self, location: &str, relative_path: &str) -> Result<String, StorageError> {
+        if location == "search" {
+            if !relative_path.is_empty() {
+                return Err(StorageError::invalid_path("Search results have no folder"));
+            }
+            return Ok("search:".to_string());
+        }
+
+        match Self::parse_location(location)? {
+            FsLocation::Trash => Err(StorageError::unsupported("Trash is not grouped")),
+            FsLocation::Recents => Ok("recents:".to_string()),
+            parsed => {
+                let logical = self.normalize_logical(relative_path)?;
+                if !logical.is_empty() {
+                    let entry = self.confined_entry(location, &logical)?;
+                    if !entry.canonical.is_dir() {
+                        return Err(StorageError::not_a_directory("Group By is set on folders"));
+                    }
+                    if parsed == FsLocation::Drive {
+                        return Ok(drive_view_key(&entry.logical));
+                    }
+                    return Ok(format!("{location}:{}", entry.logical));
+                }
+                Ok(format!("{location}:"))
+            }
+        }
+    }
+
+    /// The folder's "Group By", or "" when none is set.
+    pub(super) fn view_group_by_inner(&self, location: &str, relative_path: &str) -> Result<String, StorageError> {
+        let key = self.view_key(location, relative_path)?;
+        Ok(self.read_tag_store()?.views.get(&key).cloned().unwrap_or_default())
+    }
+
+    pub(super) fn set_view_group_by_inner(
+        &self,
+        location: &str,
+        relative_path: &str,
+        group_by: &str,
+    ) -> Result<(), StorageError> {
+        if group_by != "none" && !GROUP_BY_VALUES.contains(&group_by) {
+            return Err(StorageError::invalid_path("Group By value is not available"));
+        }
+
+        let _primary = self.enter_primary()?;
+        let key = self.view_key(location, relative_path)?;
+        let mut store = self.read_tag_store()?;
+        if group_by == "none" {
+            if store.views.remove(&key).is_none() {
+                return Ok(());
+            }
+        } else {
+            store.views.insert(key, group_by.to_string());
+        }
+        self.write_tag_store(&store)
+    }
+
     /// Tags of Drive items that exist now. Parked and stale entries are not active.
     pub(super) fn drive_tag_map_inner(&self) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
         let store = self.read_tag_store()?;
@@ -217,8 +341,14 @@ impl LocalStorageBackend {
             .filter(|path| under(path, from).is_some())
             .cloned()
             .collect();
+        let moving_views: Vec<String> = store
+            .views
+            .keys()
+            .filter(|key| key.strip_prefix("drive:").is_some_and(|path| under(path, from).is_some()))
+            .cloned()
+            .collect();
 
-        if moving.is_empty() {
+        if moving.is_empty() && moving_views.is_empty() {
             return Ok(());
         }
 
@@ -226,6 +356,13 @@ impl LocalStorageBackend {
             if let Some(tags) = store.items.remove(&path) {
                 let rest = under(&path, from).unwrap_or_default();
                 store.items.insert(join(to, &rest), tags);
+            }
+        }
+
+        for key in moving_views {
+            if let Some(view) = store.views.remove(&key) {
+                let rest = under(&key["drive:".len()..], from).unwrap_or_default();
+                store.views.insert(drive_view_key(&join(to, &rest)), view);
             }
         }
 
@@ -241,7 +378,16 @@ impl LocalStorageBackend {
             .filter_map(|(path, tags)| under(path, logical).map(|rest| (rest, tags.clone())))
             .collect();
 
+        // Views are not parked: a restored folder starts ungrouped.
+        let views_before = store.views.len();
+        store
+            .views
+            .retain(|key, _| !key.strip_prefix("drive:").is_some_and(|path| under(path, logical).is_some()));
+
         if parked.is_empty() {
+            if store.views.len() != views_before {
+                return self.write_tag_store(&store);
+            }
             return Ok(());
         }
 

@@ -53,6 +53,7 @@ export const PRIVATE_READ_COMMANDS = [
   "collect_rag_sources",
   "unextracted_documents",
   "open_item",
+  "view_group_by",
 ] as const;
 
 /** Reads that already need a session in Rust; their results are tied to an

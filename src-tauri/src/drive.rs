@@ -281,6 +281,24 @@ impl DriveService {
         self.backend.set_item_tag(location, relative_path, tag, enabled)
     }
 
+    pub fn set_items_tag(
+        &self,
+        location: &str,
+        relative_paths: &[String],
+        tag: &str,
+        enabled: bool,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {
+        self.backend.set_items_tag(location, relative_paths, tag, enabled)
+    }
+
+    pub fn view_group_by(&self, location: &str, relative_path: &str) -> Result<String, StorageError> {
+        self.backend.view_group_by(location, relative_path)
+    }
+
+    pub fn set_view_group_by(&self, location: &str, relative_path: &str, group_by: &str) -> Result<(), StorageError> {
+        self.backend.set_view_group_by(location, relative_path, group_by)
+    }
+
     pub fn drive_tag_map(
         &self,
     ) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {

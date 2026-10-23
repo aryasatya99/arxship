@@ -999,6 +999,23 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<Vec<String>, StorageError> {
         Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
     }
+    /// Add or remove one tag on many Drive items, all or none.
+    fn set_items_tag(
+        &self,
+        _location: &str,
+        _relative_paths: &[String],
+        _tag: &str,
+        _enabled: bool,
+    ) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
+        Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
+    }
+    /// A folder view's "Group By" ("" when none), and setting it.
+    fn view_group_by(&self, _location: &str, _relative_path: &str) -> Result<String, StorageError> {
+        Ok(String::new())
+    }
+    fn set_view_group_by(&self, _location: &str, _relative_path: &str, _group_by: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Group By is local"))
+    }
     /// Tags of Drive items that exist now, by Drive path.
     fn drive_tag_map(&self) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
         Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
@@ -9575,6 +9592,24 @@ impl StorageBackend for LocalStorageBackend {
         self.set_item_tag_inner(location, relative_path, tag, enabled)
     }
 
+    fn set_items_tag(
+        &self,
+        location: &str,
+        relative_paths: &[String],
+        tag: &str,
+        enabled: bool,
+    ) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
+        self.set_items_tag_inner(location, relative_paths, tag, enabled)
+    }
+
+    fn view_group_by(&self, location: &str, relative_path: &str) -> Result<String, StorageError> {
+        self.view_group_by_inner(location, relative_path)
+    }
+
+    fn set_view_group_by(&self, location: &str, relative_path: &str, group_by: &str) -> Result<(), StorageError> {
+        self.set_view_group_by_inner(location, relative_path, group_by)
+    }
+
     fn drive_tag_map(&self) -> Result<BTreeMap<String, Vec<String>>, StorageError> {
         self.drive_tag_map_inner()
     }
@@ -12934,6 +12969,92 @@ mod tests {
         assert_eq!(tags_of(&backend, "Archive"), ["red"]);
         assert_eq!(tags_of(&backend, "Archive/project-final.txt"), ["green", "blue"]);
         assert!(backend.drive_tag_map().unwrap().keys().all(|path| !path.starts_with("Documents")));
+    }
+
+    #[test]
+    fn many_items_are_tagged_in_one_write_or_not_at_all() {
+        let (vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Projects").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(backend.documents_path().join("Projects").join(name), name).unwrap();
+        }
+        backend.set_item_tag("drive", "Projects/b.txt", "red", true).unwrap();
+        let paths = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+
+        let tagged = backend
+            .set_items_tag("drive", &paths(&["Projects/a.txt", "Projects/b.txt", "Projects", "Projects/a.txt"]), "blue", true)
+            .unwrap();
+        assert_eq!(tagged.len(), 3, "a repeated path counts once");
+        assert_eq!(tags_of(&backend, "Projects/a.txt"), ["blue"]);
+        assert_eq!(tags_of(&backend, "Projects/b.txt"), ["red", "blue"]);
+        assert_eq!(tags_of(&backend, "Projects"), ["blue"]);
+        assert_eq!(tagged["Projects/b.txt"], ["red", "blue"]);
+
+        let removed = backend
+            .set_items_tag("drive", &paths(&["Projects/a.txt", "Projects/b.txt"]), "blue", false)
+            .unwrap();
+        assert!(removed["Projects/a.txt"].is_empty());
+        assert_eq!(tags_of(&backend, "Projects/b.txt"), ["red"]);
+
+        // One bad path refuses the whole request; nothing is written.
+        let before = fs::read(vault.root.join("tags/drive.json")).unwrap();
+        for (location, list, tag) in [
+            ("drive", paths(&["Projects/c.txt", "Projects/missing.txt"]), "green"),
+            ("drive", paths(&["Projects/c.txt", "../outside"]), "green"),
+            ("drive", paths(&["Projects/c.txt", ""]), "green"),
+            ("drive", paths(&["Projects/c.txt"]), "magenta"),
+            ("drive", Vec::new(), "green"),
+            ("documents", paths(&["c.txt"]), "green"),
+        ] {
+            assert!(backend.set_items_tag(location, &list, tag, true).is_err(), "{location} {list:?} {tag}");
+        }
+        let too_many = (0..1001).map(|index| format!("Projects/{index}.txt")).collect::<Vec<_>>();
+        assert_code(backend.set_items_tag("drive", &too_many, "green", true), "invalid_path");
+        assert_eq!(fs::read(vault.root.join("tags/drive.json")).unwrap(), before);
+        assert!(tags_of(&backend, "Projects/c.txt").is_empty());
+    }
+
+    #[test]
+    fn group_by_is_kept_per_folder_and_follows_the_folder() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "School").unwrap();
+        backend.create_folder("drive", "School", "Math").unwrap();
+        fs::write(backend.documents_path().join("notes.txt"), b"n").unwrap();
+
+        assert_eq!(backend.view_group_by("drive", "School").unwrap(), "");
+        backend.set_view_group_by("drive", "School", "kind").unwrap();
+        backend.set_view_group_by("drive", "School/Math", "date").unwrap();
+        backend.set_view_group_by("drive", "", "tags").unwrap();
+        backend.set_view_group_by("recents", "", "date").unwrap();
+        backend.set_view_group_by("search", "", "folder").unwrap();
+        assert_eq!(backend.view_group_by("drive", "School").unwrap(), "kind");
+        assert_eq!(backend.view_group_by("drive", "").unwrap(), "tags");
+        assert_eq!(backend.view_group_by("recents", "").unwrap(), "date");
+        assert_eq!(backend.view_group_by("search", "").unwrap(), "folder");
+
+        // The setting follows a rename and a move, with the folders inside.
+        backend.rename("drive", "School", "Campus").unwrap();
+        assert_eq!(backend.view_group_by("drive", "Campus").unwrap(), "kind");
+        assert_eq!(backend.view_group_by("drive", "Campus/Math").unwrap(), "date");
+        assert_code(backend.view_group_by("drive", "School"), "not_found");
+        // A new folder at the old name starts ungrouped.
+        backend.create_folder("drive", "", "School").unwrap();
+        assert_eq!(backend.view_group_by("drive", "School").unwrap(), "");
+
+        // "none" clears it; Trash forgets it.
+        backend.set_view_group_by("drive", "Campus/Math", "none").unwrap();
+        assert_eq!(backend.view_group_by("drive", "Campus/Math").unwrap(), "");
+        backend.delete_to_trash("drive", "Campus").unwrap();
+        backend.create_folder("drive", "", "Campus").unwrap();
+        assert_eq!(backend.view_group_by("drive", "Campus").unwrap(), "");
+
+        // Only known values, existing folders, and known places.
+        assert_code(backend.set_view_group_by("drive", "", "size"), "invalid_path");
+        assert_code(backend.set_view_group_by("drive", "notes.txt", "kind"), "not_a_directory");
+        assert_code(backend.set_view_group_by("drive", "Nope", "kind"), "not_found");
+        assert_code(backend.set_view_group_by("drive", "../x", "kind"), "path_traversal");
+        assert_code(backend.set_view_group_by("trash", "", "kind"), "unsupported");
+        assert_code(backend.set_view_group_by("search", "School", "kind"), "invalid_path");
     }
 
     #[test]

@@ -549,6 +549,39 @@ pub(crate) mod finder {
         )
     }
 
+    /// One line for the whole change: the tag and how many items, never
+    /// their paths (a selection can be long).
+    pub fn set_items_tag(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        paths: &[String],
+        tag: &str,
+        enabled: bool,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {
+        audited(
+            drive, token, if enabled { "tag_add_many" } else { "tag_remove_many" }, location,
+            vec![("tag", quoted(tag)), ("count", paths.len().to_string())],
+            || drive.set_items_tag(location, paths, tag, enabled),
+            |tagged| vec![("items", tagged.len().to_string())],
+        )
+    }
+
+    pub fn view_group_by(drive: &DriveService, token: &str, location: &str, path: &str) -> Result<String, StorageError> {
+        private_read(drive, token, || drive.view_group_by(location, path))
+    }
+
+    /// A display setting: kept in the vault so it follows the folder, and
+    /// audited like any other vault write.
+    pub fn set_view_group_by(drive: &DriveService, token: &str, location: &str, path: &str, group_by: &str) -> Result<(), StorageError> {
+        audited(
+            drive, token, "view_group_by", location,
+            vec![("path", quoted(path)), ("group_by", quoted(group_by))],
+            || drive.set_view_group_by(location, path, group_by),
+            |_| Vec::new(),
+        )
+    }
+
     /// One restore operation. "Save Current & Restore" also saves the file as
     /// it was first; that capture is named in the same line (`captured`),
     /// apart from the requested and resulting versions.
@@ -904,6 +937,30 @@ pub fn set_item_tag(
 ) -> Result<Vec<String>, StorageError> {
     authorized(|token| {
         finder::set_item_tag(&DriveService::local()?, token, &location, &relative_path, &tag, enabled)
+    })
+}
+
+#[tauri::command]
+pub fn set_items_tag(
+    location: String,
+    relative_paths: Vec<String>,
+    tag: String,
+    enabled: bool,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, StorageError> {
+    authorized(|token| {
+        finder::set_items_tag(&DriveService::local()?, token, &location, &relative_paths, &tag, enabled)
+    })
+}
+
+#[tauri::command]
+pub fn view_group_by(location: String, relative_path: String) -> Result<String, StorageError> {
+    authorized(|token| finder::view_group_by(&DriveService::local()?, token, &location, &relative_path))
+}
+
+#[tauri::command]
+pub fn set_view_group_by(location: String, relative_path: String, group_by: String) -> Result<(), StorageError> {
+    authorized(|token| {
+        finder::set_view_group_by(&DriveService::local()?, token, &location, &relative_path, &group_by)
     })
 }
 
@@ -3007,6 +3064,15 @@ mod audit_tests {
         let doomed = finder::delete_to_trash(&drive, &session, "drive", "Folder/b 2.txt").unwrap();
         finder::delete_from_trash(&drive, &session, &doomed).unwrap();
         expect(last(&base), "trash_delete", "success", &[("trash", &doomed)]);
+        // Many items: one line with the tag and a count, no paths.
+        fs::write(documents.join("Folder/c.txt"), b"c").unwrap();
+        let many = vec!["Folder/c.txt".to_string(), "Folder".to_string()];
+        finder::set_items_tag(&drive, &session, "drive", &many, "green", true).unwrap();
+        let line = last(&base);
+        expect(line.clone(), "tag_add_many", "success", &[("tag", "green"), ("count", "2"), ("items", "2")]);
+        assert!(!line.values().any(|value| value.contains("c.txt")), "no paths: {line:?}");
+        finder::set_view_group_by(&drive, &session, "drive", "Folder", "kind").unwrap();
+        expect(last(&base), "view_group_by", "success", &[("path", "Folder"), ("group_by", "kind")]);
         // Version retention: counts only.
         finder::version_storage(&drive, &session).unwrap();
         expect(last(&base), "version_retention", "success", &[("pruned", "0"), ("removed_blobs", "0")]);
