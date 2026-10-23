@@ -283,14 +283,23 @@ export function versionsAfterRestore(
   return [...previous, created];
 }
 
-/** Space used by Version History after retention (`version_storage`). */
-export interface VersionStorage {
+/** Version History space and a read-only clean-up preview (`version_retention`). */
+export interface VersionRetention {
   files: number;
   versions: number;
   bytes: number;
+  removable_versions: number;
+  removable_blobs: number;
+  removable_bytes: number;
+  /** Why a clean-up cannot run now; "" when it can. */
+  blocked: string;
+  auto_cleanup: boolean;
+  auto_since_unix: number;
   max_versions: number;
   max_age_days: number;
 }
+
+type VersionStorage = Pick<VersionRetention, "files" | "versions" | "bytes">;
 
 function sizeText(bytes: number): string {
   if (bytes < 1000) return `${bytes} bytes`;
@@ -311,11 +320,65 @@ export function versionStorageText(usage: VersionStorage): string {
   return `Versions use ${sizeText(usage.bytes)}: ${versions} of ${files}.`;
 }
 
-export function versionRetentionText(usage: Pick<VersionStorage, "max_versions" | "max_age_days">): string {
+type Rule = Pick<VersionRetention, "max_versions" | "max_age_days">;
+
+function ruleText(rule: Rule): string {
+  return `${rule.max_versions} versions / ${rule.max_age_days} days rule`;
+}
+
+function versionsText(count: number): string {
+  return count === 1 ? "1 old version" : `${count} old versions`;
+}
+
+export function versionRetentionText(rule: Rule): string {
   return (
-    `Each file keeps up to ${usage.max_versions} versions, none older than ${usage.max_age_days} days. ` +
+    `Clean Up keeps up to ${rule.max_versions} versions per file, none older than ${rule.max_age_days} days. ` +
     "The newest version and restored or merged versions are always kept."
   );
+}
+
+/** What Clean Up would remove. Reading it removes nothing. */
+export function retentionPreviewText(retention: VersionRetention): string {
+  if (retention.blocked) return retention.blocked;
+  if (retention.removable_versions === 0 && retention.removable_bytes === 0) {
+    return `No versions would be removed by the ${ruleText(retention)}.`;
+  }
+  if (retention.removable_versions === 0) {
+    return `${sizeText(retention.removable_bytes)} of stored content that no version uses would be removed.`;
+  }
+  return (
+    `${versionsText(retention.removable_versions)} (${sizeText(retention.removable_bytes)}) would be removed by the ${ruleText(retention)}. ` +
+    "Nothing is removed until you choose Clean Up."
+  );
+}
+
+export function canCleanUp(retention: VersionRetention): boolean {
+  return !retention.blocked && (retention.removable_versions > 0 || retention.removable_bytes > 0);
+}
+
+export function cleanupConfirmText(retention: VersionRetention): string {
+  const what =
+    retention.removable_versions > 0
+      ? `${versionsText(retention.removable_versions)} (${sizeText(retention.removable_bytes)})`
+      : `${sizeText(retention.removable_bytes)} of unused stored content`;
+  return (
+    `Permanently remove ${what}? This cannot be undone. ` +
+    "Back up the vault first (Settings → Back Up…) if you might need them."
+  );
+}
+
+export function cleanupDoneText(removedVersions: number, removedBytes: number): string {
+  return `Removed ${versionsText(removedVersions)} (${sizeText(removedBytes)}).`;
+}
+
+export function autoCleanupText(retention: VersionRetention): string {
+  if (!retention.auto_cleanup) return "Off: versions are never removed automatically.";
+  const since = new Date(retention.auto_since_unix * 1000).toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+  return `On: versions made since ${since} are cleaned up automatically by the ${ruleText(retention)}. Older versions are removed only by Clean Up.`;
 }
 
 export function formatVersionSize(bytes: number): string {

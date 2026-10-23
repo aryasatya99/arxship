@@ -16,15 +16,40 @@ const calls = (page: Page, cmd: string) =>
 const item = (page: Page, name: string) =>
   page.locator("#document-list .document-item", { has: page.locator(".document-name", { hasText: new RegExp(`^${name}$`) }) });
 
-test("Settings shows how much space versions use and what is kept", async ({ page }) => {
+test("Settings only previews a clean-up; removing needs the button and a confirmation", async ({ page }) => {
   await start(page);
   await page.click("#more-button");
   await page.click("#more-settings");
   await expect(page.locator("#version-storage")).toHaveText("Versions use 2.4 MB: 7 versions of 3 files.");
-  await expect(page.locator("#version-retention")).toHaveText(
-    "Each file keeps up to 50 versions, none older than 30 days. The newest version and restored or merged versions are always kept.",
+  await expect(page.locator("#version-preview")).toHaveText(
+    "2 old versions (600 KB) would be removed by the 50 versions / 30 days rule. Nothing is removed until you choose Clean Up.",
   );
-  expect(await calls(page, "version_storage")).toHaveLength(1);
+  await expect(page.locator("#version-auto-text")).toHaveText("Off: versions are never removed automatically.");
+  await expect(page.locator("#version-auto-cleanup")).not.toBeChecked();
+  // Opening Settings removed nothing.
+  expect(await calls(page, "clean_up_versions")).toHaveLength(0);
+  expect(await calls(page, "set_version_auto_cleanup")).toHaveLength(0);
+
+  // Cancel: nothing removed.
+  await page.click("#version-cleanup");
+  const dialog = page.locator(".modal");
+  await expect(dialog).toContainText("Permanently remove 2 old versions (600 KB)?");
+  await expect(dialog).toContainText("cannot be undone");
+  await expect(dialog).toContainText("Back Up");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await calls(page, "clean_up_versions")).toHaveLength(0);
+
+  // Confirm: exactly what the preview showed.
+  await page.click("#version-cleanup");
+  await page.locator(".modal").getByRole("button", { name: "Remove Versions" }).click();
+  await expect(page.locator("#version-preview")).toHaveText("No versions would be removed by the 50 versions / 30 days rule.");
+  expect(await calls(page, "clean_up_versions")).toEqual([{ expectedVersions: 2, expectedBytes: 600_000 }]);
+  await expect(page.locator("#version-cleanup")).toBeDisabled();
+
+  // Automatic clean-up is a separate, explicit choice.
+  await page.check("#version-auto-cleanup");
+  expect(await calls(page, "set_version_auto_cleanup")).toEqual([{ enabled: true }]);
+  await expect(page.locator("#version-auto-text")).toContainText("Older versions are removed only by Clean Up.");
 });
 
 test("a file that could not be saved as a version first is not opened", async ({ page }) => {

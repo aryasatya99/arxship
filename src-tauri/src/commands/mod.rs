@@ -319,18 +319,36 @@ pub(crate) mod finder {
         )
     }
 
-    /// Version retention for the whole vault, then the space it uses.
-    /// The line holds counts only.
-    pub fn version_storage(drive: &DriveService, token: &str) -> Result<crate::storage::VersionStorage, StorageError> {
+    /// Read-only: the space versions use and what a clean-up would remove.
+    pub fn version_retention(drive: &DriveService, token: &str) -> Result<crate::storage::VersionRetention, StorageError> {
+        private_read(drive, token, || drive.version_retention())
+    }
+
+    /// The explicit clean-up. The line holds counts only.
+    pub fn clean_up_versions(
+        drive: &DriveService,
+        token: &str,
+        expected_versions: usize,
+        expected_bytes: u64,
+    ) -> Result<crate::storage::VersionCleanup, StorageError> {
         audited(
-            drive, token, "version_retention", "drive",
-            Vec::new(),
-            || drive.version_storage(),
-            |usage| vec![
-                ("pruned", usage.pruned_versions.to_string()),
-                ("removed_blobs", usage.removed_blobs.to_string()),
-                ("versions", usage.versions.to_string()),
+            drive, token, "version_cleanup", "drive",
+            vec![("expected_versions", expected_versions.to_string()), ("expected_bytes", expected_bytes.to_string())],
+            || drive.clean_up_versions(expected_versions, expected_bytes),
+            |done| vec![
+                ("removed_versions", done.removed_versions.to_string()),
+                ("removed_blobs", done.removed_blobs.to_string()),
+                ("removed_bytes", done.removed_bytes.to_string()),
             ],
+        )
+    }
+
+    pub fn set_version_auto_cleanup(drive: &DriveService, token: &str, enabled: bool) -> Result<(), StorageError> {
+        audited(
+            drive, token, "version_auto_cleanup", "drive",
+            vec![("enabled", enabled.to_string())],
+            || drive.set_version_auto_cleanup(enabled),
+            |_| Vec::new(),
         )
     }
 
@@ -980,8 +998,18 @@ pub fn tagged_drive_items(tag: String) -> Result<Vec<FileSystemItem>, StorageErr
 }
 
 #[tauri::command]
-pub fn version_storage() -> Result<crate::storage::VersionStorage, StorageError> {
-    authorized(|token| finder::version_storage(&DriveService::local()?, token))
+pub fn version_retention() -> Result<crate::storage::VersionRetention, StorageError> {
+    authorized(|token| finder::version_retention(&DriveService::local()?, token))
+}
+
+#[tauri::command]
+pub fn clean_up_versions(expected_versions: usize, expected_bytes: u64) -> Result<crate::storage::VersionCleanup, StorageError> {
+    authorized(|token| finder::clean_up_versions(&DriveService::local()?, token, expected_versions, expected_bytes))
+}
+
+#[tauri::command]
+pub fn set_version_auto_cleanup(enabled: bool) -> Result<(), StorageError> {
+    authorized(|token| finder::set_version_auto_cleanup(&DriveService::local()?, token, enabled))
 }
 
 #[tauri::command]
@@ -3073,9 +3101,16 @@ mod audit_tests {
         assert!(!line.values().any(|value| value.contains("c.txt")), "no paths: {line:?}");
         finder::set_view_group_by(&drive, &session, "drive", "Folder", "kind").unwrap();
         expect(last(&base), "view_group_by", "success", &[("path", "Folder"), ("group_by", "kind")]);
-        // Version retention: counts only.
-        finder::version_storage(&drive, &session).unwrap();
-        expect(last(&base), "version_retention", "success", &[("pruned", "0"), ("removed_blobs", "0")]);
+        // Version retention: the preview writes no line; clean-up and the
+        // automatic setting write one each, with counts only.
+        let lines = mutations(&base).len();
+        let preview = finder::version_retention(&drive, &session).unwrap();
+        assert_eq!(mutations(&base).len(), lines, "a preview is not a mutation");
+        finder::clean_up_versions(&drive, &session, preview.removable_versions, preview.removable_bytes).unwrap();
+        expect(last(&base), "version_cleanup", "success", &[("removed_versions", &preview.removable_versions.to_string())]);
+        finder::set_version_auto_cleanup(&drive, &session, true).unwrap();
+        expect(last(&base), "version_auto_cleanup", "success", &[("enabled", "true")]);
+        assert!(finder::version_retention(&drive, "not-a-session").is_err(), "the preview needs a session");
 
         // K. a failed mutation is recorded as failed, never as success.
         assert!(finder::rename(&drive, &session, "drive", "missing.txt", "x.txt").is_err());

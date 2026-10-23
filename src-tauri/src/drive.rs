@@ -245,8 +245,20 @@ impl DriveService {
         self.backend.record_version(location, relative_path)
     }
 
-    pub fn version_storage(&self) -> Result<crate::storage::VersionStorage, StorageError> {
-        self.backend.version_storage()
+    pub fn version_retention(&self) -> Result<crate::storage::VersionRetention, StorageError> {
+        self.backend.version_retention()
+    }
+
+    pub fn clean_up_versions(
+        &self,
+        expected_versions: usize,
+        expected_bytes: u64,
+    ) -> Result<crate::storage::VersionCleanup, StorageError> {
+        self.backend.clean_up_versions(expected_versions, expected_bytes)
+    }
+
+    pub fn set_version_auto_cleanup(&self, enabled: bool) -> Result<(), StorageError> {
+        self.backend.set_version_auto_cleanup(enabled)
     }
 
     pub fn list_versions(

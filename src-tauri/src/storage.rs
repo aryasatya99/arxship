@@ -158,17 +158,53 @@ pub struct FileVersion {
     pub origin: String,
 }
 
-/// Space used by Version History, after retention ran. `bytes` counts each
-/// stored content once; APFS clones may share it with the live files.
+/// Version History space and a read-only preview of a clean-up by the
+/// retention rules. `bytes` counts each stored content once (APFS clones may
+/// share it with the live files). `blocked` says why a clean-up cannot run
+/// now ("" when it can).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct VersionStorage {
+pub struct VersionRetention {
     pub files: usize,
     pub versions: usize,
     pub bytes: u64,
-    pub pruned_versions: usize,
-    pub removed_blobs: usize,
+    pub removable_versions: usize,
+    pub removable_blobs: usize,
+    pub removable_bytes: u64,
+    pub blocked: String,
+    pub auto_cleanup: bool,
+    pub auto_since_unix: u64,
     pub max_versions: usize,
     pub max_age_days: u64,
+}
+
+/// What a clean-up removed: exactly what its preview showed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VersionCleanup {
+    pub removed_versions: usize,
+    pub removed_blobs: usize,
+    pub removed_bytes: u64,
+}
+
+/// Automatic clean-up, off unless turned on. When on, it removes only
+/// versions made at or after `since_unix`, so history that existed before
+/// is never removed without the explicit clean-up.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+struct RetentionSettings {
+    #[serde(default)]
+    auto_cleanup: bool,
+    #[serde(default)]
+    since_unix: u64,
+}
+
+pub const CLEANUP_STALE: &str = "Versions changed since the preview. Check again before cleaning up.";
+pub const CLEANUP_MERGE_PENDING: &str = "A merge is still being finished. Clean up old versions after it completes.";
+pub const CLEANUP_UNREADABLE: &str = "Some version history cannot be read, so nothing can be cleaned up safely.";
+
+/// The retention rules applied to every history, without writing anything.
+struct RetentionPlan {
+    records: Vec<VersionRecord>,
+    preview: VersionRetention,
+    blobs: Vec<PathBuf>,
 }
 
 /// The current Drive file compared with its newest recorded version.
@@ -818,8 +854,9 @@ fn now_unix() -> u64 {
 
 /// Which versions retention removes: expired ones first, then the oldest
 /// until at most VERSION_KEEP_COUNT remain. `pinned` holds content hashes a
-/// fork refers to. Returns how many were removed.
-fn prune_versions(record: &mut VersionRecord, now: u64, pinned: &HashSet<String>) -> usize {
+/// fork refers to. With `since`, versions made before it are never removed
+/// (automatic clean-up). Returns how many were removed.
+fn prune_versions(record: &mut VersionRecord, now: u64, pinned: &HashSet<String>, since: Option<u64>) -> usize {
     let last = record.versions.len().saturating_sub(1);
     let protected: Vec<bool> = record
         .versions
@@ -830,6 +867,7 @@ fn prune_versions(record: &mut VersionRecord, now: u64, pinned: &HashSet<String>
                 || version.origin == "restore"
                 || version.origin == "merge"
                 || pinned.contains(&version.sha256)
+                || since.is_some_and(|since| version.created_unix < since)
         })
         .collect();
     let mut keep: Vec<bool> = record
@@ -1098,8 +1136,15 @@ pub trait StorageBackend: Send + Sync {
     fn snapshot_opened_file(&self, _canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
         Ok(None)
     }
-    /// Apply version retention to every file and report the space used.
-    fn version_storage(&self) -> Result<VersionStorage, StorageError> {
+    /// Space used by versions and a read-only preview of a clean-up.
+    fn version_retention(&self) -> Result<VersionRetention, StorageError> {
+        Err(StorageError::unsupported("Version History is local"))
+    }
+    /// Remove what the preview showed, only if it still shows exactly that.
+    fn clean_up_versions(&self, _expected_versions: usize, _expected_bytes: u64) -> Result<VersionCleanup, StorageError> {
+        Err(StorageError::unsupported("Version History is local"))
+    }
+    fn set_version_auto_cleanup(&self, _enabled: bool) -> Result<(), StorageError> {
         Err(StorageError::unsupported("Version History is local"))
     }
     /// Snapshot the current Drive file. Unchanged bytes keep the latest version.
@@ -3485,11 +3530,15 @@ impl LocalStorageBackend {
         };
         record.versions.push(version.clone());
         let now = now_unix();
-        // Retention never blocks saving: when the fork references cannot be
-        // read, nothing is pruned this time.
-        if retention_due(record, now) {
-            if let Ok(pinned) = self.fork_pinned_hashes() {
-                prune_versions(record, now, &pinned);
+        // Only automatic clean-up prunes while saving, and only versions made
+        // after it was turned on. It never blocks saving: when its settings
+        // or the fork references cannot be read, nothing is pruned this time.
+        // Stored content stays until the explicit clean-up removes it.
+        if let Ok(settings) = self.read_retention_settings() {
+            if settings.auto_cleanup && retention_due(record, now) {
+                if let Ok(pinned) = self.fork_pinned_hashes() {
+                    prune_versions(record, now, &pinned, Some(settings.since_unix));
+                }
             }
         }
         self.write_version_record(record)?;
@@ -3690,25 +3739,56 @@ impl LocalStorageBackend {
             .map(Some)
     }
 
-    /// Prune every file's history by the retention rules and remove stored
-    /// content no version refers to. Content stays while a merge journal is
-    /// pending (its recovery may bring older history back) or while any
-    /// history cannot be read.
-    fn sweep_versions(&self) -> Result<VersionStorage, StorageError> {
+    fn retention_settings_path(&self) -> Result<PathBuf, StorageError> {
+        let versions = self.ensure_vault_child("versions")?;
+        Ok(versions.join("retention.json"))
+    }
+
+    fn read_retention_settings(&self) -> Result<RetentionSettings, StorageError> {
+        let path = self.retention_settings_path()?;
+        if fs::symlink_metadata(&path).is_err() {
+            return Ok(RetentionSettings::default());
+        }
+        let bytes = fs::read(&path).map_err(|_| StorageError::io("Failed to read version settings"))?;
+        serde_json::from_slice(&bytes).map_err(|_| StorageError::io("Version settings are unreadable"))
+    }
+
+    fn write_retention_settings(&self, settings: &RetentionSettings) -> Result<(), StorageError> {
+        let path = self.retention_settings_path()?;
+        let temporary = path.with_file_name(".retention.json.tmp");
+        let json = serde_json::to_vec_pretty(settings)
+            .map_err(|_| StorageError::io("Failed to save version settings"))?;
+        fs::write(&temporary, json).map_err(|_| StorageError::io("Failed to save version settings"))?;
+        if fs::rename(&temporary, &path).is_err() {
+            let _ = fs::remove_file(&temporary);
+            return Err(StorageError::io("Failed to save version settings"));
+        }
+        Ok(())
+    }
+
+    /// Apply the retention rules to every history in memory. Nothing is
+    /// written. Stored content no kept version refers to is listed for
+    /// removal (including content left over from earlier).
+    fn retention_plan(&self) -> Result<RetentionPlan, StorageError> {
         let (blobs, records) = self.versions_store()?;
+        let settings = self.read_retention_settings()?;
         let pinned = self.fork_pinned_hashes()?;
         let now = now_unix();
         let mut referenced = HashSet::new();
-        let mut usage = VersionStorage {
+        let mut changed = Vec::new();
+        let mut preview = VersionRetention {
             files: 0,
             versions: 0,
             bytes: 0,
-            pruned_versions: 0,
-            removed_blobs: 0,
+            removable_versions: 0,
+            removable_blobs: 0,
+            removable_bytes: 0,
+            blocked: String::new(),
+            auto_cleanup: settings.auto_cleanup,
+            auto_since_unix: if settings.auto_cleanup { settings.since_unix } else { 0 },
             max_versions: VERSION_KEEP_COUNT,
             max_age_days: VERSION_KEEP_DAYS,
         };
-        let mut complete = true;
 
         let entries = fs::read_dir(&records).map_err(|_| StorageError::io("Failed to read version history"))?;
         for entry in entries {
@@ -3725,22 +3805,24 @@ impl LocalStorageBackend {
                         == Some(name.as_str())
                 });
             let Some(mut record) = record else {
-                complete = false;
+                preview.blocked = CLEANUP_UNREADABLE.to_string();
                 continue;
             };
+            preview.files += 1;
+            preview.versions += record.versions.len();
             if retention_due(&record, now) {
-                let pruned = prune_versions(&mut record, now, &pinned);
-                if pruned > 0 {
-                    self.write_version_record(&record)?;
-                    usage.pruned_versions += pruned;
+                let removed = prune_versions(&mut record, now, &pinned, None);
+                if removed > 0 {
+                    preview.removable_versions += removed;
+                    referenced.extend(record.versions.iter().map(|version| version.sha256.clone()));
+                    changed.push(record);
+                    continue;
                 }
             }
-            usage.files += 1;
-            usage.versions += record.versions.len();
             referenced.extend(record.versions.into_iter().map(|version| version.sha256));
         }
 
-        let collect = complete && !self.merge_journal_pending();
+        let mut removable = Vec::new();
         for prefix in fs::read_dir(&blobs).map_err(|_| StorageError::io("Failed to read version history"))?.flatten() {
             if !prefix.path().is_dir() {
                 continue;
@@ -3750,15 +3832,20 @@ impl LocalStorageBackend {
                 if !Self::valid_content_id(&name) {
                     continue;
                 }
-                if referenced.contains(&name) {
-                    usage.bytes += blob.metadata().map(|metadata| metadata.len()).unwrap_or(0);
-                } else if collect && fs::remove_file(blob.path()).is_ok() {
-                    usage.removed_blobs += 1;
+                let size = blob.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+                preview.bytes += size;
+                if !referenced.contains(&name) {
+                    preview.removable_blobs += 1;
+                    preview.removable_bytes += size;
+                    removable.push(blob.path());
                 }
             }
         }
 
-        Ok(usage)
+        if preview.blocked.is_empty() && self.merge_journal_pending() {
+            preview.blocked = CLEANUP_MERGE_PENDING.to_string();
+        }
+        Ok(RetentionPlan { records: changed, preview, blobs: removable })
     }
 
     fn merge_journal_pending(&self) -> bool {
@@ -10111,9 +10198,50 @@ impl StorageBackend for LocalStorageBackend {
         self.record_version_as(location, relative_path, "")
     }
 
-    fn version_storage(&self) -> Result<VersionStorage, StorageError> {
+    fn version_retention(&self) -> Result<VersionRetention, StorageError> {
         let _primary = self.enter_primary()?;
-        self.sweep_versions()
+        Ok(self.retention_plan()?.preview)
+    }
+
+    fn clean_up_versions(&self, expected_versions: usize, expected_bytes: u64) -> Result<VersionCleanup, StorageError> {
+        let _primary = self.enter_primary()?;
+        let plan = self.retention_plan()?;
+        if !plan.preview.blocked.is_empty() {
+            return Err(StorageError::conflict(plan.preview.blocked));
+        }
+        if plan.preview.removable_versions != expected_versions || plan.preview.removable_bytes != expected_bytes {
+            return Err(StorageError::conflict(CLEANUP_STALE));
+        }
+
+        // Histories first: a failure after this leaves only unreferenced
+        // content, which the next clean-up removes.
+        for record in &plan.records {
+            self.write_version_record(record)?;
+        }
+        let mut removed = VersionCleanup {
+            removed_versions: plan.preview.removable_versions,
+            removed_blobs: 0,
+            removed_bytes: 0,
+        };
+        for blob in &plan.blobs {
+            let size = fs::metadata(blob).map(|metadata| metadata.len()).unwrap_or(0);
+            if fs::remove_file(blob).is_ok() {
+                removed.removed_blobs += 1;
+                removed.removed_bytes += size;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn set_version_auto_cleanup(&self, enabled: bool) -> Result<(), StorageError> {
+        let _primary = self.enter_primary()?;
+        let mut settings = self.read_retention_settings()?;
+        if settings.auto_cleanup == enabled {
+            return Ok(());
+        }
+        settings.auto_cleanup = enabled;
+        settings.since_unix = if enabled { now_unix() } else { 0 };
+        self.write_retention_settings(&settings)
     }
 
     fn snapshot_opened_file(&self, canonical_path: &Path) -> Result<Option<FileVersion>, StorageError> {
@@ -13014,6 +13142,10 @@ mod tests {
         assert!(tags_of(&backend, "Projects/c.txt").is_empty());
     }
 
+    fn vault_tags_bytes(backend: &LocalStorageBackend) -> Vec<u8> {
+        fs::read(backend.vault_root().unwrap().join("tags/drive.json")).unwrap_or_default()
+    }
+
     #[test]
     fn group_by_is_kept_per_folder_and_follows_the_folder() {
         let (_vault, backend) = TestVault::new();
@@ -13031,6 +13163,12 @@ mod tests {
         assert_eq!(backend.view_group_by("drive", "").unwrap(), "tags");
         assert_eq!(backend.view_group_by("recents", "").unwrap(), "date");
         assert_eq!(backend.view_group_by("search", "").unwrap(), "folder");
+        // Reading a view's setting (as opening a folder does) writes nothing.
+        let store = vault_tags_bytes(&backend);
+        for (location, path) in [("drive", "School"), ("drive", "School/Math"), ("drive", ""), ("recents", ""), ("documents", "")] {
+            let _ = backend.view_group_by(location, path);
+        }
+        assert_eq!(vault_tags_bytes(&backend), store);
 
         // The setting follows a rename and a move, with the folders inside.
         backend.rename("drive", "School", "Campus").unwrap();
@@ -13687,24 +13825,33 @@ mod tests {
         assert!(history_ids(&backend, "big.bin").is_empty());
     }
 
-    #[test]
-    fn version_retention_keeps_fifty_or_thirty_days_and_protects_some() {
+    /// Every file under versions/ with its bytes: to prove nothing changed.
+    fn version_store_snapshot(vault: &TestVault) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    out.insert(path.strip_prefix(base).unwrap().display().to_string(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(&vault.root.join("versions"), &vault.root, &mut out);
+        out
+    }
+
+    /// log.txt with versions "1".."56", a restore of v7 (v57), a fork
+    /// pinned to v8, v20 marked merged, "58" (v58); other.txt shares "9".
+    /// Everything is then a month old.
+    fn retention_fixture() -> (TestVault, LocalStorageBackend) {
         let (vault, backend) = TestVault::new();
         let live = backend.documents_path().join("log.txt");
-        for n in 1..=55 {
+        for n in 1..=56 {
             fs::write(&live, n.to_string()).unwrap();
             backend.record_version("drive", "log.txt").unwrap();
         }
-        // At most 50 per file: the oldest go first.
-        let ids = history_ids(&backend, "log.txt");
-        assert_eq!((ids.len(), ids[0].as_str(), ids[49].as_str()), (50, "v6", "v55"));
-        assert_code(backend.read_version("drive", "log.txt", "v5"), "not_found");
-        // Ids keep counting; a pruned id is never reused.
-        fs::write(&live, b"56").unwrap();
-        assert_eq!(backend.record_version("drive", "log.txt").unwrap().id, "v56");
-        assert_eq!(history_ids(&backend, "log.txt")[0], "v7");
-
-        // A restored version, a merged one, and one a fork is pinned to stay.
         let status = backend.version_status("drive", "log.txt").unwrap();
         let restored = backend
             .restore_version("drive", "log.txt", "v7", &status.current_sha256, false)
@@ -13713,28 +13860,86 @@ mod tests {
         backend.create_fork(LOCAL_PRINCIPAL_ID, "drive", "log.txt", "v8").unwrap();
         fs::write(&live, b"58").unwrap();
         backend.record_version("drive", "log.txt").unwrap();
-        // Another file shares the bytes of v9.
         fs::write(backend.documents_path().join("other.txt"), b"9").unwrap();
         backend.record_version("drive", "other.txt").unwrap();
-
-        // A month later only the protected versions and each newest remain.
         age_versions(&vault, "drive__log.txt.json", 31, Some("v20"));
         age_versions(&vault, "drive__other.txt.json", 31, None);
-        let usage = backend.version_storage().unwrap();
+        (vault, backend)
+    }
+
+    #[test]
+    fn versions_are_never_pruned_automatically_by_default() {
+        let (vault, backend) = retention_fixture();
+        // Saving never prunes while automatic clean-up is off: all 58 stay.
+        assert_eq!(history_ids(&backend, "log.txt").len(), 58);
+        assert!(!backend.version_retention().unwrap().auto_cleanup);
+
+        // Reading the preview (as opening Settings does) changes nothing.
+        let before = version_store_snapshot(&vault);
+        for _ in 0..3 {
+            backend.version_retention().unwrap();
+        }
+        assert_eq!(version_store_snapshot(&vault), before, "a preview writes nothing");
+
+        // A new version only adds: every stored content stays.
+        fs::write(backend.documents_path().join("log.txt"), b"59").unwrap();
+        backend.snapshot_before_open("drive", "log.txt").unwrap();
+        let after = version_store_snapshot(&vault);
+        assert!(
+            before.keys().filter(|path| path.contains("/blobs/")).all(|path| after.get(path) == before.get(path)),
+            "no stored content removed or changed"
+        );
+        assert_eq!(history_ids(&backend, "log.txt").len(), 59);
+    }
+
+    #[test]
+    fn the_preview_is_exact_and_clean_up_removes_only_that() {
+        let (vault, backend) = retention_fixture();
+        let preview = backend.version_retention().unwrap();
+        // 58 versions of log.txt; v8 (fork), v20 (merge), v57 (restore) and
+        // v58 (newest) stay. Contents "1".."56" and "58" are 57 blobs; five
+        // stay ("7", "8", "9" shared with other.txt, "20", "58").
+        assert_eq!((preview.files, preview.versions), (2, 59));
+        assert_eq!((preview.removable_versions, preview.removable_blobs), (54, 52));
+        assert_eq!(preview.removable_bytes, 9 + 47 * 2 + 2 - (3 + 2 + 2));
+        assert_eq!(preview.blocked, "");
+
+        // A stale preview removes nothing.
+        let before = version_store_snapshot(&vault);
+        assert_code(backend.clean_up_versions(53, preview.removable_bytes), "conflict");
+        assert_code(backend.clean_up_versions(54, 1), "conflict");
+        assert_eq!(version_store_snapshot(&vault), before);
+
+        let done = backend.clean_up_versions(54, preview.removable_bytes).unwrap();
+        assert_eq!((done.removed_versions, done.removed_blobs, done.removed_bytes), (54, 52, preview.removable_bytes));
         assert_eq!(history_ids(&backend, "log.txt"), ["v8", "v20", "v57", "v58"]);
         assert_eq!(history_ids(&backend, "other.txt"), ["v1"]);
         assert_eq!(backend.read_version("drive", "other.txt", "v1").unwrap(), b"9");
         assert_eq!(backend.read_version("drive", "log.txt", "v57").unwrap(), b"7");
-        // Unreferenced bytes are removed; shared ones stay.
         assert_eq!(version_blob_count(&vault), 5);
-        assert_eq!((usage.files, usage.versions, usage.bytes), (2, 5, 1 + 2 + 1 + 2 + 1));
-        assert_eq!((usage.pruned_versions, usage.removed_blobs), (46, 57 - 5));
-        assert_eq!(usage.max_versions, 50);
-        assert_eq!(usage.max_age_days, 30);
+        // Ids keep counting after a clean-up.
+        fs::write(backend.documents_path().join("log.txt"), b"x").unwrap();
+        assert_eq!(backend.record_version("drive", "log.txt").unwrap().id, "v59");
+        // v58 is no longer the newest and is a month old: the next preview has it.
+        let after = backend.version_retention().unwrap();
+        assert_eq!((after.removable_versions, after.removable_bytes), (1, 2));
     }
 
     #[test]
-    fn an_unfinished_merge_keeps_every_version_blob() {
+    fn an_unfinished_merge_blocks_clean_up() {
+        let (vault, backend) = retention_fixture();
+        let journal = vault.root.join("metadata/merge-journal/records");
+        fs::create_dir_all(&journal).unwrap();
+        fs::write(journal.join("mj_pending.json"), b"{}").unwrap();
+        let preview = backend.version_retention().unwrap();
+        assert!(!preview.blocked.is_empty());
+        let before = version_store_snapshot(&vault);
+        assert_code(backend.clean_up_versions(preview.removable_versions, preview.removable_bytes), "conflict");
+        assert_eq!(version_store_snapshot(&vault), before);
+    }
+
+    #[test]
+    fn automatic_clean_up_touches_only_versions_made_after_it_was_turned_on() {
         let (vault, backend) = TestVault::new();
         let live = backend.documents_path().join("plan.txt");
         for n in 1..=3 {
@@ -13742,13 +13947,62 @@ mod tests {
             backend.record_version("drive", "plan.txt").unwrap();
         }
         age_versions(&vault, "drive__plan.txt.json", 31, None);
-        let journal = vault.root.join("metadata/merge-journal/records");
-        fs::create_dir_all(&journal).unwrap();
-        fs::write(journal.join("mj_pending.json"), b"{}").unwrap();
-        backend.version_storage().unwrap();
-        // The history is pruned, but a recovery may still need the bytes.
-        assert_eq!(history_ids(&backend, "plan.txt"), ["v3"]);
-        assert_eq!(version_blob_count(&vault), 3);
+        backend.set_version_auto_cleanup(true).unwrap();
+        let settings = backend.version_retention().unwrap();
+        assert!(settings.auto_cleanup && settings.auto_since_unix > 0);
+
+        // Old versions predate the setting: a new version prunes none of them.
+        fs::write(&live, b"4").unwrap();
+        backend.record_version("drive", "plan.txt").unwrap();
+        assert_eq!(history_ids(&backend, "plan.txt"), ["v1", "v2", "v3", "v4"]);
+
+        backend.set_version_auto_cleanup(false).unwrap();
+        assert!(!backend.version_retention().unwrap().auto_cleanup);
+    }
+
+    #[test]
+    fn retention_rules_by_count_age_protection_and_start_date() {
+        let version = |id: u64, created: u64, origin: &str| FileVersion {
+            id: format!("v{id}"),
+            sha256: format!("{id:064x}"),
+            size_bytes: 1,
+            created_unix: created,
+            origin: origin.to_string(),
+        };
+        let day = 86_400;
+        let now = 100 * day;
+        let record = |versions: Vec<FileVersion>| VersionRecord {
+            location: "drive".to_string(),
+            relative_path: "a.txt".to_string(),
+            versions,
+        };
+        let ids = |record: &VersionRecord| record.versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+
+        // Age: older than 30 days goes, unless protected or newest.
+        let mut aged = record(vec![
+            version(1, now - 40 * day, ""),
+            version(2, now - 40 * day, "restore"),
+            version(3, now - 40 * day, "merge"),
+            version(4, now - 40 * day, ""),
+            version(5, now - 40 * day, ""),
+        ]);
+        let pinned: HashSet<String> = [format!("{:064x}", 4)].into();
+        assert_eq!(prune_versions(&mut aged, now, &pinned, None), 1);
+        assert_eq!(ids(&aged), ["v2", "v3", "v4", "v5"]);
+
+        // Count: at most 50, oldest first.
+        let mut many = record((1..=53).map(|n| version(n, now - day, "")).collect());
+        assert_eq!(prune_versions(&mut many, now, &HashSet::new(), None), 3);
+        assert_eq!(ids(&many)[0], "v4");
+
+        // Start date: versions before it are never removed automatically.
+        let mut mixed = record(vec![
+            version(1, now - 40 * day, ""),
+            version(2, now - 35 * day, ""),
+            version(3, now - day, ""),
+        ]);
+        assert_eq!(prune_versions(&mut mixed, now, &HashSet::new(), Some(now - 36 * day)), 1);
+        assert_eq!(ids(&mixed), ["v1", "v3"]);
     }
 
     #[test]

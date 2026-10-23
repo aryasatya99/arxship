@@ -141,7 +141,12 @@ import {
   type RestoreOutcome,
   type VersionStatus,
   type FileVersion,
-  type VersionStorage,
+  type VersionRetention,
+  autoCleanupText,
+  canCleanUp,
+  cleanupConfirmText,
+  cleanupDoneText,
+  retentionPreviewText,
   versionRetentionText,
   versionStorageText,
   type VersionTarget,
@@ -1749,11 +1754,22 @@ function rerenderListing() {
 let repaintingForTags = false;
 
 function syncGroupByControl(spansFolders: boolean) {
-  const control = document.querySelector<HTMLSelectElement>("#group-by");
-  if (!control) return;
-  const folder = control.querySelector<HTMLOptionElement>('option[value="folder"]');
-  if (folder) folder.disabled = !spansFolders;
-  control.value = groupByAllowed(groupBy, spansFolders) ? groupBy : "none";
+  const control = document.querySelector<HTMLButtonElement>("#group-by");
+  const menu = document.querySelector<HTMLElement>("#group-by-menu");
+  if (!control || !menu) return;
+  const shown = groupByAllowed(groupBy, spansFolders) ? groupBy : "none";
+  menu.querySelectorAll<HTMLButtonElement>("[data-group-by]").forEach((option) => {
+    const value = option.dataset.groupBy ?? "";
+    if (value === "folder") option.disabled = !spansFolders;
+    option.setAttribute("aria-checked", String(value === shown));
+    if (value === shown) control.textContent = option.textContent;
+  });
+  control.dataset.groupBy = shown;
+}
+
+function closeGroupByMenu() {
+  document.querySelector("#group-by-menu")?.classList.remove("visible");
+  document.querySelector("#group-by")?.setAttribute("aria-expanded", "false");
 }
 
 function groupByPlace(view: string): { location: string; relativePath: string } {
@@ -6146,8 +6162,8 @@ async function refreshBackupStatus(): Promise<void> {
   if (!signedIn) {
     backupStatus = null;
     renderBackupStatus();
-    settingsText("#version-retention", "");
-    settingsText("#version-storage", "");
+    versionRetention = null;
+    renderVersionRetention();
     return;
   }
   try {
@@ -6159,17 +6175,70 @@ async function refreshBackupStatus(): Promise<void> {
   await refreshVersionStorage();
 }
 
-/** Runs version retention, then shows the space Version History uses. */
+let versionRetention: VersionRetention | null = null;
+
+/**
+ * Read-only: the space versions use and what Clean Up would remove. Opening
+ * Settings never removes anything.
+ */
 async function refreshVersionStorage(): Promise<void> {
-  settingsText("#version-retention", versionRetentionText({ max_versions: 50, max_age_days: 30 }));
   settingsText("#version-storage", "Checking versions…");
   try {
-    const usage = await invoke<VersionStorage>("version_storage");
-    settingsText("#version-retention", versionRetentionText(usage));
-    settingsText("#version-storage", versionStorageText(usage));
+    versionRetention = await privateInvoke<VersionRetention>("version_retention");
+    renderVersionRetention();
   } catch (error) {
+    versionRetention = null;
+    renderVersionRetention();
     settingsText("#version-storage", errorText(error));
   }
+}
+
+function renderVersionRetention(): void {
+  const retention = versionRetention;
+  settingsText("#version-retention", retention ? versionRetentionText(retention) : "");
+  settingsText("#version-storage", retention ? versionStorageText(retention) : "");
+  settingsText("#version-preview", retention ? retentionPreviewText(retention) : "");
+  settingsText("#version-auto-text", retention ? autoCleanupText(retention) : "");
+  const cleanup = document.querySelector<HTMLButtonElement>("#version-cleanup");
+  if (cleanup) cleanup.disabled = !retention || !canCleanUp(retention);
+  const auto = document.querySelector<HTMLInputElement>("#version-auto-cleanup");
+  if (auto) {
+    auto.disabled = !retention;
+    auto.checked = retention?.auto_cleanup ?? false;
+  }
+}
+
+/** The only way old versions are removed by hand: shown first, confirmed, permanent. */
+async function cleanUpOldVersions(): Promise<void> {
+  const retention = versionRetention;
+  if (!retention || !canCleanUp(retention)) return;
+  const confirmed = await buildDialog({
+    title: "Clean up old versions?",
+    message: cleanupConfirmText(retention),
+    confirmLabel: "Remove Versions",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  try {
+    const done = await invoke<{ removed_versions: number; removed_bytes: number }>("clean_up_versions", {
+      expectedVersions: retention.removable_versions,
+      expectedBytes: retention.removable_bytes,
+    });
+    settingsText("#settings-message", cleanupDoneText(done.removed_versions, done.removed_bytes));
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+  }
+  await refreshVersionStorage();
+}
+
+async function setAutoCleanup(enabled: boolean): Promise<void> {
+  try {
+    await invoke("set_version_auto_cleanup", { enabled });
+  } catch (error) {
+    settingsText("#settings-message", errorText(error));
+  }
+  await refreshVersionStorage();
 }
 
 function renderBackupStatus(): void {
@@ -6504,8 +6573,31 @@ async function cleanUpSearchIndex(context: "settings" | "after-restore"): Promis
 
 function setupSettings(): void {
   document.querySelector("#more-settings")?.addEventListener("click", () => void openSettingsPanel());
-  document.querySelector<HTMLSelectElement>("#group-by")?.addEventListener("change", (event) => {
-    void changeGroupBy((event.target as HTMLSelectElement).value);
+  document.querySelector("#version-cleanup")?.addEventListener("click", () => void cleanUpOldVersions());
+  document.querySelector<HTMLInputElement>("#version-auto-cleanup")?.addEventListener("change", (event) => {
+    void setAutoCleanup((event.target as HTMLInputElement).checked);
+  });
+
+  // Group By changes only by a click on one of its menu items.
+  const groupByButton = document.querySelector<HTMLButtonElement>("#group-by");
+  const groupByMenu = document.querySelector<HTMLElement>("#group-by-menu");
+  groupByButton?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const open = !groupByMenu?.classList.contains("visible");
+    groupByMenu?.classList.toggle("visible", open);
+    groupByButton.setAttribute("aria-expanded", String(open));
+  });
+  groupByMenu?.addEventListener("click", (event) => {
+    const option = (event.target as Element).closest<HTMLButtonElement>("[data-group-by]");
+    if (!option || option.disabled) return;
+    closeGroupByMenu();
+    void changeGroupBy(option.dataset.groupBy ?? "");
+  });
+  document.addEventListener("click", (event) => {
+    if (!(event.target as Element).closest(".group-by-wrap")) closeGroupByMenu();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeGroupByMenu();
   });
   document.querySelector("#close-settings-panel")?.addEventListener("click", closeSettingsPanel);
   document.querySelector("#settings-panel")?.addEventListener("click", (event) => {

@@ -48,13 +48,17 @@
             </select>
           </div>
 
-          <select id="group-by" class="group-by" aria-label="Group by" title="Group By">
-            <option value="none">No Groups</option>
-            <option value="kind">Kind</option>
-            <option value="date">Date Modified</option>
-            <option value="tags">Tags</option>
-            <option value="folder">Folder</option>
-          </select>
+          <div class="more-wrap group-by-wrap">
+            <!-- A menu, not a <select>: typing letters never changes it. -->
+            <button id="group-by" class="toolbar-button group-by" type="button" aria-haspopup="menu" aria-expanded="false" data-group-by="none" title="Group By">No Groups</button>
+            <div class="more-menu" id="group-by-menu" role="menu">
+              <button type="button" role="menuitemradio" data-group-by="none">No Groups</button>
+              <button type="button" role="menuitemradio" data-group-by="kind">Kind</button>
+              <button type="button" role="menuitemradio" data-group-by="date">Date Modified</button>
+              <button type="button" role="menuitemradio" data-group-by="tags">Tags</button>
+              <button type="button" role="menuitemradio" data-group-by="folder">Folder</button>
+            </div>
+          </div>
 
           <button class="toolbar-button ask-button" id="ask-button" type="button" title="Ask ARXSHIP">
             <span class="ask-spark" aria-hidden="true">✦</span>
@@ -413,6 +417,10 @@
               <p class="version-empty">Before ARXSHIP opens a Drive file in another app, it saves the file as a version, so changes made there can be undone.</p>
               <p id="version-retention" class="version-empty"></p>
               <p id="version-storage" class="version-empty" role="status"></p>
+              <p id="version-preview" class="version-empty" role="status"></p>
+              <button id="version-cleanup" class="secondary-button" type="button" disabled>Clean up old versions…</button>
+              <label class="settings-check"><input id="version-auto-cleanup" type="checkbox" /> Automatically clean up versions made from now on</label>
+              <p id="version-auto-text" class="version-empty"></p>
               <h3 class="settings-heading">Search index</h3>
               <p class="version-empty">After a restore, Ask's index can still hold documents of accounts the vault no longer has. Nobody can reach them; you can remove them.</p>
               <p id="index-cleanup-message" class="version-empty" role="status"></p>

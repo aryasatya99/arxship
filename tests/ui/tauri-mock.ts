@@ -66,6 +66,11 @@ export function installTauriMock(): void {
     listDelay: null as unknown,
     searchDelay: null as unknown,
     trash: null as unknown,
+    /** Version History space and clean-up preview (`version_retention`). */
+    retention: {
+      files: 3, versions: 7, bytes: 2_400_000, removable_versions: 2, removable_blobs: 2, removable_bytes: 600_000,
+      blocked: "", auto_cleanup: false, auto_since_unix: 0, max_versions: 50, max_age_days: 30,
+    },
     /** Drive tags by path, as `drive_tag_map` answers. */
     tags: {} as Record<string, string[]>,
     /** Group By per folder view, keyed "location:path". */
@@ -119,9 +124,22 @@ export function installTauriMock(): void {
     initialize_vault: () => "ARXSHIP-Vault",
     resume_session: () => ({ username: "naufal", expires_unix: Math.floor(now / 1000) + 3600 }),
     vault_backup_status: () => state.status,
-    version_storage: () => ({
-      files: 3, versions: 7, bytes: 2_400_000, pruned_versions: 2, removed_blobs: 2, max_versions: 50, max_age_days: 30,
-    }),
+    version_retention: () => ({ ...state.retention }),
+    clean_up_versions: (args) => {
+      const retention = state.retention;
+      if (args.expectedVersions !== retention.removable_versions || args.expectedBytes !== retention.removable_bytes) {
+        throw { code: "conflict", message: "Versions changed since the preview. Check again before cleaning up." };
+      }
+      const done = { removed_versions: retention.removable_versions, removed_blobs: retention.removable_blobs, removed_bytes: retention.removable_bytes };
+      retention.versions -= retention.removable_versions;
+      retention.bytes -= retention.removable_bytes;
+      Object.assign(retention, { removable_versions: 0, removable_blobs: 0, removable_bytes: 0 });
+      return done;
+    },
+    set_version_auto_cleanup: (args) => {
+      state.retention.auto_cleanup = Boolean(args.enabled);
+      state.retention.auto_since_unix = args.enabled ? Math.floor(now / 1000) : 0;
+    },
     choose_backup_destination: () => ({ file_name: "ARXSHIP-2026-10-22.arxbackup", same_volume: true }),
     start_vault_backup: async () => {
       cancelled = false;

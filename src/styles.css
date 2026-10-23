@@ -323,15 +323,23 @@ input {
 }
 
 .group-by {
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--panel);
-  color: var(--text-secondary);
   font-size: 11px;
-  height: 26px;
+  color: var(--text-secondary);
   max-width: 120px;
-  padding: 0 4px;
-  outline: none;
+  white-space: nowrap;
+}
+
+.more-menu [aria-checked="true"]::after {
+  content: "✓";
+}
+
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--text);
 }
 
 /* A group header spans the whole grid row. */

@@ -26,6 +26,12 @@ import {
   versionStatusRequest,
   versionRetentionText,
   versionStorageText,
+  autoCleanupText,
+  canCleanUp,
+  cleanupConfirmText,
+  cleanupDoneText,
+  retentionPreviewText,
+  type VersionRetention,
   RESTORE_STALE_MESSAGE,
   type FileVersion,
   type VersionTarget,
@@ -279,22 +285,42 @@ test("restore sends the live-file hash and an explicit capture flag", () => {
 });
 
 test("version storage reads as space, versions and files", () => {
-  const limits = { max_versions: 50, max_age_days: 30 };
-  assert(versionStorageText({ files: 0, versions: 0, bytes: 0, ...limits }) === "No versions are stored yet.", "empty");
+  assert(versionStorageText({ files: 0, versions: 0, bytes: 0 }) === "No versions are stored yet.", "empty");
+  assert(versionStorageText({ files: 1, versions: 1, bytes: 512 }) === "Versions use 512 bytes: 1 version of 1 file.", "singular");
   assert(
-    versionStorageText({ files: 1, versions: 1, bytes: 512, ...limits }) === "Versions use 512 bytes: 1 version of 1 file.",
-    "singular",
-  );
-  assert(
-    versionStorageText({ files: 31, versions: 240, bytes: 12_345_678, ...limits }) ===
-      "Versions use 12.3 MB: 240 versions of 31 files.",
+    versionStorageText({ files: 31, versions: 240, bytes: 12_345_678 }) === "Versions use 12.3 MB: 240 versions of 31 files.",
     "plural",
   );
+});
+
+test("the clean-up preview and confirmation say what would go, and that it is permanent", () => {
+  const base: VersionRetention = {
+    files: 2, versions: 59, bytes: 3_000_000, removable_versions: 54, removable_blobs: 52, removable_bytes: 2_100_000,
+    blocked: "", auto_cleanup: false, auto_since_unix: 0, max_versions: 50, max_age_days: 30,
+  };
   assert(
-    versionRetentionText(limits) ===
-      "Each file keeps up to 50 versions, none older than 30 days. The newest version and restored or merged versions are always kept.",
-    "retention",
+    retentionPreviewText(base) ===
+      "54 old versions (2.1 MB) would be removed by the 50 versions / 30 days rule. Nothing is removed until you choose Clean Up.",
+    "preview",
   );
+  assert(canCleanUp(base), "can clean up");
+  const confirm = cleanupConfirmText(base);
+  assert(confirm.startsWith("Permanently remove 54 old versions (2.1 MB)?") && confirm.includes("cannot be undone"), "permanent");
+  assert(confirm.includes("Back Up"), "suggests a backup");
+  const none = { ...base, removable_versions: 0, removable_blobs: 0, removable_bytes: 0 };
+  assert(retentionPreviewText(none) === "No versions would be removed by the 50 versions / 30 days rule.", "nothing");
+  assert(!canCleanUp(none), "nothing to clean");
+  const blocked = { ...base, blocked: "A merge is still being finished." };
+  assert(retentionPreviewText(blocked) === "A merge is still being finished." && !canCleanUp(blocked), "blocked");
+  assert(cleanupDoneText(1, 2) === "Removed 1 old version (2 bytes).", "done");
+  assert(
+    versionRetentionText(base) ===
+      "Clean Up keeps up to 50 versions per file, none older than 30 days. The newest version and restored or merged versions are always kept.",
+    "rule",
+  );
+  assert(autoCleanupText(base) === "Off: versions are never removed automatically.", "auto off");
+  const on = autoCleanupText({ ...base, auto_cleanup: true, auto_since_unix: Date.UTC(2026, 9, 23, 12) / 1000 });
+  assert(on.startsWith("On: versions made since Oct 23, 2026") && on.includes("Older versions are removed only by Clean Up."), "auto on");
 });
 
 console.log(`\n${passed} version tests passed`);

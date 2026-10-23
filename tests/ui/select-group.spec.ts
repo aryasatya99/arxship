@@ -21,6 +21,11 @@ const calls = (page: Page, cmd: string) =>
   page.evaluate((name) => (window as any).__mock.calls.filter((call: any) => call.cmd === name).map((call: any) => call.args), cmd);
 const headers = (page: Page) => page.locator("#document-list .group-header");
 const menu = (page: Page) => page.locator("#context-menu");
+async function groupBy(page: Page, value: string): Promise<void> {
+  await page.click("#group-by");
+  await page.click(`#group-by-menu [data-group-by="${value}"]`);
+}
+const groupByValue = (page: Page) => page.locator("#group-by");
 
 async function openProjects(page: Page, files: string[]): Promise<void> {
   await page.evaluate((list) => {
@@ -119,7 +124,7 @@ test("Group By kind, date and tags; collapsing; the setting is kept per folder",
   await expect(names(page)).toHaveCount(4);
   await expect(headers(page)).toHaveCount(0);
 
-  await page.selectOption("#group-by", "kind");
+  await groupBy(page, "kind");
   await expect(headers(page)).toHaveText(["▾ Folders · 1", "▾ Documents · 1", "▾ Spreadsheets · 1", "▾ Presentations · 1"]);
   await expect(names(page)).toHaveText(["Sub", "notes.txt", "sheet.xlsx", "deck.pptx"]);
   expect(await calls(page, "set_view_group_by")).toEqual([{ location: "drive", relativePath: "Projects", groupBy: "kind" }]);
@@ -131,27 +136,29 @@ test("Group By kind, date and tags; collapsing; the setting is kept per folder",
   await headers(page).nth(1).click();
   await expect(names(page)).toHaveCount(4);
 
-  await page.selectOption("#group-by", "date");
+  await groupBy(page, "date");
   await expect(headers(page).first()).toHaveText("▾ Today · 2");
   await expect(headers(page).nth(1)).toHaveText("▾ Yesterday · 1");
-  await page.selectOption("#group-by", "tags");
+  await groupBy(page, "tags");
   await expect(headers(page)).toHaveText(["▾ Green · 1", "▾ No Tags · 3"]);
   // Folder grouping is for results across folders only.
-  await expect(page.locator('#group-by option[value="folder"]')).toBeDisabled();
+  await page.click("#group-by");
+  await expect(page.locator('#group-by-menu [data-group-by="folder"]')).toBeDisabled();
+  await page.keyboard.press("Escape");
 
   // Leaving and coming back restores the folder's setting; another folder has its own.
   await page.click("#nav-back");
   await expect(item(page, "Notes")).toBeVisible();
-  await expect(page.locator("#group-by")).toHaveValue("none");
+  await expect(groupByValue(page)).toHaveAttribute("data-group-by", "none");
   await expect(headers(page)).toHaveCount(0);
   await item(page, "Projects").dblclick();
-  await expect(page.locator("#group-by")).toHaveValue("tags");
+  await expect(groupByValue(page)).toHaveAttribute("data-group-by", "tags");
   await expect(headers(page)).toHaveText(["▾ Green · 1", "▾ No Tags · 3"]);
 
   // Grouped rows still select, open the Inspector, and rename as one item.
   await item(page, "sheet.xlsx").click();
   await expect(page.locator("#inspector-content")).toContainText("sheet.xlsx");
-  await page.selectOption("#group-by", "none");
+  await groupBy(page, "none");
   await expect(headers(page)).toHaveCount(0);
   expect((await calls(page, "set_view_group_by")).at(-1)).toEqual({ location: "drive", relativePath: "Projects", groupBy: "none" });
 });
@@ -162,8 +169,10 @@ test("search results can be grouped by folder", async ({ page }) => {
   await page.selectOption("#search-scope", "drive");
   await page.keyboard.press("Enter");
   await expect(names(page).first()).toBeVisible();
-  await expect(page.locator('#group-by option[value="folder"]')).toBeEnabled();
-  await page.selectOption("#group-by", "folder");
+  await page.click("#group-by");
+  await expect(page.locator('#group-by-menu [data-group-by="folder"]')).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await groupBy(page, "folder");
   await expect(headers(page).first()).toContainText("ARXSHIP Drive");
   expect((await calls(page, "set_view_group_by")).at(-1)).toEqual({ location: "search", relativePath: "", groupBy: "folder" });
 });
@@ -205,18 +214,16 @@ test("5,000 files render grouped within budget", async ({ page }) => {
   await item(page, "Big").dblclick();
   await expect(names(page)).toHaveCount(5000, { timeout: 20_000 });
   const plain = await page.evaluate(() => performance.getEntriesByName("arxship-listing-render").at(-1)?.duration ?? -1);
-  await page.selectOption("#group-by", "date");
+  await groupBy(page, "date");
   await expect(headers(page).first()).toBeVisible();
   const grouped = await page.evaluate(() => performance.getEntriesByName("arxship-listing-render").at(-1)?.duration ?? -1);
   // With layout: switch grouping and force the browser to lay the grid out.
   const withLayout = await page.evaluate(() => {
-    const control = document.querySelector<HTMLSelectElement>("#group-by")!;
     const list = document.querySelector<HTMLElement>("#document-list")!;
     const timings: Record<string, number> = {};
     for (const value of ["none", "kind", "date"]) {
       const started = performance.now();
-      control.value = value;
-      control.dispatchEvent(new Event("change"));
+      document.querySelector<HTMLButtonElement>(`#group-by-menu [data-group-by="${value}"]`)!.click();
       void list.scrollHeight;
       void list.lastElementChild?.getBoundingClientRect();
       timings[value] = performance.now() - started;
@@ -229,4 +236,24 @@ test("5,000 files render grouped within budget", async ({ page }) => {
   expect(grouped).toBeGreaterThan(0);
   // Budget ~100 ms (headroom for a slower CI machine).
   for (const ms of Object.values(withLayout)) expect(ms).toBeLessThan(250);
+});
+
+test("Group By is written only when the person picks it: not on open, start, or typing", async ({ page }) => {
+  await start(page);
+  await item(page, "Projects").dblclick();
+  await expect(names(page)).toHaveCount(2);
+  await page.click("#nav-back");
+  await expect(item(page, "Notes")).toBeVisible();
+  await page.reload();
+  await expect(page.locator("#account-button")).toHaveText("naufal", { timeout: 10_000 });
+  await item(page, "Notes").dblclick();
+  // Letters that start option names, with the control focused: no change.
+  await page.locator("#group-by").focus();
+  await page.keyboard.type("kdtfn");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Escape");
+  await page.locator("body").press("k");
+  expect(await calls(page, "set_view_group_by")).toHaveLength(0);
+  await expect(headers(page)).toHaveCount(0);
+  await expect(groupByValue(page)).toHaveAttribute("data-group-by", "none");
 });
