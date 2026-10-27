@@ -276,9 +276,9 @@
             </button>
           </div>
           <div class="version-sheet-body template-form">
-            <p class="version-empty">Describe the file. A local model drafts its structure; ARXSHIP checks it and builds the file. You review it before anything is added to the Drive.</p>
-            <label>Type <select id="template-kind"></select></label>
-            <label>File name <input id="template-name" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Monthly budget" /></label>
+            <p id="template-intro" class="version-empty"></p>
+            <label id="template-kind-row">Type <select id="template-kind"></select></label>
+            <label id="template-name-row">File name <input id="template-name" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Monthly budget" /></label>
             <label>What should it hold? <textarea id="template-prompt" rows="4" placeholder="A monthly budget with planned and actual amounts per category and totals"></textarea></label>
             <div class="template-actions">
               <button id="template-draft" class="secondary-button" type="button">Draft</button>

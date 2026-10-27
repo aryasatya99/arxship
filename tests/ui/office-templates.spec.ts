@@ -90,3 +90,41 @@ test("documents and presentations get their own extension and review", async ({ 
   await panel(page).getByRole("button", { name: "Propose for Review" }).click();
   expect((await calls(page, "stage_office_file"))[1].relativePath).toBe("Leave.docx");
 });
+
+test("Fill with AI is offered for Office files only and proposes a write", async ({ page }) => {
+  await page.addInitScript(installTauriMock);
+  await page.addInitScript(`window.__mock.state.drive[""].push({ name: "Surat.docx", kind: "file", size_bytes: 9000 })`);
+  await page.goto("/");
+  await expect(page.locator("#account-button")).toHaveText("naufal", { timeout: 10_000 });
+  const row = (name: string) =>
+    page.locator("#document-list .document-item", { has: page.locator(".document-name", { hasText: new RegExp(`^${name}$`) }) });
+
+  await row("readme.txt").click({ button: "right" });
+  await expect(page.locator("#context-menu").getByRole("button", { name: "Fill with AI…" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+
+  await row("Surat.docx").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Fill with AI…" }).click();
+  await expect(panel(page)).toHaveClass(/visible/);
+  await expect(panel(page)).toContainText("Fill “Surat.docx”");
+  await expect(panel(page)).toContainText("Only {{placeholders}} written in one go");
+  await expect(panel(page).locator("#template-kind")).toBeHidden();
+  await panel(page).locator("#template-prompt").fill("Untuk Budi, tanggal 27 Oktober 2026");
+  await panel(page).getByRole("button", { name: "Draft" }).click();
+  await expect(panel(page).locator("#template-review")).toContainText("Fills: {{nama}} → Budi");
+  await expect(panel(page).locator("#template-review")).toContainText("Not filled: {{nomor}} is split by formatting");
+  expect(await calls(page, "office_fill_draft")).toEqual([
+    { location: "drive", relativePath: "Surat.docx", prompt: "Untuk Budi, tanggal 27 Oktober 2026", provider: "ollama" },
+  ]);
+
+  await panel(page).getByRole("button", { name: "Propose for Review" }).click();
+  await expect(panel(page)).not.toHaveClass(/visible/);
+  const grants = await calls(page, "grant_workspace_permission");
+  expect(grants.map((grant: any) => grant.operation)).toEqual(["read", "write"]);
+  const proposal = JSON.parse((await calls(page, "submit_agent_action"))[0].proposalJson);
+  expect(proposal).toMatchObject({
+    action_type: "write", relative_path: "Surat.docx", expected_version: "v3",
+    parameters: { content_office_sha256: "a".repeat(64) },
+  });
+  await expect(page.locator("#status")).toHaveText("The filled Surat.docx is proposed for review. Accept it, then Merge, to replace the file (the current one stays as a version).");
+});

@@ -259,6 +259,14 @@ export function installTauriMock(): void {
       };
     },
     stage_office_file: () => "a".repeat(64),
+    office_fill_draft: () => ({
+      status: 200,
+      body: {
+        kind: "docx", extension: "docx", file_base64: "UEsDBA==", attempts: 1, model: "qwen3:4b", seconds: 6.2,
+        review: { targets: ["{{nama}} → Budi", "{{tanggal}} → 27 Oktober 2026"], skipped: ["nomor"] },
+      },
+    }),
+    read_workspace_item: () => ({ source_version_id: "v3", bytes: [80, 75] }),
     ensure_drive_workspace: () => ({ agent_id: "ag_0123456789abcdef", workspace_id: "ws_0123456789abcdef" }),
     grant_workspace_permission: () => ({}),
     submit_agent_action: () => ({ action_id: "aa_0123456789abcdef", status: "proposed", capability: "create" }),

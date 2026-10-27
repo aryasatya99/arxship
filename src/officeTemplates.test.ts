@@ -1,5 +1,5 @@
 import { parseActionProposal } from "./agentAction.ts";
-import { draftDoneText, officeProposalJson, reviewLines, templateFileName } from "./officeTemplates.ts";
+import { draftDoneText, fillableExtension, officeProposalJson, officeWriteProposalJson, reviewLines, templateFileName } from "./officeTemplates.ts";
 
 function assert(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
@@ -35,4 +35,18 @@ const parsed = parseActionProposal(json);
 assert(!("error" in parsed) && parsed.parameters.content_office_sha256 === sha, "a valid proposal");
 const bad = parseActionProposal(json.replace(sha, "nothex"));
 assert("error" in bad, "a malformed hash is refused");
-console.log("officeTemplates tests passed (14 checks)");
+const filled = reviewLines({ targets: ["{{nama}} → Budi"], skipped: ["nomor"] });
+assert(filled[0] === "Fills: {{nama}} → Budi" && filled[1].startsWith("Not filled: {{nomor}} is split by formatting"), "fill review");
+assert(fillableExtension("Surat.DOCX") === "docx" && fillableExtension("a.pdf") === null && fillableExtension("docx") === null, "fillable");
+const write = parseActionProposal(
+  officeWriteProposalJson({
+    workspaceId: "ws_0123456789abcdef",
+    agentId: "ag_0123456789abcdef",
+    operationId: `op_${"2".repeat(32)}`,
+    relativePath: "Plans/Surat.docx",
+    expectedVersion: "v3",
+    sha256: sha,
+  }),
+);
+assert(!("error" in write) && write.action_type === "write" && write.expected_version === "v3", "write proposal");
+console.log("officeTemplates tests passed (18 checks)");

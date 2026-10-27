@@ -83,6 +83,7 @@ pub fn run() {
             app_log::log_window_error,
             commands::ask_action_draft,
             commands::office_draft,
+            commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,
             commands::open_item,

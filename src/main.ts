@@ -101,9 +101,12 @@ import {
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
 import { parseActionProposal } from "./agentAction.ts";
 import {
+  FILL_LIMITS,
   TEMPLATE_KINDS,
   draftDoneText,
+  fillableExtension,
   officeProposalJson,
+  officeWriteProposalJson,
   reviewLines,
   templateFileName,
   type OfficeDraft,
@@ -3519,6 +3522,10 @@ function showContextMenu(x: number, y: number) {
     addMenuItem(menu, "Add to Launch Set…", () => void openLaunchSetsPanel([item.relative_path]));
   }
 
+  if (item.kind === "file" && resultLocation(item) === "drive" && fillableExtension(item.name)) {
+    addMenuItem(menu, "Fill with AI…", () => openTemplatePanel(item));
+  }
+
   if (canShowFork(item)) {
     addMenuItem(menu, "Create Fork", () => {
       void openForkSheet(item);
@@ -5278,13 +5285,26 @@ function settingsTextIn(selector: string, text: string) {
 
 let templateDraft: OfficeDraft | null = null;
 let templateToken = 0;
+/** The Office file being filled ("Fill with AI…"), or null for a new template. */
+let templateFill: FileSystemItem | null = null;
 
 function templateMessage(text: string) {
   settingsTextIn("#template-message", text);
 }
 
-function openTemplatePanel() {
-  if (currentLocation !== "drive" || viewMode === "trash") {
+function openTemplatePanel(fill: FileSystemItem | null = null) {
+  templateFill = fill;
+  const kindRow = document.querySelector<HTMLElement>("#template-kind-row");
+  const nameRow = document.querySelector<HTMLElement>("#template-name-row");
+  if (kindRow) kindRow.hidden = fill !== null;
+  if (nameRow) nameRow.hidden = fill !== null;
+  settingsTextIn(
+    "#template-intro",
+    fill
+      ? `Fill “${fill.name}”. ${FILL_LIMITS}`
+      : "Describe the file. A local model drafts its structure; ARXSHIP checks it and builds the file. You review it before anything is added to the Drive.",
+  );
+  if (fill === null && (currentLocation !== "drive" || viewMode === "trash")) {
     if (statusEl) statusEl.textContent = "Templates are made in an ARXSHIP Drive folder.";
     return;
   }
@@ -5316,7 +5336,10 @@ function templateKind(): (typeof TEMPLATE_KINDS)[number] {
 /** Ask the selected provider (Ollama unless chosen otherwise) for a draft. */
 async function draftTemplate() {
   const kind = templateKind();
-  const named = templateFileName(document.querySelector<HTMLInputElement>("#template-name")?.value ?? "", kind.extension);
+  const fill = templateFill;
+  const named = fill
+    ? { name: fill.name }
+    : templateFileName(document.querySelector<HTMLInputElement>("#template-name")?.value ?? "", kind.extension);
   if ("error" in named) {
     templateMessage(named.error);
     return;
@@ -5338,9 +5361,16 @@ async function draftTemplate() {
   tick();
   const ticker = window.setInterval(tick, 1000);
   try {
-    const reply = await invoke<ApiReply>("office_draft", {
-      payload: { kind: kind.id, prompt, provider: selectedProvider },
-    });
+    const reply = fill
+      ? await invoke<ApiReply>("office_fill_draft", {
+          location: resultLocation(fill),
+          relativePath: fill.relative_path,
+          prompt,
+          provider: selectedProvider,
+        })
+      : await invoke<ApiReply>("office_draft", {
+          payload: { kind: kind.id, prompt, provider: selectedProvider },
+        });
     if (token !== templateToken) return;
     const body = (reply.body ?? {}) as Partial<OfficeDraft> & { detail?: unknown };
     if (reply.status !== 200 || typeof body.file_base64 !== "string") {
@@ -5366,6 +5396,10 @@ async function draftTemplate() {
 async function proposeTemplate() {
   const draft = templateDraft;
   if (!draft) return;
+  if (templateFill) {
+    await proposeFill(templateFill, draft);
+    return;
+  }
   const kind = templateKind();
   const named = templateFileName(document.querySelector<HTMLInputElement>("#template-name")?.value ?? "", kind.extension);
   if ("error" in named) {
@@ -5428,6 +5462,74 @@ async function proposeTemplate() {
     };
     openInspectorPanel();
     if (statusEl) statusEl.textContent = `${named.name} is proposed for review. Accept it, then Merge, to add it to the Drive.`;
+  } catch (error) {
+    templateMessage(errorText(error));
+  }
+}
+
+/**
+ * Propose the filled copy as a write to the existing file, on the version
+ * the agent workspace reads now. The current file stays as a version.
+ */
+async function proposeFill(item: FileSystemItem, draft: OfficeDraft) {
+  const relativePath = item.relative_path;
+  const epoch = auth.epoch;
+  try {
+    const sha256 = await invoke<string>("stage_office_file", { relativePath, fileBase64: draft.file_base64 });
+    const bound = await invoke<{ agent_id: string; workspace_id: string }>("ensure_drive_workspace", {
+      driveScope: "drive",
+      relativePath,
+    });
+    for (const operation of ["read", "write"]) {
+      await invoke("grant_workspace_permission", {
+        workspaceId: bound.workspace_id,
+        scope: "file",
+        operation,
+        location: "drive",
+        relativePath,
+      });
+    }
+    const current = await privateInvoke<{ source_version_id: string }>("read_workspace_item", {
+      workspaceId: bound.workspace_id,
+      relativePath,
+    });
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const operationId = `op_${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    const proposalJson = officeWriteProposalJson({
+      workspaceId: bound.workspace_id,
+      agentId: bound.agent_id,
+      operationId,
+      relativePath,
+      expectedVersion: current.source_version_id,
+      sha256,
+    });
+    const parsed = parseActionProposal(proposalJson);
+    if ("error" in parsed) {
+      templateMessage(parsed.error);
+      return;
+    }
+    const submitted = await invoke<{ action_id: string; status: string; capability?: string }>("submit_agent_action", {
+      proposalJson,
+    });
+    if (auth.epoch !== epoch) return;
+    if (submitted.status !== "proposed") {
+      templateMessage("The filled file was not left pending for review.");
+      return;
+    }
+    closeTemplatePanel();
+    pendingAgentAction = {
+      anchorPath: relativePath,
+      actionId: submitted.action_id,
+      markup: inspectorActionMarkup({
+        ...inspectorView(parsed, submitted.action_id, "Filled Office file"),
+        permission: submitted.capability ?? "",
+      }),
+    };
+    openInspectorPanel();
+    if (statusEl) {
+      statusEl.textContent = `The filled ${item.name} is proposed for review. Accept it, then Merge, to replace the file (the current one stays as a version).`;
+    }
   } catch (error) {
     templateMessage(errorText(error));
   }
@@ -5743,7 +5845,7 @@ function setupShell() {
     chosen?.(null);
   });
   document.querySelector("#more-launch-sets")?.addEventListener("click", () => void openLaunchSetsPanel());
-  document.querySelector("#more-new-template")?.addEventListener("click", openTemplatePanel);
+  document.querySelector("#more-new-template")?.addEventListener("click", () => openTemplatePanel());
   document.querySelector("#close-template")?.addEventListener("click", closeTemplatePanel);
   document.querySelector("#template-draft")?.addEventListener("click", () => void draftTemplate());
   document.querySelector("#template-propose")?.addEventListener("click", () => void proposeTemplate());

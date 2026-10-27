@@ -551,6 +551,37 @@ pub(crate) mod finder {
         )
     }
 
+    /// The request to fill an Office file: its bytes are read here, in Rust,
+    /// from the Drive (never by the window), at most 10 MB, never from Trash.
+    pub fn office_fill_payload(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        prompt: &str,
+        provider: Option<String>,
+    ) -> Result<serde_json::Value, StorageError> {
+        private_read(drive, token, || {
+            let host = drive.backend().item_host_path(location, path)?;
+            let kind = crate::office::office_extension(path)
+                .ok_or_else(|| crate::office::refused("only .xlsx, .docx and .pptx files can be filled"))?;
+            if !host.is_file() {
+                return Err(StorageError::not_a_file("Choose a file to fill"));
+            }
+            let size = std::fs::metadata(&host).map_err(|_| StorageError::io("Failed to read file"))?.len();
+            if size > crate::office::MAX_OFFICE_BYTES as u64 {
+                return Err(crate::office::refused("it is larger than 10 MB"));
+            }
+            let bytes = std::fs::read(&host).map_err(|_| StorageError::io("Failed to read file"))?;
+            Ok(serde_json::json!({
+                "kind": kind,
+                "file_base64": crate::apps::base64(&bytes),
+                "prompt": prompt,
+                "provider": provider,
+            }))
+        })
+    }
+
     /// A checked Office file kept for a proposal: one line with its type and
     /// size, never its name or contents.
     pub fn stage_office_file(drive: &DriveService, token: &str, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
@@ -1247,6 +1278,24 @@ pub async fn ask_action_draft(payload: serde_json::Value) -> Result<crate::api_p
 #[tauri::command]
 pub async fn office_draft(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
     ask_api(crate::api_proxy::ApiRoute::OfficeDraft, payload).await
+}
+
+/// F4-M5: fill the safe places of an Office file in the Drive with the
+/// chosen AI provider. Rust reads the file; the API returns the filled file
+/// (base64) and a review; nothing is written to the vault.
+#[tauri::command]
+pub async fn office_fill_draft(
+    location: String,
+    relative_path: String,
+    prompt: String,
+    provider: Option<String>,
+) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    let payload = tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| finder::office_fill_payload(&DriveService::local()?, token, &location, &relative_path, &prompt, provider))
+    })
+    .await
+    .map_err(|_| StorageError::io("Failed to read file"))??;
+    ask_api(crate::api_proxy::ApiRoute::OfficeFill, payload).await
 }
 
 /// F4: check a drafted Office file in Rust and keep it for a proposal. The
@@ -2743,6 +2792,27 @@ mod tests {
         let json = serde_json::to_string(&sets).unwrap();
         assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
         assert!(finder::launch_sets(&drive, "not-a-session", &catalog).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_office_file_is_read_in_rust_for_filling_and_nothing_else_is() {
+        let (base, drive, owner) = phase3_fixture();
+        let documents = base.join("vault/documents");
+        let letter = crate::office::tests::zip_with(&[("[Content_Types].xml", b"x"), ("word/document.xml", b"{{nama}}")]);
+        fs::write(documents.join("Plans/letter.docx"), &letter).unwrap();
+        let payload = finder::office_fill_payload(&drive, &owner, "drive", "Plans/letter.docx", "Isi nama", Some("ollama".into())).unwrap();
+        assert_eq!(payload["kind"], "docx");
+        assert_eq!(payload["provider"], "ollama");
+        assert_eq!(crate::office::base64_decode(payload["file_base64"].as_str().unwrap()).unwrap(), letter);
+        let text = payload.to_string();
+        assert!(!text.contains(base.to_str().unwrap()), "no host path is sent");
+
+        fs::write(documents.join("Plans/big.xlsx"), vec![0u8; crate::office::MAX_OFFICE_BYTES + 1]).unwrap();
+        for (location, path) in [("drive", "Plans/plan.txt"), ("drive", "Plans/big.xlsx"), ("trash", "old-plan.txt"), ("drive", "Plans")] {
+            assert!(finder::office_fill_payload(&drive, &owner, location, path, "x", None).is_err(), "{location} {path}");
+        }
+        assert!(finder::office_fill_payload(&drive, "not-a-session", "drive", "Plans/letter.docx", "x", None).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 

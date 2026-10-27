@@ -23,6 +23,8 @@ pub enum ApiRoute {
     IndexOrphansCleanup,
     /// F4: a model drafts an Office file (a JSON spec the API checks and builds).
     OfficeDraft,
+    /// F4-M5: a model fills the safe places of an existing Office file.
+    OfficeFill,
 }
 
 impl ApiRoute {
@@ -32,13 +34,14 @@ impl ApiRoute {
             Self::IndexOrphansCount => "/index/orphans/count",
             Self::IndexOrphansCleanup => "/index/orphans/cleanup",
             Self::OfficeDraft => "/office/draft",
+            Self::OfficeFill => "/office/fill",
         }
     }
 
     /// A drafted Office file comes back as base64 (at most 10 MB of file).
     fn max_reply_bytes(self) -> u64 {
         match self {
-            Self::OfficeDraft => 16 * 1024 * 1024,
+            Self::OfficeDraft | Self::OfficeFill => 16 * 1024 * 1024,
             _ => MAX_REPLY_BYTES,
         }
     }
@@ -49,7 +52,7 @@ impl ApiRoute {
             Self::ActionProposal => Duration::from_secs(35),
             Self::IndexOrphansCount | Self::IndexOrphansCleanup => Duration::from_secs(60),
             // Up to three tries of a local model, each bounded by the API.
-            Self::OfficeDraft => Duration::from_secs(420),
+            Self::OfficeDraft | Self::OfficeFill => Duration::from_secs(420),
         }
     }
 }

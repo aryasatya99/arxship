@@ -22,6 +22,7 @@ from app.services.rag_scope import LogicalSource, ScopeError, normalize_context,
 from app.services.ask_stream import AskPlan, ask_events, early_answer, ndjson
 from app.services.failure_log import log_failure
 from app.services.office.draft import OfficeDraftError, draft_office_file
+from app.services.office.fill import FillError, draft_fill
 from app.services.index_cleanup import CountsChanged, VaultUnreadable, clean_orphans, count_orphans
 from app.services.rag_service import answer_with_rag
 
@@ -73,6 +74,9 @@ def body_limit_for(method: str, path: str):
         message = "File is too large" if uploading else "Request is too large"
         return (MAX_PUBLIC_FILE_BYTES if uploading else MAX_JSON_BODY_BYTES), (
             lambda: remote_error_response(RemoteError(400, "validation", message)))
+    if path == "/office/fill":
+        # A file of at most 10 MB, as base64, and the request text.
+        return 16 * 1024 * 1024, lambda: JSONResponse(status_code=413, content={"detail": "The file is larger than 10 MB."})
     if path == "/documents/upload":
         return MAX_UPLOAD_BYTES + UPLOAD_FORM_OVERHEAD_BYTES, (
             lambda: JSONResponse(status_code=413, content={"detail": "The file is too large."}))
@@ -266,6 +270,13 @@ class OfficeDraftRequest(BaseModel):
     provider: str | None = None
 
 
+class OfficeFillRequest(BaseModel):
+    kind: str
+    file_base64: str
+    prompt: str
+    provider: str | None = None
+
+
 # Tests replace the provider for /office/draft with a scripted one.
 office_provider_override = None
 
@@ -358,6 +369,42 @@ async def office_draft(request: OfficeDraftRequest, _principal: Principal = Depe
     return {
         "kind": draft.kind,
         "extension": draft.extension,
+        "file_base64": draft.file_base64,
+        "review": draft.review,
+        "attempts": draft.attempts,
+        "model": draft.model,
+        "seconds": draft.seconds,
+    }
+
+
+@app.post("/office/fill", include_in_schema=False)
+async def office_fill(request: OfficeFillRequest, _principal: Principal = Depends(require_session)):
+    """Fill the safe places of an Office file the app sent (from the Drive).
+    Nothing is written to the vault; the window proposes the result."""
+
+    import base64
+    import binascii
+
+    try:
+        data = base64.b64decode(request.file_base64, validate=True)
+    except (binascii.Error, ValueError) as failure:
+        raise HTTPException(status_code=400, detail="The file is not valid base64") from failure
+    try:
+        provider = office_provider_override or get_provider(request.provider)
+        draft = await draft_fill(request.kind, data, request.prompt, provider)
+    except FillError as failure:
+        raise HTTPException(status_code=422, detail=str(failure)) from failure
+    except ScopeError as failure:
+        raise HTTPException(status_code=400, detail=str(failure)) from failure
+    except OfficeDraftError as failure:
+        log_failure("POST /office/fill", 422, Exception(failure.last_reason[:200]))
+        raise HTTPException(status_code=422, detail=str(failure)) from failure
+    except ProviderError as failure:
+        log_failure("POST /office/fill", 503, failure)
+        raise HTTPException(status_code=503, detail=str(failure)) from failure
+    return {
+        "kind": request.kind,
+        "extension": request.kind,
         "file_base64": draft.file_base64,
         "review": draft.review,
         "attempts": draft.attempts,

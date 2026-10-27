@@ -20,7 +20,20 @@ export type TemplateReview = {
   headings?: string[];
   slides?: { title: string; bullets: number }[];
   targets?: string[];
+  /** Placeholders split by formatting: left as they are. */
+  skipped?: string[];
 };
+
+export const FILL_LIMITS =
+  "Only {{placeholders}} written in one go (not split by formatting) and Excel named cells are filled, with text or numbers. " +
+  "Everything else stays as it is, and the current file is kept as a version. " +
+  "Workbooks with charts, pivot tables, images or macros are not filled here.";
+
+/** Which files "Fill with AI…" offers to fill. */
+export function fillableExtension(name: string): string | null {
+  const extension = name.toLowerCase().split(".").pop() ?? "";
+  return ["docx", "xlsx", "pptx"].includes(extension) && name.includes(".") ? extension : null;
+}
 
 export type OfficeDraft = {
   kind: TemplateKind;
@@ -57,12 +70,35 @@ export function reviewLines(review: TemplateReview): string[] {
     lines.push(`Slide ${index + 1}: ${slide.title} (${slide.bullets} ${slide.bullets === 1 ? "point" : "points"})`);
   }
   for (const target of review.targets ?? []) lines.push(`Fills: ${target}`);
+  for (const key of review.skipped ?? []) {
+    lines.push(`Not filled: {{${key}}} is split by formatting; type it again in one go to fill it`);
+  }
   return lines;
 }
 
 export function draftDoneText(draft: Pick<OfficeDraft, "model" | "seconds" | "attempts">): string {
   const tries = draft.attempts === 1 ? "" : ` after ${draft.attempts} tries`;
   return `Drafted by ${draft.model} in ${Math.round(draft.seconds)} s${tries}. Check it, then propose it for review.`;
+}
+
+/** The agent proposal that replaces an existing Office file with its filled copy. */
+export function officeWriteProposalJson(binding: {
+  workspaceId: string;
+  agentId: string;
+  operationId: string;
+  relativePath: string;
+  expectedVersion: string;
+  sha256: string;
+}): string {
+  return JSON.stringify({
+    action_type: "write",
+    workspace_id: binding.workspaceId,
+    agent_id: binding.agentId,
+    relative_path: binding.relativePath,
+    expected_version: binding.expectedVersion,
+    operation_id: binding.operationId,
+    parameters: { content_office_sha256: binding.sha256 },
+  });
 }
 
 /** The agent proposal for a new Office file, named by its staged hash. */
