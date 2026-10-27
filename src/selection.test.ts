@@ -8,6 +8,7 @@ import {
   selectionSummary,
   bulkTagMessage,
   bulkTagState,
+  rowAccessibleName,
   singleSelection,
 } from "./selection.ts";
 
@@ -96,6 +97,12 @@ test("bulk tags: all, some, or none of the selection carry a tag", () => {
   assert(bulkTagState(["a", "b", "c"], "green", tagsOf) === "none", "none");
   assert(bulkTagMessage("Red", 3, true) === "Added tag “Red” to 3 items.", "added");
   assert(bulkTagMessage("Blue", 1, false) === "Removed tag “Blue” from 1 item.", "removed");
+});
+
+test("a row's accessible name: name, then what the row shows under it", () => {
+  assert(rowAccessibleName("readme.txt", "120 B") === "readme.txt, 120 B", "file");
+  assert(rowAccessibleName(".env", "Projects", ["hidden name"]) === ".env, Projects, hidden name", "notes");
+  assert(rowAccessibleName("Plans", "") === "Plans", "no meta");
 });
 
 console.log(`\n${passed} selection tests passed`);

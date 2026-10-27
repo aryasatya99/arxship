@@ -2568,6 +2568,7 @@ mod tests {
         let ids: Vec<&str> = apps.iter().map(|app| app.bundle_id.as_str()).collect();
         assert_eq!(ids, ["com.apple.Preview", "com.microsoft.VSCode"]);
         assert!(apps[0].is_default && apps[0].icon_png_base64 == "iVBORw==");
+        assert!(apps.iter().all(|app| !app.uploads_online), "none of these is an online app");
         let json = serde_json::to_string(&apps).unwrap();
         assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
 

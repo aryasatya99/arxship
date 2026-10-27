@@ -99,7 +99,7 @@ import {
   type TagId,
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
-import { appIconSrc, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
+import { appIconSrc, onlineAppConfirmText, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -108,6 +108,7 @@ import {
   clickSelection,
   contextSelection,
   pruneSelection,
+  rowAccessibleName,
   selectAll,
   selectionSummary,
   singleSelection,
@@ -1211,6 +1212,10 @@ function renderTrashItems(filter = "") {
     const meta = document.createElement("div");
     meta.className = "document-meta";
     meta.textContent = trashParentLabel(itemData);
+    item.setAttribute(
+      "aria-label",
+      rowAccessibleName(itemData.name, meta.textContent, itemData.hidden_name ? [HIDDEN_NAME_BADGE] : []),
+    );
 
     item.appendChild(icon);
     item.appendChild(name);
@@ -1369,6 +1374,7 @@ function buildDriveGridItem(
       : "document-item";
 
   item.dataset.relativePath = itemData.relative_path;
+  item.setAttribute("aria-label", rowAccessibleName(itemData.name, metaText));
   item.dataset.dragLocation = resultLocation(itemData);
   item.dataset.dragPath = itemData.relative_path;
 
@@ -5161,10 +5167,11 @@ async function openWithPanel(item: FileSystemItem) {
     const name = document.createElement("span");
     name.textContent = app.name;
     button.append(icon, name);
-    if (app.is_default) {
+    const notes = [app.is_default ? "Default" : "", app.uploads_online ? "May upload online" : ""].filter(Boolean);
+    if (notes.length) {
       const badge = document.createElement("span");
       badge.className = "open-with-default";
-      badge.textContent = "Default";
+      badge.textContent = notes.join(" · ");
       button.append(badge);
     }
     button.addEventListener("click", () => void openItemWithApp(item, app));
@@ -5174,6 +5181,17 @@ async function openWithPanel(item: FileSystemItem) {
 
 async function openItemWithApp(item: FileSystemItem, app: AppChoice) {
   closeOpenWithPanel();
+  // Allowed, but only after saying the file may leave this Mac.
+  if (app.uploads_online) {
+    const confirmed = await buildDialog({
+      title: `Open in ${app.name}?`,
+      message: onlineAppConfirmText(item.name, app.name),
+      confirmLabel: "Open Anyway",
+      showInput: false,
+      safeDefault: true,
+    });
+    if (confirmed === null) return;
+  }
   try {
     const result = await invoke<OpenResult>("open_item_with_app", {
       location: resultLocation(item),

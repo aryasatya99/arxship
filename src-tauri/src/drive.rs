@@ -35,6 +35,7 @@ impl DriveService {
             .filter(|app| crate::open_policy::check_open_with(&path, &app.bundle_id).is_ok())
             .map(|app| crate::apps::AppChoice {
                 icon_png_base64: catalog.icon_png(&app.app_path).map(|png| crate::apps::base64(&png)).unwrap_or_default(),
+                uploads_online: crate::apps::uploads_online(&app.bundle_id),
                 name: app.name,
                 bundle_id: app.bundle_id,
                 is_default: app.is_default,

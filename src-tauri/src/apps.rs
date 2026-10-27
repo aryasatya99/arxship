@@ -18,6 +18,30 @@ pub struct AppChoice {
     pub is_default: bool,
     /// PNG, base64; "" when macOS gave no icon.
     pub icon_png_base64: String,
+    /// A known AI or cloud app: the window warns that it may upload the
+    /// file to an online service before opening it there.
+    pub uploads_online: bool,
+}
+
+/// AI assistants and cloud editors that may send what they open to their
+/// service. Opening there is allowed, after a warning.
+pub const ONLINE_APPS: &[&str] = &[
+    "com.openai.chat",
+    "com.openai.codex",
+    "com.anthropic.claudefordesktop",
+    "com.moonshot.kimichat",
+    "com.kimi.code.desktop",
+    "ai.perplexity.mac",
+    "com.canva.canvaeditor",
+    "notion.id",
+];
+
+pub fn uploads_online_in(bundle_id: &str, online: &[&str]) -> bool {
+    online.contains(&bundle_id)
+}
+
+pub fn uploads_online(bundle_id: &str) -> bool {
+    uploads_online_in(bundle_id, ONLINE_APPS)
 }
 
 /// An app as Rust uses it.
@@ -238,6 +262,18 @@ mod tests {
         assert_eq!(ids, ["com.microsoft.VSCode", "com.apple.TextEdit", "com.apple.dt.Xcode"]);
         let many = (0..40).map(|index| app(&format!("App {index:02}"), &format!("com.example.{index}"), false)).collect();
         assert_eq!(super::offered(many).len(), MAX_APPS);
+    }
+
+    #[test]
+    fn apps_that_may_upload_the_file_online_are_marked() {
+        let online = ["com.example.cloudai", "com.example.notes"];
+        assert!(uploads_online_in("com.example.cloudai", &online));
+        assert!(!uploads_online_in("com.apple.TextEdit", &online));
+        // The real list holds the AI and cloud apps known on this Mac.
+        for bundle in ["com.openai.chat", "com.openai.codex", "com.anthropic.claudefordesktop", "com.moonshot.kimichat", "com.kimi.code.desktop"] {
+            assert!(uploads_online(bundle), "{bundle}");
+        }
+        assert!(!uploads_online("com.microsoft.Word"));
     }
 
     #[test]

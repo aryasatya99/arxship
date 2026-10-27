@@ -257,3 +257,26 @@ test("Group By is written only when the person picks it: not on open, start, or 
   await expect(headers(page)).toHaveCount(0);
   await expect(groupByValue(page)).toHaveAttribute("data-group-by", "none");
 });
+
+test("every row names itself to accessibility, also rows not yet drawn", async ({ page }) => {
+  // Rows use content-visibility: auto, so a row outside the view is not
+  // rendered and its text is not in the accessibility tree. Its label is.
+  await start(
+    page,
+    `{
+      const drive = window.__mock.state.drive;
+      drive.Many = Array.from({ length: 300 }, (_, index) => ({
+        name: "row-" + String(index).padStart(3, "0") + ".txt", kind: "file", size_bytes: 10,
+      }));
+      drive[""].push({ name: "Many", kind: "folder", size_bytes: 0 });
+    }`,
+  );
+  await expect(item(page, "Projects")).toHaveAttribute("aria-label", "Projects, Folder");
+  await expect(item(page, "readme.txt")).toHaveAttribute("aria-label", "readme.txt, 120 B");
+  await item(page, "Many").dblclick();
+  await expect(names(page)).toHaveCount(300);
+  // The last row, far below the view, still has its name.
+  await expect(page.getByRole("article", { name: "row-299.txt, 10 B" })).toHaveCount(1);
+  const unlabeled = await page.locator("#document-list .document-item:not([aria-label])").count();
+  expect(unlabeled).toBe(0);
+});

@@ -234,8 +234,9 @@ export function installTauriMock(): void {
       if (!entry || entry.kind !== "file") throw { code: "unsupported", message: "Share works for one file at a time" };
     },
     open_with_apps: () => [
-      { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBORw0KGgo=" },
-      { name: "Visual Studio Code", bundle_id: "com.microsoft.VSCode", is_default: false, icon_png_base64: "" },
+      { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBORw0KGgo=", uploads_online: false },
+      { name: "Visual Studio Code", bundle_id: "com.microsoft.VSCode", is_default: false, icon_png_base64: "", uploads_online: false },
+      { name: "Cloud Helper", bundle_id: "com.example.cloudai", is_default: false, icon_png_base64: "", uploads_online: true },
     ],
     open_item_with_app: (args) => {
       failing("open_item_with_app");

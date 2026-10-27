@@ -23,7 +23,7 @@ test("Open With lists the apps and opens the file in the chosen one", async ({ p
   await page.locator("#context-menu").getByRole("button", { name: "Open With…" }).click();
   await expect(panel(page)).toHaveClass(/visible/);
   const apps = panel(page).locator(".open-with-app");
-  await expect(apps).toHaveCount(2);
+  await expect(apps).toHaveCount(3);
   await expect(apps.first()).toContainText("Preview");
   await expect(apps.first()).toContainText("Default");
   await expect(apps.first().locator("img")).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
@@ -85,4 +85,31 @@ test("Share says a copy leaves the vault, then shows the picker; only for files"
   await page.locator("#context-menu").getByRole("button", { name: "Share…" }).click();
   await page.locator(".modal").getByRole("button", { name: "Continue" }).click();
   expect(await calls(page, "share_item")).toEqual([{ location: "drive", relativePath: "readme.txt" }]);
+});
+
+test("an AI or cloud app gets a warning first; Cancel opens nothing", async ({ page }) => {
+  await start(page);
+  await item(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Open With…" }).click();
+  const cloud = panel(page).locator(".open-with-app", { hasText: "Cloud Helper" });
+  await expect(cloud).toContainText("May upload");
+  await cloud.click();
+  const dialog = page.locator(".modal");
+  await expect(dialog).toContainText("This app may upload the file to an online service.");
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  expect(await calls(page, "open_item_with_app")).toHaveLength(0);
+
+  await item(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Open With…" }).click();
+  await panel(page).locator(".open-with-app", { hasText: "Cloud Helper" }).click();
+  await page.locator(".modal").getByRole("button", { name: "Open Anyway" }).click();
+  expect(await calls(page, "open_item_with_app")).toEqual([
+    { location: "drive", relativePath: "readme.txt", bundleId: "com.example.cloudai" },
+  ]);
+  // Other apps open without the warning.
+  await item(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByRole("button", { name: "Open With…" }).click();
+  await panel(page).locator(".open-with-app").first().click();
+  await expect(page.locator(".modal")).toHaveCount(0);
+  expect(await calls(page, "open_item_with_app")).toHaveLength(2);
 });

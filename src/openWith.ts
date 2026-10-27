@@ -3,7 +3,20 @@
  * opened in the app the person chose. Rust lists the apps and opens.
  */
 
-export type AppChoice = { name: string; bundle_id: string; is_default: boolean; icon_png_base64: string };
+export type AppChoice = {
+  name: string;
+  bundle_id: string;
+  is_default: boolean;
+  icon_png_base64: string;
+  /** A known AI or cloud app (Rust decides by bundle id). */
+  uploads_online: boolean;
+};
+
+export const ONLINE_APP_WARNING = "This app may upload the file to an online service.";
+
+export function onlineAppConfirmText(itemName: string, appName: string): string {
+  return `${ONLINE_APP_WARNING} Open “${itemName}” in ${appName} anyway? A copy may then be stored outside this Mac.`;
+}
 
 export const PROJECT_NOTE = "Files in a project are not versioned automatically; use Git for their history.";
 

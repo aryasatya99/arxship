@@ -101,6 +101,15 @@ export function bulkTagMessage(tagName: string, count: number, enabled: boolean)
   return enabled ? `Added tag “${tagName}” to ${items}.` : `Removed tag “${tagName}” from ${items}.`;
 }
 
+/**
+ * A row's accessible name. Rows use content-visibility: auto, so a row
+ * outside the view is not rendered and its text is missing from the
+ * accessibility tree (VoiceOver would find an unnamed row); the label is not.
+ */
+export function rowAccessibleName(name: string, meta: string, notes: readonly string[] = []): string {
+  return [name, meta, ...notes].filter(Boolean).join(", ");
+}
+
 export function selectionSummary(count: number): string {
   return count === 1 ? "1 item selected" : `${count} items selected`;
 }
