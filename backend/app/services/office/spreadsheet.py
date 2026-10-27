@@ -10,6 +10,11 @@ A computed column carries one "formula", written for row 2; ARXSHIP copies
 it into every row (references shift like Excel's fill-down), so a small model
 cannot forget rows. A row's own formula (a total) is kept; any other value
 in that column is replaced.
+
+The total row is ARXSHIP's too: columns marked "total" get =SUM over every
+data row, in one row added under them. A total row the model wrote anyway
+(labelled Total, Jumlah, Subtotal…, or holding only SUM formulas) is dropped,
+so a total never misses a row.
 """
 
 from __future__ import annotations
@@ -64,6 +69,7 @@ JSON_SCHEMA = {
                                 "header": {"type": "string"},
                                 "type": {"type": "string", "enum": list(COLUMN_TYPES)},
                                 "formula": {"type": "string"},
+                                "total": {"type": "boolean"},
                             },
                             "required": ["header", "type"],
                         },
@@ -90,18 +96,18 @@ Rules:
 - A column that is computed from others (difference, amount x price,
   duration) gets "formula": its formula for row 2, for example "=C2-B2" or
   "=D2*E2". ARXSHIP copies it into every row; leave that column null in rows.
-- End with a total row when amounts are summed, for example "=SUM(B2:B7)".
+- Do not write a total row. Mark each column whose amounts should be summed
+  with "total": true; ARXSHIP adds the total row under all rows.
 - Row 1 is the header row, so the first data row is row 2.
 - Write every date exactly as YYYY-MM-DD, for example 2026-11-03 (not
   03/11/2026, not 3 Nov 2026). Numbers are plain numbers without currency signs.
 - Formulas only in number, integer, currency or percent columns.
 Example:
 {"title": "Expenses", "sheets": [{"name": "March", "columns": [
- {"header": "Item", "type": "text"}, {"header": "Planned", "type": "currency"},
- {"header": "Actual", "type": "currency"},
- {"header": "Difference", "type": "currency", "formula": "=B2-C2"}],
- "rows": [["Rent", 1000, 1000, null], ["Food", 300, 340, null],
- ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)", null]]}]}"""
+ {"header": "Item", "type": "text"}, {"header": "Planned", "type": "currency", "total": true},
+ {"header": "Actual", "type": "currency", "total": true},
+ {"header": "Difference", "type": "currency", "formula": "=B2-C2", "total": true}],
+ "rows": [["Rent", 1000, 1000, null], ["Food", 300, 340, null]]}]}"""
 
 
 class SpecError(ValueError):
@@ -144,8 +150,11 @@ def parse_spec(data) -> dict:
             if not isinstance(column, dict):
                 raise SpecError(f"Each column of sheet {name} must be an object")
             header = _text(column.get("header"), f"A column header of sheet {name}")
-            # Headers are words with spaces: "Tanggal_Mulai" becomes "Tanggal Mulai".
-            header = " ".join(header.replace("_", " ").split())[:100]
+            # Headers are words with spaces: "Tanggal_Mulai" becomes "Tanggal Mulai",
+            # and stray punctuation around them goes (": Total" becomes "Total").
+            header = _EDGE_PUNCTUATION.sub("", " ".join(header.replace("_", " ").split()))[:100]
+            if not header:
+                raise SpecError(f"Each column header of sheet {name} needs letters or digits")
             kind = column.get("type")
             if kind not in COLUMN_TYPES:
                 raise SpecError(f"Column {header}: type must be one of {', '.join(COLUMN_TYPES)}")
@@ -157,10 +166,15 @@ def parse_spec(data) -> dict:
                 if not isinstance(formula, str) or not formula.startswith("="):
                     raise SpecError(f"The formula of column {header} must start with =")
                 checked["formula"] = formula.strip()
+            if column.get("total") is True:
+                if kind == "text":
+                    raise SpecError(f"Column {header} is a text column; only number columns get a total")
+                checked["total"] = True
             checked_columns.append(checked)
         rows = sheet.get("rows")
         if not isinstance(rows, list) or len(rows) > MAX_ROWS:
             raise SpecError(f"Sheet {name} needs a rows list of at most {MAX_ROWS} rows")
+        rows = [row for row in rows if not _model_total_row(row, checked_columns)]
         total_cells += (len(rows) + 1) * len(checked_columns)
         if total_cells > MAX_CELLS:
             raise SpecError(f"A template has at most {MAX_CELLS} cells")
@@ -178,10 +192,44 @@ def parse_spec(data) -> dict:
                 for position, (value, column) in enumerate(zip(row, checked_columns, strict=True))
             ])
         _refuse_math_on_text(name, checked_columns, checked_rows)
-        parsed.append({"name": name, "columns": checked_columns, "rows": checked_rows})
+        has_total = bool(checked_rows) and any(column.get("total") for column in checked_columns)
+        if has_total:
+            checked_rows.append(_total_row(checked_columns, len(checked_rows)))
+        parsed.append({"name": name, "columns": checked_columns, "rows": checked_rows, "has_total": has_total})
 
     title = data.get("title")
     return {"title": title.strip()[:200] if isinstance(title, str) else "", "sheets": parsed}
+
+
+_EDGE_PUNCTUATION = re.compile(r"^[^\w(\[]+|[^\w)\]%]+$")
+_TOTAL_LABEL = re.compile(r"^\s*(grand\s+)?(sub)?(total|jumlah|sum)\b", re.IGNORECASE)
+
+
+def _model_total_row(row, columns: list[dict]) -> bool:
+    """A total row the model wrote: labelled like one, or whose number cells
+    hold only SUM formulas. ARXSHIP writes its own."""
+    if not isinstance(row, list):
+        return False
+    labels = [value for value, column in zip(row, columns, strict=False) if column["type"] == "text" and isinstance(value, str) and value.strip()]
+    if labels and _TOTAL_LABEL.match(labels[0]):
+        return True
+    numbers = [value for value, column in zip(row, columns, strict=False) if column["type"] != "text" and value not in (None, "")]
+    return bool(numbers) and all(isinstance(value, str) and value.upper().startswith("=SUM(") for value in numbers)
+
+
+def _total_row(columns: list[dict], data_rows: int) -> list:
+    """Bold "Total" in the first text column, =SUM over rows 2..n+1 in each
+    column marked total."""
+    last = data_rows + 1
+    row: list = [None] * len(columns)
+    label_at = next((index for index, column in enumerate(columns) if column["type"] == "text"), None)
+    if label_at is not None:
+        row[label_at] = "Total"
+    for index, column in enumerate(columns):
+        if column.get("total"):
+            letter = get_column_letter(index + 1)
+            row[index] = {"formula": f"=SUM({letter}2:{letter}{last})", "total": True}
+    return row
 
 
 def _fill_down(column: dict, position: int, row: int, value):
@@ -321,6 +369,7 @@ def build_xlsx(spec: dict) -> bytes:
         workbook.properties.title = spec["title"]
     header_font = Font(bold=True)
     header_fill = PatternFill("solid", fgColor="E8EEF7")
+    total_font = Font(bold=True)
     for sheet_spec in spec["sheets"]:
         sheet = workbook.create_sheet(sheet_spec["name"])
         widths = []
@@ -344,13 +393,16 @@ def build_xlsx(spec: dict) -> bytes:
                         cell.data_type = "s"
                 if column["type"] in NUMBER_FORMATS:
                     cell.number_format = NUMBER_FORMATS[column["type"]]
+                if sheet_spec.get("has_total") and row_index == len(sheet_spec["rows"]) + 1:
+                    cell.font = total_font
                 widths[position - 1] = max(widths[position - 1], min(len(str(cell.value)), 50))
         for position, width in enumerate(widths, start=1):
             sheet.column_dimensions[get_column_letter(position)].width = min(max(width + 2, 8), 52)
         sheet.freeze_panes = "A2"
-        if sheet_spec["rows"]:
+        data_rows = len(sheet_spec["rows"]) - (1 if sheet_spec.get("has_total") else 0)
+        if data_rows:
             last = get_column_letter(len(sheet_spec["columns"]))
-            sheet.auto_filter.ref = f"A1:{last}{len(sheet_spec['rows']) + 1}"
+            sheet.auto_filter.ref = f"A1:{last}{data_rows + 1}"
     output = io.BytesIO()
     workbook.save(output)
     data = output.getvalue()
@@ -366,9 +418,12 @@ def review(spec: dict) -> dict:
         formulas = [
             f"{column['header']}: {column['formula']} in every row" for column in sheet["columns"] if column.get("formula")
         ]
+        if sheet.get("has_total"):
+            summed = [column["header"] for column in sheet["columns"] if column.get("total")]
+            formulas.append(f"Total row: {', '.join(summed)} (rows 2-{len(sheet['rows'])})")
         for row in sheet["rows"]:
             for value in row:
-                if isinstance(value, dict) and not value.get("column") and value["formula"] not in formulas:
+                if isinstance(value, dict) and not value.get("column") and not value.get("total") and value["formula"] not in formulas:
                     formulas.append(value["formula"])
         sheets.append({
             "name": sheet["name"],

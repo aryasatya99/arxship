@@ -40,8 +40,8 @@ SPEC = {
             "name": "Budget",
             "columns": [
                 {"header": "Item", "type": "text"},
-                {"header": "Planned", "type": "currency"},
-                {"header": "Actual", "type": "currency"},
+                {"header": "Planned", "type": "currency", "total": True},
+                {"header": "Actual", "type": "currency", "total": True},
                 {"header": "Difference", "type": "currency"},
             ],
             "rows": [
@@ -147,8 +147,10 @@ def bad_specs_are_refused_with_a_reason():
     row_total = {"sheets": [{"name": "A", "columns": [{"header": h, "type": "number"} for h in "abcde"],
                  "rows": [[1, 2, 3, 4, "=SUM(A2:E2)"]]}]}
     assert "for example =SUM(B2:D2)" in reason(row_total), reason(row_total)
-    whole_column = {"sheets": [{"name": "A", "columns": [{"header": "x", "type": "number"}], "rows": [[1], ["=SUM(A:A)"]]}]}
+    whole_column = {"sheets": [{"name": "A", "columns": [{"header": "x", "type": "number"}], "rows": [[1], ["=MAX(A:A)"]]}]}
     assert "its own cell" in reason(whole_column)
+    # A row of only SUM formulas is the model's total row: dropped, not refused.
+    assert reason({"sheets": [{"name": "A", "columns": [{"header": "x", "type": "number"}], "rows": [[1], ["=SUM(A:A)"]]}]}) == ""
     elsewhere = {"sheets": [{"name": "A", "columns": [{"header": "x", "type": "number"}, {"header": "y", "type": "number"}],
                  "rows": [[1, "=SUM(A2:A2)"], [2, "=B2*2"]]}]}
     assert reason(elsewhere) == "", reason(elsewhere)
@@ -156,7 +158,7 @@ def bad_specs_are_refused_with_a_reason():
     cols = [{"header": "Name", "type": "text"}, {"header": "Qty", "type": "integer"}, {"header": "Value", "type": "currency"}]
     text_math = {"sheets": [{"name": "A", "columns": cols, "rows": [["Pen", 2, "=B2*A2"]]}]}
     assert "text column Name" in reason(text_math), reason(text_math)
-    text_sum = {"sheets": [{"name": "A", "columns": cols, "rows": [["Pen", 2, 3], ["Total", 2, "=SUM(A2:A2)"]]}]}
+    text_sum = {"sheets": [{"name": "A", "columns": cols, "rows": [["Pen", 2, 3], ["Ink", 2, "=SUM(A2:A2)*B3"]]}]}
     assert "text column Name" in reason(text_sum), reason(text_sum)
     lookups = {"sheets": [{"name": "A", "columns": cols, "rows": [["Pen", 2, "=COUNTIF(A2:A2,\"Pen\")"]]}]}
     assert reason(lookups) == "", reason(lookups)
@@ -203,7 +205,7 @@ def a_bad_draft_is_retried_with_its_error_then_built():
     workbook = load_workbook(io.BytesIO(base64.b64decode(result.file_base64)))
     assert workbook.sheetnames == ["Budget"]
     assert result.review["sheets"][0]["columns"] == ["Item", "Planned", "Actual", "Difference"]
-    assert "=SUM(B2:B3)" in result.review["sheets"][0]["formulas"]
+    assert "Total row: Planned, Actual (rows 2-7)" in result.review["sheets"][0]["formulas"], result.review
 
 
 def three_bad_drafts_end_with_a_friendly_message():
@@ -250,19 +252,20 @@ def a_column_formula_is_written_into_every_row():
         {"header": "Item", "type": "text"},
         {"header": "Qty", "type": "integer"},
         {"header": "Price", "type": "currency"},
-        {"header": "Value", "type": "currency", "formula": "=B2*C2"},
+        {"header": "Value", "type": "currency", "formula": "=B2*C2", "total": True},
         {"header": "Share", "type": "percent", "formula": "=D2/$D$6"},
-    ], "rows": [["Pen", 10, 2.5], ["Ink", 3, 7, None], ["Pad", 5, 4, 999], ["Tape", 2, 1.25],
-                ["Total", "=SUM(B2:B5)", None, "=SUM(D2:D5)", None]]}]}
+    ], "rows": [["Pen", 10, 2.5], ["Ink", 3, 7, None], ["Pad", 5, 4, "=B4*C4+1"], ["Tape", 2, 1.25, 999],
+                ["Total", "=SUM(B2:B5)", None, "=SUM(D2:D4)", None]]}]}
     parsed = spreadsheet.parse_spec(spec)
     rows = parsed["sheets"][0]["rows"]
     assert [row[3] for row in rows[:2]] == [{"formula": "=B2*C2", "column": True}, {"formula": "=B3*C3", "column": True}]
-    assert rows[2][3] == {"formula": "=B4*C4", "column": True}, "the column formula wins over a typed value"
-    assert rows[4][3] == {"formula": "=SUM(D2:D5)"}, "a row's own formula (a total) is kept"
+    assert rows[2][3] == {"formula": "=B4*C4+1"}, "a row's own formula is kept"
+    assert rows[3][3] == {"formula": "=B5*C5", "column": True}, "the column formula wins over a typed value"
     assert rows[3][4] == {"formula": "=D5/$D$6", "column": True}, "absolute references stay"
+    assert rows[4][3] == {"formula": "=SUM(D2:D5)", "total": True} and rows[4][4] is None, "ARXSHIP's total row, not the model's"
     sheet = load_workbook(io.BytesIO(spreadsheet.build_xlsx(parsed)))["Stock"]
-    assert [sheet[f"D{row}"].value for row in range(2, 7)] == ["=B2*C2", "=B3*C3", "=B4*C4", "=B5*C5", "=SUM(D2:D5)"]
-    assert sheet["E6"].value == "=D6/$D$6"
+    assert [sheet[f"D{row}"].value for row in range(2, 7)] == ["=B2*C2", "=B3*C3", "=B4*C4+1", "=B5*C5", "=SUM(D2:D5)"]
+    assert sheet["E5"].value == "=D5/$D$6"
     assert spreadsheet.review(parsed)["sheets"][0]["formulas"][:2] == ["Value: =B2*C2 in every row", "Share: =D2/$D$6 in every row"]
 
     def reason(columns):
@@ -279,7 +282,62 @@ def a_column_formula_is_written_into_every_row():
     assert spreadsheet.JSON_SCHEMA["properties"]["sheets"]["items"]["properties"]["columns"]["items"]["properties"]["formula"] == {"type": "string"}
 
 
+def the_total_row_is_built_by_arxship_over_every_data_row():
+    spec = {"sheets": [{"name": "Anggaran", "columns": [
+        {"header": "Kategori", "type": "text"},
+        {"header": "Rencana", "type": "currency", "total": True},
+        {"header": "Realisasi", "type": "currency", "total": True},
+        {"header": "Selisih", "type": "currency", "formula": "=B2-C2", "total": True},
+        {"header": "Catatan", "type": "text"},
+        {"header": ": Total ", "type": "number"},
+    ], "rows": [["Sewa", 1000, 1000], ["Makan", 300, 340], ["Listrik", 200, 220], ["Transport", 150, 160],
+                ["Total", "=SUM(B2:B4)", "=SUM(C2:C4)", None]]}]}
+    parsed = spreadsheet.parse_spec(spec)
+    sheet = parsed["sheets"][0]
+    assert [c["header"] for c in sheet["columns"]][-1] == "Total", "stray punctuation is removed from headers"
+    assert len(sheet["rows"]) == 5, "the model's own total row is dropped and one is added"
+    total = sheet["rows"][-1]
+    assert total[0] == "Total"
+    assert total[1:4] == [{"formula": "=SUM(B2:B5)", "total": True}, {"formula": "=SUM(C2:C5)", "total": True},
+                          {"formula": "=SUM(D2:D5)", "total": True}], total
+    assert total[4] is None and total[5] is None, "columns not marked total stay empty"
+    book = load_workbook(io.BytesIO(spreadsheet.build_xlsx(parsed)))["Anggaran"]
+    assert book["A6"].value == "Total" and book["A6"].font.bold and book["B6"].value == "=SUM(B2:B5)"
+    assert book.auto_filter.ref == "A1:F5", "the filter covers the data rows only"
+    assert "Total row: Rencana, Realisasi, Selisih (rows 2-5)" in spreadsheet.review(parsed)["sheets"][0]["formulas"]
+
+    for label in ["Jumlah", "TOTAL", "Grand Total", "Subtotal", "Total Pengeluaran"]:
+        rows = spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": [
+            {"header": "Item", "type": "text"}, {"header": "Nilai", "type": "number", "total": True}],
+            "rows": [["a", 1], ["b", 2], [label, 99]]}]})["sheets"][0]["rows"]
+        assert [row[0] for row in rows] == ["a", "b", "Total"] and rows[-1][1]["formula"] == "=SUM(B2:B3)", (label, rows)
+    unmarked = spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": [
+        {"header": "Item", "type": "text"}, {"header": "Nilai", "type": "number"}],
+        "rows": [["a", 1], ["b", "=SUM(B2:B2)"]]}]})["sheets"][0]["rows"]
+    assert len(unmarked) == 1, "a row of only SUM formulas is a model total row and is dropped"
+    no_total = spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": [{"header": "Item", "type": "text"}],
+                                                   "rows": [["a"]]}]})["sheets"][0]["rows"]
+    assert no_total == [["a"]], "no column marked total: no total row"
+    for bad in [":", " - ", "..."]:
+        try:
+            spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": [{"header": bad, "type": "text"}], "rows": []}]})
+        except spreadsheet.SpecError as error:
+            assert "letters or digits" in str(error)
+        else:
+            raise AssertionError(f"header {bad!r} accepted")
+    try:
+        spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": [{"header": "Item", "type": "text", "total": True}], "rows": []}]})
+    except spreadsheet.SpecError as error:
+        assert "text column" in str(error)
+    else:
+        raise AssertionError("a text column was summed")
+    columns_schema = spreadsheet.JSON_SCHEMA["properties"]["sheets"]["items"]["properties"]["columns"]["items"]["properties"]
+    assert columns_schema["total"] == {"type": "boolean"}
+    assert "Do not write a total row" in spreadsheet.INSTRUCTIONS
+
+
 check("formulas: allowlist, no web, DDE, external or unknown references", formulas_are_checked)
+check("the total row is built by ARXSHIP over every data row", the_total_row_is_built_by_arxship_over_every_data_row)
 check("a column formula is written into every row", a_column_formula_is_written_into_every_row)
 check("text starting with = + - @ that is not a valid formula stays text", text_that_looks_like_a_formula_stays_text)
 check("bad specs are refused with a reason the model can use", bad_specs_are_refused_with_a_reason)

@@ -1,6 +1,8 @@
 # Drive Blockchain — brief dan usulan desain
 
-Status 2026-10-27: **hanya desain, belum ada kode, belum disetujui.** Brief di
+Status 2026-10-27: **desain dan urutan disetujui** (B3 lokal → OTS → B2 → B1 →
+drag dari Private → B4), dengan tambahan di bagian "Tambahan saat
+persetujuan". B3 tahap 1 (rantai lokal) sedang dikerjakan. Brief di
 bawah disalin apa adanya dari Naufal agar tidak hilang lagi. Usulan desainnya
 menyusul setelah brief.
 
@@ -293,3 +295,19 @@ Untuk tiap fitur: milestone kecil + test, file utama yang berubah, risiko
 5. **B2 D3** (drag dari Private).
 6. **B4** (toko blok), paling akhir karena risiko kehilangan datanya paling
    besar. Dimulai dari backup inkremental, yang hematnya paling nyata.
+
+## Tambahan saat persetujuan (Naufal, 2026-10-27)
+
+- **B1:**
+  - Mulai dengan PIN saja; Touch ID menyusul setelah ada code signing.
+  - Folder salinan sementara terdekripsi dikecualikan dari Spotlight
+    (`.noindex`/metadata), Time Machine (backup exclude), dan iCloud.
+  - UI menjelaskan bahwa aplikasi luar bisa menyimpan salinan AutoRecover
+    sendiri.
+  - Recovery key WAJIB dikonfirmasi (diketik ulang) sebelum Private Vault
+    aktif.
+- **B3:**
+  - Tambah "Export proof": kunci publik + rantai + file .ots + petunjuk
+    verifikasi dengan `ots verify`, agar pihak ketiga bisa memverifikasi
+    tanpa Arxship.
+  - Penambatan juga dipicu otomatis setiap kali backup dibuat.
