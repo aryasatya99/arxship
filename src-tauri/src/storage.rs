@@ -23,6 +23,8 @@ mod ai_budget;
 pub use ai_budget::AiBudget;
 #[path = "chain.rs"]
 mod chain;
+#[path = "anchor.rs"]
+pub(crate) mod anchor;
 pub use chain::{ChainEntry, ChainReport};
 pub use launch_sets::{LaunchItem, LaunchSet};
 // Vault backup and restore; Settings → Backup (commands/backup.rs).

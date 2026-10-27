@@ -8,7 +8,7 @@ pub mod backup;
 use crate::drive::DriveService;
 use crate::native_session;
 use crate::storage::{
-    AccountCreated, AgentActionInfo, AgentInfo, AutomationInfo, AutomationState,
+    AccountCreated, AgentActionInfo, AgentInfo, AutomationInfo, AutomationState, LocalStorageBackend,
     DriveWorkspace, DriveWorkspaceContext, FileSystemItem, FileVersion, ForkInfo, ForkRead,
     LogicalChangeEvent, MergeResult, RagSource, RestoreOutcome, StorageError, TrashItem,
     TriggerOutcome, VersionStatus, WorkspaceActivity, WorkspaceInfo, WorkspacePermission,
@@ -598,6 +598,60 @@ pub(crate) mod finder {
         change: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         audited(drive, token, "ai_provider_key", "drive", vec![("provider", quoted(provider))], change, |_| Vec::new())
+    }
+
+    /// B3 stage 2: anchoring in Bitcoin. Reading needs a session; turning
+    /// it on or off and exporting are audited (no host paths).
+    pub fn anchor_status(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+        config: &crate::storage::anchor::AnchorConfig,
+    ) -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+        private_read(drive, token, || vault.anchor_report(config, String::new()))
+    }
+
+    pub fn set_anchoring(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+        enabled: bool,
+    ) -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+        audited(drive, token, "anchoring", "drive", vec![("enabled", enabled.to_string())], || vault.set_anchoring(enabled), |_| Vec::new())?;
+        let config = crate::storage::anchor::AnchorConfig::production();
+        vault.anchor_report(&config, if enabled { "Anchoring is on.".into() } else { "Anchoring is off.".into() })
+    }
+
+    /// Anchor now, then do whatever else is due (upgrades, checks).
+    pub fn anchor_now(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+        config: &crate::storage::anchor::AnchorConfig,
+        now: i64,
+    ) -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+        signed_in(drive, token)?;
+        let report = vault.anchor_head(crate::storage::anchor::AnchorReason::Manual, config, now)?;
+        vault.anchor_maintenance(config, now);
+        vault.anchor_report(config, report.message)
+    }
+
+    /// The exported folder's name; it is written outside the vault.
+    pub fn export_chain_proof(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+        destination: &std::path::Path,
+        include_events: bool,
+        now: i64,
+    ) -> Result<String, StorageError> {
+        audited(
+            drive, token, "chain_export", "drive",
+            vec![("events", include_events.to_string())],
+            || vault.export_chain_proof(destination, include_events, now),
+            |_| Vec::new(),
+        )
+        .map(|folder| folder.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default())
     }
 
     /// The audit chain (B3): read-only, so not audited; a session is needed
@@ -1400,6 +1454,101 @@ pub async fn verify_chain() -> Result<crate::storage::ChainReport, StorageError>
     tauri::async_runtime::spawn_blocking(|| authorized(|token| finder::verify_chain(&DriveService::local()?, token)))
         .await
         .map_err(|_| StorageError::io("The audit chain cannot be read"))?
+}
+
+/// B3 stage 2: anchoring status for Settings and the chain panel.
+#[tauri::command]
+pub async fn anchor_status() -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        authorized(|token| {
+            finder::anchor_status(&DriveService::local()?, &LocalStorageBackend::new()?, token, &crate::storage::anchor::AnchorConfig::production())
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("Anchoring cannot be read"))?
+}
+
+#[tauri::command]
+pub async fn set_anchoring(enabled: bool) -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| finder::set_anchoring(&DriveService::local()?, &LocalStorageBackend::new()?, token, enabled))
+    })
+    .await
+    .map_err(|_| StorageError::io("Anchoring cannot be changed"))?
+}
+
+/// "Anchor now": contacts only the calendars and explorers in anchoring.json.
+#[tauri::command]
+pub async fn anchor_now() -> Result<crate::storage::anchor::AnchorReport, StorageError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        authorized(|token| {
+            finder::anchor_now(
+                &DriveService::local()?,
+                &LocalStorageBackend::new()?,
+                token,
+                &crate::storage::anchor::AnchorConfig::production(),
+                chrono::Utc::now().timestamp(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("Anchoring did not finish"))?
+}
+
+/// Export proof: a folder picked here (the window never sees the path).
+#[tauri::command]
+pub async fn export_chain_proof(app: tauri::AppHandle, include_events: bool) -> Result<Option<String>, StorageError> {
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "chain_export", "drive", Vec::new())?;
+    let mut dialog = app.dialog().file().set_title("Export the audit chain proof to…");
+    if let Some(folder) = dirs::document_dir() {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let destination = picked.into_path().map_err(|_| StorageError::invalid_path("Choose a folder on this Mac"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| {
+            finder::export_chain_proof(
+                &DriveService::local()?,
+                &LocalStorageBackend::new()?,
+                token,
+                &destination,
+                include_events,
+                chrono::Utc::now().timestamp(),
+            )
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The proof could not be exported"))?
+    .map(Some)
+}
+
+/// The anchoring schedule: every 10 minutes while the app runs and someone
+/// is signed in, do what is due (the daily anchor, upgrades, checks). Off
+/// unless the person turned anchoring on.
+pub fn start_anchor_scheduler() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+        if native_session::ACTIVE.is_active() {
+            if let Ok(vault) = LocalStorageBackend::new() {
+                vault.anchor_maintenance(&crate::storage::anchor::AnchorConfig::production(), chrono::Utc::now().timestamp());
+            }
+        }
+    });
+}
+
+/// After a backup: anchor the head that records it (when anchoring is on).
+pub(crate) fn anchor_after_backup() {
+    std::thread::spawn(|| {
+        if native_session::ACTIVE.is_active() {
+            if let Ok(vault) = LocalStorageBackend::new() {
+                let config = crate::storage::anchor::AnchorConfig::production();
+                let _ = vault.anchor_head(crate::storage::anchor::AnchorReason::Backup, &config, chrono::Utc::now().timestamp());
+            }
+        }
+    });
 }
 
 /// F4-M2: the Claude limits, model and this month's spending.
@@ -2926,6 +3075,36 @@ mod tests {
         assert!(report.ok, "{report:?}");
         assert!(finder::chain_view(&drive, "not-a-session", None).is_err());
         assert!(finder::verify_chain(&drive, "not-a-session").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn anchoring_is_turned_on_and_exported_only_in_a_session_and_audited() {
+        use crate::storage::anchor::AnchorConfig;
+        let (base, drive, owner) = phase3_fixture();
+        let vault = LocalStorageBackend::with_root(base.join("vault"));
+        let offline = AnchorConfig {
+            calendars: vec!["http://127.0.0.1:9".into(), "http://127.0.0.1:10".into()],
+            explorers: vec!["http://127.0.0.1:11".into(), "http://127.0.0.1:12".into()],
+            min_calendars: 2,
+            loopback_http: true,
+        };
+        assert!(!finder::anchor_status(&drive, &vault, &owner, &offline).unwrap().enabled, "off by default");
+        let off = finder::anchor_now(&drive, &vault, &owner, &offline, 1_800_000_000).unwrap_err();
+        assert!(off.message.contains("Anchoring is off"), "{}", off.message);
+        assert!(finder::set_anchoring(&drive, &vault, "not-a-session", true).is_err());
+        assert!(finder::set_anchoring(&drive, &vault, &owner, true).unwrap().enabled);
+        let queued = finder::anchor_now(&drive, &vault, &owner, &offline, 1_800_000_000).unwrap();
+        assert!(queued.message.contains("queued"), "offline: queued, {}", queued.message);
+
+        let outside = base.join("Documents");
+        let folder = finder::export_chain_proof(&drive, &vault, &owner, &outside, false, 1_800_000_100).unwrap();
+        assert!(folder.starts_with("ARXSHIP-chain-proof-"), "{folder}");
+        assert!(finder::export_chain_proof(&drive, &vault, "not-a-session", &outside, false, 1_800_000_200).is_err());
+        let audit = fs::read_to_string(base.join("vault/metadata/identity/audit.log")).unwrap();
+        assert!(audit.contains("mutation=anchoring") && audit.contains("enabled=true"), "{audit}");
+        assert!(audit.contains("mutation=chain_export") && audit.contains("events=false"));
+        assert!(!audit.contains(base.to_str().unwrap()), "no host path in the audit log");
         let _ = fs::remove_dir_all(&base);
     }
 

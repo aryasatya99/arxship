@@ -1,0 +1,13 @@
+{
+  "_comment": "B3 stage 2: the only hosts the anchoring module may contact. HTTPS only. Calendars receive a 32-byte hash; explorers are asked for Bitcoin block headers. Change only with review.",
+  "calendars": [
+    "https://alice.btc.calendar.opentimestamps.org",
+    "https://bob.btc.calendar.opentimestamps.org",
+    "https://finney.calendar.eternitywall.com"
+  ],
+  "explorers": [
+    "https://mempool.space",
+    "https://blockstream.info"
+  ],
+  "min_calendars": 2
+}

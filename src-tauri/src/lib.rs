@@ -16,6 +16,7 @@ mod storage;
 mod watcher;
 mod apps;
 mod office;
+mod ots;
 mod keychain;
 mod provider_keys;
 
@@ -43,6 +44,8 @@ pub fn run() {
             watcher::set_emitter(Box::new(move |changes| {
                 let _ = handle.emit("drive-items-changed", changes);
             }));
+            // B3: anchoring in Bitcoin, only when the person turned it on.
+            commands::start_anchor_scheduler();
             Ok(())
         })
         .manage(commands::PendingNativeDrop::new())
@@ -92,6 +95,10 @@ pub fn run() {
             commands::set_ai_budget,
             commands::chain_view,
             commands::verify_chain,
+            commands::anchor_status,
+            commands::set_anchoring,
+            commands::anchor_now,
+            commands::export_chain_proof,
             commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,

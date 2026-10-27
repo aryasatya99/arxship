@@ -85,6 +85,14 @@ export function installTauriMock(): void {
       ok: true, blocks: 3, head: "ab".repeat(32), problem: null as null | { block: number; reason: string }, key_changes: [] as number[],
       message: "Chain verified: 3 blocks, every signature and link checked, the audit log matches.",
     },
+    /** Anchoring in Bitcoin (B3 stage 2): off until turned on. */
+    anchoring: {
+      enabled: false,
+      message: "",
+      calendars: ["https://alice.btc.calendar.opentimestamps.org", "https://bob.btc.calendar.opentimestamps.org", "https://finney.calendar.eternitywall.com"],
+      explorers: ["https://mempool.space", "https://blockstream.info"],
+      anchors: [] as { head: number; status: string; created: number; reason: string; calendars: number; last_error: string }[],
+    },
     /** The Claude limits and this month's spending Rust keeps in the vault. */
     aiBudget: { per_request_usd: 0.5, monthly_usd: 10, model: "claude-sonnet-5-5", month: "2026-10", spent_usd: 1.25 },
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
@@ -287,6 +295,17 @@ export function installTauriMock(): void {
         .map(({ path: _path, ...entry }) => entry);
     },
     verify_chain: () => ({ ...state.chainReport }),
+    anchor_status: () => ({ ...state.anchoring, message: "" }),
+    set_anchoring: (args) => {
+      state.anchoring.enabled = Boolean(args.enabled);
+      return { ...state.anchoring, message: state.anchoring.enabled ? "Anchoring is on." : "Anchoring is off." };
+    },
+    anchor_now: () => {
+      if (!state.anchoring.enabled) throw { code: "invalid_path", message: "Anchoring is off. Turn it on in Settings → Audit Chain." };
+      state.anchoring.anchors = [{ head: 6, status: "Pending Bitcoin", created: 1_800_000_000, reason: "manual", calendars: 2, last_error: "" }];
+      return { ...state.anchoring, message: "Block #6 was sent to 2 calendar(s); Bitcoin confirmation takes a few hours." };
+    },
+    export_chain_proof: () => "ARXSHIP-chain-proof-20261027-120000",
     ai_budget_status: () => ({ ...state.aiBudget }),
     set_ai_budget: (args) => {
       state.aiBudget = { ...state.aiBudget, per_request_usd: Number(args.perRequestUsd), monthly_usd: Number(args.monthlyUsd), model: String(args.model) };

@@ -281,6 +281,7 @@ import {
   type ProviderStatus,
 } from "./providers.ts";
 import { chainRows, verifyText, type ChainEntry, type ChainReport } from "./chainView.ts";
+import { anchorStatusText, exportedText, hostsText, type AnchorReport } from "./anchoring.ts";
 import {
   CLAUDE_MODELS,
   PRICES_CHECKED,
@@ -5664,6 +5665,56 @@ async function openChainPanel(item: FileSystemItem | null = null) {
   }
 }
 
+/** B3 stage 2: Export Proof; Rust asks where, the window never sees the path. */
+async function exportChainProof() {
+  const includeEvents = document.querySelector<HTMLInputElement>("#export-events")?.checked ?? false;
+  settingsTextIn("#chain-message", "Exporting…");
+  try {
+    const folder = await invoke<string | null>("export_chain_proof", { includeEvents });
+    settingsTextIn("#chain-message", exportedText(folder, includeEvents));
+  } catch (error) {
+    settingsTextIn("#chain-message", errorText(error));
+  }
+}
+
+function renderAnchoring(report: AnchorReport) {
+  const toggle = document.querySelector<HTMLInputElement>("#anchor-enabled");
+  if (toggle) toggle.checked = report.enabled;
+  const now = document.querySelector<HTMLButtonElement>("#anchor-now");
+  if (now) now.disabled = !report.enabled;
+  settingsText("#anchor-status", anchorStatusText(report));
+  settingsText("#anchor-hosts", hostsText(report));
+}
+
+async function refreshAnchoring() {
+  try {
+    renderAnchoring(await invoke<AnchorReport>("anchor_status"));
+  } catch (error) {
+    settingsText("#anchor-status", errorText(error));
+  }
+}
+
+async function setAnchoring(enabled: boolean) {
+  try {
+    renderAnchoring(await invoke<AnchorReport>("set_anchoring", { enabled }));
+  } catch (error) {
+    settingsText("#anchor-status", errorText(error));
+    void refreshAnchoring();
+  }
+}
+
+async function anchorNow() {
+  const button = document.querySelector<HTMLButtonElement>("#anchor-now");
+  if (button) button.disabled = true;
+  settingsText("#anchor-status", "Sending the chain's newest hash to the calendars…");
+  try {
+    renderAnchoring(await invoke<AnchorReport>("anchor_now"));
+  } catch (error) {
+    settingsText("#anchor-status", errorText(error));
+    if (button) button.disabled = false;
+  }
+}
+
 async function verifyChain() {
   settingsTextIn("#chain-message", "Checking every block…");
   try {
@@ -5974,6 +6025,11 @@ function setupShell() {
   document.querySelector("#more-chain")?.addEventListener("click", () => void openChainPanel());
   document.querySelector("#close-chain")?.addEventListener("click", () => document.querySelector("#chain-panel")?.classList.remove("visible"));
   document.querySelector("#chain-verify")?.addEventListener("click", () => void verifyChain());
+  document.querySelector("#chain-export")?.addEventListener("click", () => void exportChainProof());
+  document.querySelector<HTMLInputElement>("#anchor-enabled")?.addEventListener("change", (event) => {
+    void setAnchoring((event.target as HTMLInputElement).checked);
+  });
+  document.querySelector("#anchor-now")?.addEventListener("click", () => void anchorNow());
   document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 
@@ -7023,6 +7079,7 @@ async function refreshBackupStatus(): Promise<void> {
   await refreshVersionStorage();
   await refreshClaudeKey();
   await refreshClaudeBudget();
+  await refreshAnchoring();
 }
 
 type KeyStatus = { provider: string; configured: boolean; last4: string };

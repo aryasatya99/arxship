@@ -32,7 +32,6 @@ use zeroize::Zeroizing;
 const KEYCHAIN_SERVICE: &str = "ARXSHIP Chain Key";
 const VERSION: &str = "arxship-chain-v1";
 const GENESIS_PREV: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-pub const LOCAL_ONLY: &str = "Local only";
 
 /// One writer at a time, from before an audit line to its block.
 static CHAIN_LOCK: Mutex<()> = Mutex::new(());
@@ -111,8 +110,14 @@ fn key_id(key: &VerifyingKey) -> String {
     hex(key.as_bytes())[..16].to_string()
 }
 
+/// The exact bytes a block's hash is the SHA-256 of (and an anchor's proof
+/// is over): `ots verify` checks this text as a file.
+pub fn block_preimage(block: &Block) -> String {
+    format!("{VERSION}\n{}\n{}\n{}\n{}\n{}", block.n, block.time, block.event, block.prev, block.key)
+}
+
 pub fn block_hash(block: &Block) -> String {
-    sha256_hex(format!("{VERSION}\n{}\n{}\n{}\n{}\n{}", block.n, block.time, block.event, block.prev, block.key).as_bytes())
+    sha256_hex(block_preimage(block).as_bytes())
 }
 
 fn now() -> String {
@@ -139,6 +144,23 @@ fn list_field(text: &str, key: &str) -> Vec<String> {
         .next()
         .and_then(Result::ok)
         .unwrap_or_default()
+}
+
+/// Device public keys named in the chain: (block, key id, hex key).
+pub(super) fn chain_keys(blocks: &[String], events: &[String]) -> Vec<(u64, String, String)> {
+    let texts: HashMap<u64, String> = events
+        .iter()
+        .filter_map(|line| serde_json::from_str::<EventRecord>(line).ok())
+        .map(|record| (record.n, record.text))
+        .collect();
+    blocks
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Block>(line).ok())
+        .filter_map(|block| {
+            let text = texts.get(&block.n)?;
+            is_chain_event(text).then(|| field(text, "public_key")).flatten().map(|key| (block.n, block.key.clone(), key))
+        })
+        .collect()
 }
 
 /// What an event is: the audit line's mutation, or the chain's own.
@@ -291,7 +313,7 @@ impl LocalStorageBackend {
         }
     }
 
-    fn chain_files(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
+    pub(super) fn chain_files(&self) -> Result<(Vec<String>, Vec<String>), StorageError> {
         let dir = self.ensure_vault_child("metadata")?.join("chain");
         Ok((read_lines(&dir.join("blocks.jsonl")), read_lines(&dir.join("events.jsonl"))))
     }
@@ -305,6 +327,7 @@ impl LocalStorageBackend {
             .filter_map(|line| serde_json::from_str::<EventRecord>(line).ok())
             .map(|record| (record.n, record.text))
             .collect();
+        let anchors = self.anchor_state().map(|state| state.anchors).unwrap_or_default();
         let mut names: HashSet<String> = path.map(|path| HashSet::from([path.to_string()])).unwrap_or_default();
         let mut entries = Vec::new();
         for line in blocks.iter().rev() {
@@ -334,7 +357,7 @@ impl LocalStorageBackend {
                 hash: block.hash.chars().take(12).collect(),
                 mutation: mutation_of(&text),
                 result: field(&text, "result").unwrap_or_default(),
-                anchor: LOCAL_ONLY.to_string(),
+                anchor: super::anchor::label_for(block.n, &anchors),
             });
         }
         Ok(entries)

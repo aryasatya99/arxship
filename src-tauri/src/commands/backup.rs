@@ -123,6 +123,8 @@ pub async fn start_vault_backup(
         if let Some(folder) = folder {
             remember_folder(&app, &folder);
         }
+        // B3: a backup also anchors the chain head that records it.
+        super::anchor_after_backup();
     }
     result
 }

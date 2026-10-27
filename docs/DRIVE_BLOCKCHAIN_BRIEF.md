@@ -14,8 +14,14 @@ persetujuan".
   disisipi, blok terakhir dibuang, peristiwa atau baris audit diubah, dan
   kunci hilang.
 
-Yang belum: OTS, Export proof, dan penambatan saat backup (tahap
-berikutnya). Brief di
+**B3 tahap 2 (OpenTimestamps) selesai 2026-10-27.** Isinya:
+- `src-tauri/src/ots.rs`: format `.ots` buatan sendiri, identik byte demi
+  byte dengan library referensi.
+- `src-tauri/src/anchor.rs`: calendar, upgrade, verifikasi dua explorer,
+  jadwal, dan Export proof.
+- `src-tauri/anchoring.json`: daftar host.
+
+Lihat docs/AUDIT_CHAIN.md. Brief di
 bawah disalin apa adanya dari Naufal agar tidak hilang lagi. Usulan desainnya
 menyusul setelah brief.
 

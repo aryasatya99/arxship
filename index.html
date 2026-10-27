@@ -318,10 +318,12 @@
           </div>
           <div class="version-sheet-body">
             <p id="chain-scope" class="version-empty"></p>
-            <p class="version-empty">Each Drive change is a block that holds the hash of the one before it, signed with this Mac's key. "Local only": not yet anchored in Bitcoin, so whoever controls this Mac could still rewrite it. The chain proves the history; it does not hide files from someone using this Mac.</p>
+            <p class="version-empty">Each Drive change is a block that holds the hash of the one before it, signed with this Mac's key. "Local only": not yet anchored in Bitcoin, so whoever controls this Mac could still rewrite it; anchoring is in Settings → Audit Chain. The chain proves the history; it does not hide files from someone using this Mac.</p>
             <div id="chain-list" class="chain-list" role="list"></div>
             <p id="chain-message" class="version-empty" role="status"></p>
             <button id="chain-verify" class="secondary-button" type="button">Verify Chain</button>
+            <label class="settings-check"><input id="export-events" type="checkbox" /> Include event details (they name files)</label>
+            <button id="chain-export" class="secondary-button" type="button">Export Proof…</button>
           </div>
         </section>
       </div>
@@ -509,6 +511,12 @@
               <p id="claude-budget-message" class="version-empty" role="status"></p>
               <p id="claude-spent" class="version-empty" role="status"></p>
               <p id="claude-prices" class="version-empty"></p>
+              <h3 class="settings-heading">Audit Chain</h3>
+              <label class="settings-check"><input id="anchor-enabled" type="checkbox" /> Anchor to Bitcoin (OpenTimestamps)</label>
+              <p id="anchor-explainer" class="version-empty">Off unless you turn it on. Then ARXSHIP sends only a 32-byte hash of the audit chain's newest block (never file contents, file names, or who you are) to the OpenTimestamps calendars below: once a day while ARXSHIP runs, after each backup, and when you choose Anchor Now. The calendars can see this Mac's IP address. Bitcoin confirms an anchor within hours; ARXSHIP then checks the block with two explorers, so without your own Bitcoin node that check relies on them.</p>
+              <p id="anchor-hosts" class="version-empty"></p>
+              <button id="anchor-now" class="secondary-button" type="button" disabled>Anchor Now</button>
+              <p id="anchor-status" class="version-empty" role="status"></p>
               <h3 class="settings-heading">Version History</h3>
               <p class="version-empty">Before ARXSHIP opens a Drive file in another app, it saves the file as a version, so changes made there can be undone.</p>
               <p id="version-retention" class="version-empty"></p>

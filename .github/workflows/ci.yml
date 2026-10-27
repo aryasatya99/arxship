@@ -54,6 +54,10 @@ jobs:
               - scripts/uvicorn_log.json
               - backend/ruff.toml
               - backend/requirements-dev.lock
+              # Read by backend tests: Claude prices (test_claude_provider.py)
+              # and the OpenTimestamps fixtures (test_ots_crosscheck.py).
+              - src/claudeBudget.ts
+              - src-tauri/tests/fixtures/ots/**
             web:
               - *ci
               - src/**
@@ -97,9 +101,12 @@ jobs:
           cache-dependency-path: |
             backend/requirements.lock
             backend/requirements-office.lock
+            backend/requirements-ots-test.lock
       - run: pip install -r backend/requirements.lock -r backend/requirements-dev.lock
       # Office template packages (F4), checked against their PyPI hashes.
       - run: pip install --require-hashes -r backend/requirements-office.lock
+      # The OpenTimestamps reference library, for the cross-check test only.
+      - run: pip install --require-hashes -r backend/requirements-ots-test.lock
       - name: Lint (ruff)
         run: scripts/test_all.sh --only ruff
       - name: Roles, privileges, and migrations (through test_guard)
