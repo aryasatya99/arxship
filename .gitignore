@@ -49,3 +49,8 @@ backend/.testdb/
 test-results/
 playwright-report/
 blob-report/
+
+# Worktrees link these to the main checkout; never commit the links.
+node_modules
+backend/.venv
+backend/.testdb
