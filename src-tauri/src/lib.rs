@@ -15,6 +15,7 @@ mod remote;
 mod storage;
 mod watcher;
 mod apps;
+mod drag_out;
 mod office;
 mod ots;
 mod keychain;
@@ -52,9 +53,12 @@ pub fn run() {
         .manage(commands::backup::BackupTargets::default())
         .on_webview_event(|webview, event| {
             if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                // B2: the file ARXSHIP is dragging out, dropped back on its
+                // own window, is not an import.
+                let own = drag_out::is_own_drag(paths);
                 webview
                     .state::<commands::PendingNativeDrop>()
-                    .store(paths.clone());
+                    .store(if own { Vec::new() } else { paths.clone() });
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -99,6 +103,7 @@ pub fn run() {
             commands::set_anchoring,
             commands::anchor_now,
             commands::export_chain_proof,
+            commands::start_drag_out,
             commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,

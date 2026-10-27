@@ -303,3 +303,15 @@ export function planDriveMove(
     destination,
   );
 }
+
+/** B2: a drag in the window has left it (past any edge). */
+export function leftWindow(x: number, y: number, width: number, height: number): boolean {
+  return x < 0 || y < 0 || x >= width || y >= height;
+}
+
+/** B2: what the other app received from a drag out. */
+export function dragOutText(kind: string, name: string): string {
+  return kind === "version"
+    ? `Dragged a read-only copy of a version of “${name}”.`
+    : `Dragged “${name}” out as a copy. A version was saved first.`;
+}

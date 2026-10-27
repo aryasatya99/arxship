@@ -21,7 +21,18 @@ persetujuan".
   jadwal, dan Export proof.
 - `src-tauri/anchoring.json`: daftar host.
 
-Lihat docs/AUDIT_CHAIN.md. Brief di
+Lihat docs/AUDIT_CHAIN.md.
+
+**B2 (drag keluar) selesai 2026-10-27.** Isinya:
+- `src-tauri/src/drag_out.rs`: NSDraggingSource dengan operasi Copy saja,
+  pengubah keyboard diabaikan.
+- `DriveService::prepare_drag_out`: versi lebih dulu; versi diseret sebagai
+  salinan read-only.
+- Drop balik ke ARXSHIP tidak dianggap impor.
+
+**Urutan diperbarui (Naufal, 2026-10-27):** B2 → L1 (seed phrase) → B1 →
+drag dari Private → B4 → L4 (jaringan node milik sendiri) → L5 (open source
++ reproducible build). Brief di
 bawah disalin apa adanya dari Naufal agar tidak hilang lagi. Usulan desainnya
 menyusul setelah brief.
 

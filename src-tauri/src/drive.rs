@@ -38,6 +38,49 @@ pub struct OpenResult {
     pub relative_path: String,
 }
 
+/// A file a drag out of ARXSHIP hands over (B2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DragOutFile {
+    pub path: std::path::PathBuf,
+    /// "file" (the Drive file itself) or "version" (a read-only copy).
+    pub kind: &'static str,
+}
+
+/// A version's bytes as a read-only file in its own folder of `cache`.
+/// Copies from earlier drags that are over a day old are removed first.
+fn write_version_copy(cache: &std::path::Path, relative_path: &str, created_unix: u64, bytes: &[u8], now: i64) -> Result<std::path::PathBuf, StorageError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let failed = || StorageError::io("The version copy could not be made");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(cache).map_err(|_| failed())?;
+    for entry in std::fs::read_dir(cache).map_err(|_| failed())?.flatten() {
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|age| age.as_secs() as i64);
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) && modified.is_some_and(|time| now - time > 86_400) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    let mut random = [0u8; 8];
+    getrandom::fill(&mut random).map_err(|_| failed())?;
+    let folder = cache.join(random.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+    std::fs::DirBuilder::new().mode(0o700).create(&folder).map_err(|_| failed())?;
+    let name = relative_path.rsplit('/').next().unwrap_or("file");
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let when = chrono::DateTime::from_timestamp(created_unix as i64, 0)
+        .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H.%M").to_string())
+        .unwrap_or_default();
+    let path = folder.join(format!("{stem} (version {when}){extension}"));
+    std::fs::write(&path, bytes).map_err(|_| failed())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).map_err(|_| failed())?;
+    Ok(path)
+}
+
 impl DriveService {
     pub fn new(backend: Box<dyn StorageBackend>) -> Self {
         Self { backend }
@@ -403,6 +446,50 @@ impl DriveService {
 
     pub fn set_version_auto_cleanup(&self, enabled: bool) -> Result<(), StorageError> {
         self.backend.set_version_auto_cleanup(enabled)
+    }
+
+    /// B2: what a drag out of ARXSHIP hands to the other app, always as a
+    /// copy (the drag offers only the Copy operation).
+    /// - A Drive file: its real path, after a version of it is saved (no
+    ///   version, no drag) and with its folder watched, as for Open With.
+    /// - A version: a read-only copy in `cache` named "name (version date).ext";
+    ///   the version store itself is never handed out.
+    /// Trash items, folders, and places outside ARXSHIP Drive are refused.
+    pub fn prepare_drag_out(
+        &self,
+        location: &str,
+        relative_path: &str,
+        version_id: Option<&str>,
+        cache: &std::path::Path,
+        now: i64,
+    ) -> Result<DragOutFile, StorageError> {
+        match location {
+            "drive" => {}
+            "trash" => return Err(StorageError::unsupported("Items in Trash cannot be dragged out")),
+            _ => return Err(StorageError::unsupported("Only ARXSHIP Drive files can be dragged out")),
+        }
+        if let Some(version_id) = version_id {
+            let version = self
+                .list_versions(location, relative_path)?
+                .into_iter()
+                .find(|version| version.id == version_id)
+                .ok_or_else(|| StorageError::not_found("That version no longer exists"))?;
+            let bytes = self.read_version(location, relative_path, version_id)?;
+            return write_version_copy(cache, relative_path, version.created_unix, &bytes, now).map(|path| DragOutFile { path, kind: "version" });
+        }
+        match self.backend.prepare_open(location, relative_path)? {
+            OpenIntent::Navigate { .. } => Err(StorageError::unsupported("A folder cannot be dragged out; open it in Finder instead")),
+            OpenIntent::OpenFile { path, .. } => {
+                // The other app may change the file: keep its bytes first.
+                self.backend
+                    .snapshot_opened_file(&path)
+                    .map_err(|err| StorageError::new(err.code, "Not dragged: ARXSHIP could not save a version of the file first."))?;
+                if let Some(folder) = path.parent() {
+                    let _ = crate::watcher::global().watch_folder(folder);
+                }
+                Ok(DragOutFile { path, kind: "file" })
+            }
+        }
     }
 
     pub fn list_versions(

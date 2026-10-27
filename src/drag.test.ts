@@ -1,5 +1,7 @@
 import { initialHistory, type HistoryStacks } from "./navigation.ts";
 import {
+  dragOutText,
+  leftWindow,
   createInternalDrag,
   finishDrop,
   parseInternalDrag,
@@ -245,6 +247,18 @@ test("Drive drags plan real moves, no-ops, and refusals", () => {
     assert(planDriveMove(file, { location: "drive", relativePath: bad }).action === "reject", `path ${bad}`);
   }
   assert(planDriveMove(file, { error: "Drop target is not a folder" }).action === "reject", "file target refused");
+});
+
+test("a drag leaves the window past any edge", () => {
+  assert(!leftWindow(10, 10, 800, 600), "inside");
+  for (const [x, y] of [[-1, 10], [10, -1], [800, 10], [10, 600]]) {
+    assert(leftWindow(x, y, 800, 600), `outside at ${x},${y}`);
+  }
+});
+
+test("a drag out says what the other app received", () => {
+  assert(dragOutText("file", "plan.txt") === "Dragged “plan.txt” out as a copy. A version was saved first.", dragOutText("file", "plan.txt"));
+  assert(dragOutText("version", "plan.txt") === "Dragged a read-only copy of a version of “plan.txt”.", "version");
 });
 
 console.log(`${passed} passed`);

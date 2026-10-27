@@ -306,6 +306,13 @@ export function installTauriMock(): void {
       return { ...state.anchoring, message: "Block #6 was sent to 2 calendar(s); Bitcoin confirmation takes a few hours." };
     },
     export_chain_proof: () => "ARXSHIP-chain-proof-20261027-120000",
+    start_drag_out: (args) => (args.versionId ? "version" : "file"),
+    list_file_versions: () => [
+      { id: "v_newer", sha256: "b".repeat(64), size_bytes: 120, created_unix: 1_800_000_500 },
+      { id: "v_older", sha256: "a".repeat(64), size_bytes: 100, created_unix: 1_800_000_000 },
+    ],
+    file_version_status: () => ({ state: "current", latest_id: "v_newer", current_sha256: "b".repeat(64), size_bytes: 120 }),
+    read_file_version: () => [104, 105],
     ai_budget_status: () => ({ ...state.aiBudget }),
     set_ai_budget: (args) => {
       state.aiBudget = { ...state.aiBudget, per_request_usd: Number(args.perRequestUsd), monthly_usd: Number(args.monthlyUsd), model: String(args.model) };

@@ -48,6 +48,8 @@ import {
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  dragOutText,
+  leftWindow,
   planDriveMove,
   planFinderImport,
   resolveDropDestination,
@@ -2583,6 +2585,19 @@ function renderVersionPanel(
     button.addEventListener("click", () => {
       void selectVersionPreview(item, versions, row.id);
     });
+    if (resultLocation(item) === "drive") {
+      button.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        versionDrag = {
+          relativePath: item.relative_path,
+          name: item.name,
+          versionId: row.id,
+          pointerId: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+        };
+      });
+    }
     list.appendChild(button);
   }
 
@@ -4733,6 +4748,22 @@ type PointerDrag = {
 
 let pointerDrag: PointerDrag | null = null;
 let suppressNextClick = false;
+/** B2: a native drag out is under way (a drop back here is not an import). */
+let dragOutActive = false;
+/** B2: a version row pressed in Version History, until it leaves the window. */
+let versionDrag: { relativePath: string; name: string; versionId: string; pointerId: number; startX: number; startY: number } | null = null;
+
+/** B2: the drag left the window; Rust continues it as a native drag out. */
+async function startDragOut(relativePath: string, name: string, versionId: string | null) {
+  dragOutActive = true;
+  try {
+    const kind = await invoke<string>("start_drag_out", { relativePath, versionId });
+    if (statusEl) statusEl.textContent = dragOutText(kind, name);
+  } catch (error) {
+    dragOutActive = false;
+    if (statusEl) statusEl.textContent = errorText(error);
+  }
+}
 const DRAG_THRESHOLD = 5;
 
 function clearDropTargets() {
@@ -4851,6 +4882,17 @@ function setupPointerDrag() {
       hideContextMenu();
     }
 
+    if (leftWindow(event.clientX, event.clientY, window.innerWidth, window.innerHeight)) {
+      // Out of the window: a file continues as a native drag (a copy);
+      // a folder stays an in-app drag.
+      if (drag.item.kind === "file") {
+        const { relativePath, name } = drag.item;
+        endPointerDrag();
+        void startDragOut(relativePath, name, null);
+        return;
+      }
+    }
+
     drag.ghost.style.left = `${event.clientX + 12}px`;
     drag.ghost.style.top = `${event.clientY + 10}px`;
     showDropTarget(drag, dropTargetAt(event.clientX, event.clientY));
@@ -4870,6 +4912,22 @@ function setupPointerDrag() {
     }, 0);
     void finishPointerDrag(drag);
   });
+
+  // B2: a version row dragged out of the window becomes a read-only copy.
+  document.addEventListener("pointermove", (event) => {
+    const drag = versionDrag;
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < DRAG_THRESHOLD) return;
+    if (!leftWindow(event.clientX, event.clientY, window.innerWidth, window.innerHeight)) return;
+    versionDrag = null;
+    void startDragOut(drag.relativePath, drag.name, drag.versionId);
+  });
+  document.addEventListener("pointerup", () => {
+    versionDrag = null;
+  });
+  document.addEventListener("pointerdown", () => {
+    dragOutActive = false;
+  }, true);
 
   document.addEventListener("pointercancel", endPointerDrag);
   window.addEventListener("blur", endPointerDrag);
@@ -4920,6 +4978,16 @@ function setupDragAndDrop() {
   try {
     void getCurrentWebview()
       .onDragDropEvent((event) => {
+        // B2: our own drag out over our window: no highlight, no import.
+        if (dragOutActive) {
+          if (event.payload.type === "drop") {
+            dragOutActive = false;
+            clearDropHighlight();
+            if (statusEl) statusEl.textContent = "Dropped back on ARXSHIP: nothing was imported.";
+          }
+          return;
+        }
+
         if (event.payload.type === "leave") {
           clearDropHighlight();
           return;

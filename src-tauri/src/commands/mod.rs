@@ -600,6 +600,25 @@ pub(crate) mod finder {
         audited(drive, token, "ai_provider_key", "drive", vec![("provider", quoted(provider))], change, |_| Vec::new())
     }
 
+    /// B2: a drag out of ARXSHIP. One audit line with the logical path and
+    /// the version (or "-"), never the host path of a copy.
+    pub fn drag_out(
+        drive: &DriveService,
+        token: &str,
+        location: &str,
+        path: &str,
+        version_id: Option<&str>,
+        cache: &std::path::Path,
+        now: i64,
+    ) -> Result<crate::drive::DragOutFile, StorageError> {
+        audited(
+            drive, token, "drag_out", location,
+            vec![("path", quoted(path)), ("version", quoted(version_id.unwrap_or("-")))],
+            || drive.prepare_drag_out(location, path, version_id, cache, now),
+            |out| vec![("kind", out.kind.to_string())],
+        )
+    }
+
     /// B3 stage 2: anchoring in Bitcoin. Reading needs a session; turning
     /// it on or off and exporting are audited (no host paths).
     pub fn anchor_status(
@@ -1454,6 +1473,35 @@ pub async fn verify_chain() -> Result<crate::storage::ChainReport, StorageError>
     tauri::async_runtime::spawn_blocking(|| authorized(|token| finder::verify_chain(&DriveService::local()?, token)))
         .await
         .map_err(|_| StorageError::io("The audit chain cannot be read"))?
+}
+
+/// B2: the drag in the window left it; continue as a native drag of the
+/// file (a version first) or of a read-only copy of a version. "file" or
+/// "version" tells the window which.
+#[tauri::command]
+pub async fn start_drag_out(
+    window: tauri::WebviewWindow,
+    relative_path: String,
+    version_id: Option<String>,
+) -> Result<String, StorageError> {
+    let cache = drag_out_cache();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| {
+            finder::drag_out(&DriveService::local()?, token, "drive", &relative_path, version_id.as_deref(), &cache, chrono::Utc::now().timestamp())
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The drag could not start"))??;
+    crate::drag_out::start(&window, &prepared.path)?;
+    Ok(prepared.kind.to_string())
+}
+
+/// Read-only copies of versions being dragged out (app cache, not the vault).
+fn drag_out_cache() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("com.naufalaryasatya.arxship")
+        .join("drag-out")
 }
 
 /// B3 stage 2: anchoring status for Settings and the chain panel.
@@ -3075,6 +3123,48 @@ mod tests {
         assert!(report.ok, "{report:?}");
         assert!(finder::chain_view(&drive, "not-a-session", None).is_err());
         assert!(finder::verify_chain(&drive, "not-a-session").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_drive_file_is_dragged_out_only_after_a_version_and_a_version_as_a_read_only_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, drive, owner) = phase3_fixture();
+        let cache = base.join("drag-cache");
+        let before = drive.list_versions("drive", "Plans/plan.txt").unwrap().len();
+        let out = finder::drag_out(&drive, &owner, "drive", "Plans/plan.txt", None, &cache, 1_800_000_000).unwrap();
+        assert_eq!(out.kind, "file");
+        assert_eq!(fs::canonicalize(&out.path).unwrap(), fs::canonicalize(base.join("vault/documents/Plans/plan.txt")).unwrap(), "the real file, dragged as a copy");
+        assert_eq!(drive.list_versions("drive", "Plans/plan.txt").unwrap().len(), before + 1, "a version first");
+
+        // A version: a read-only copy outside the vault, never the blob.
+        fs::write(base.join("vault/documents/Plans/plan.txt"), b"CHANGED").unwrap();
+        let versions = drive.list_versions("drive", "Plans/plan.txt").unwrap();
+        let oldest = versions.iter().min_by_key(|version| version.created_unix).unwrap();
+        let copy = finder::drag_out(&drive, &owner, "drive", "Plans/plan.txt", Some(&oldest.id), &cache, 1_800_000_000).unwrap();
+        assert_eq!(copy.kind, "version");
+        assert!(copy.path.starts_with(&cache), "{:?}", copy.path);
+        assert!(copy.path.file_name().unwrap().to_string_lossy().starts_with("plan (version "), "{:?}", copy.path);
+        assert!(copy.path.to_string_lossy().ends_with(".txt"));
+        assert_eq!(fs::read(&copy.path).unwrap(), b"PHASE3-DRIVE-SECRET");
+        assert_eq!(fs::metadata(&copy.path).unwrap().permissions().mode() & 0o222, 0, "read-only");
+        assert!(!copy.path.starts_with(base.join("vault")));
+
+        for (location, path, why) in [("trash", "old-plan.txt", "Trash"), ("drive", "Plans", "folder"), ("documents", "letter.txt", "ARXSHIP Drive")] {
+            let refused = finder::drag_out(&drive, &owner, location, path, None, &cache, 1_800_000_000).unwrap_err();
+            assert!(refused.message.contains(why), "{location}/{path}: {}", refused.message);
+        }
+        assert!(finder::drag_out(&drive, "not-a-session", "drive", "Plans/plan.txt", None, &cache, 1_800_000_000).is_err());
+        let audit = fs::read_to_string(base.join("vault/metadata/identity/audit.log")).unwrap();
+        assert!(audit.contains("mutation=drag_out") && audit.contains("version="), "{audit}");
+        assert!(!audit.contains(cache.to_str().unwrap()), "no host path in the audit log");
+
+        // Old copies are swept: older than a day, only in the drag cache.
+        let stale = cache.join("old0000");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("x.txt"), b"x").unwrap();
+        finder::drag_out(&drive, &owner, "drive", "Plans/plan.txt", Some(&oldest.id), &cache, 1_800_000_000 + 2 * 86_400).unwrap();
+        assert!(!stale.exists(), "a day-old drag copy is removed");
         let _ = fs::remove_dir_all(&base);
     }
 
