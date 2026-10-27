@@ -155,7 +155,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       # A stalled mirror is retried or fails fast instead of hanging.
@@ -171,13 +171,29 @@ jobs:
       - name: apt package lists
         timeout-minutes: 3
         run: sudo apt-get update
-      # Cached per package list and runner image version.
+      # Cached per package list and runner image version. When Ubuntu ships
+      # new versions the cache misses and the action installs from scratch;
+      # if that fails or runs out of time, the plain install below takes over
+      # (with one retry) instead of failing the job.
       - name: Tauri system libraries (Linux, cached)
-        timeout-minutes: 8
+        id: apt_cache
+        continue-on-error: true
+        timeout-minutes: 12
         uses: awalsh128/cache-apt-pkgs-action@553a35bb8ebd9fcabcb1c9451aa4c98e1b4ca8a9 # v1.6.3
         with:
           packages: libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev
           version: ${{ steps.image.outputs.version }}
+      - name: Tauri system libraries (plain install, after a cache failure)
+        if: steps.apt_cache.outcome == 'failure'
+        timeout-minutes: 15
+        run: |
+          packages="libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev"
+          for attempt in 1 2; do
+            if sudo apt-get install -y --no-install-recommends $packages; then exit 0; fi
+            echo "::warning::apt-get install failed (attempt $attempt); refreshing the lists and trying again"
+            sudo apt-get update
+          done
+          exit 1
       # A cache hit restores files without running package scripts.
       - name: Refresh the shared library cache
         run: sudo ldconfig

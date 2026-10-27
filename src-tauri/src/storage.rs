@@ -16,6 +16,9 @@ use sha2::{Digest, Sha256};
 mod identity;
 #[path = "tags.rs"]
 mod tags;
+#[path = "launch_sets.rs"]
+mod launch_sets;
+pub use launch_sets::{LaunchItem, LaunchSet};
 // Vault backup and restore; Settings → Backup (commands/backup.rs).
 #[path = "backup.rs"]
 mod backup;
@@ -1036,6 +1039,28 @@ pub trait StorageBackend: Send + Sync {
         _enabled: bool,
     ) -> Result<Vec<String>, StorageError> {
         Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
+    }
+    /// Launch Sets (F3): named lists of Drive items and the app each opens in.
+    fn list_launch_sets(&self) -> Result<Vec<LaunchSet>, StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn create_launch_set(&self, _name: &str) -> Result<String, StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn rename_launch_set(&self, _id: &str, _name: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn delete_launch_set(&self, _id: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn add_launch_items(&self, _id: &str, _paths: &[String]) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn remove_launch_items(&self, _id: &str, _paths: &[String]) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
+    }
+    fn set_launch_item_app(&self, _id: &str, _path: &str, _bundle_id: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Launch Sets are local"))
     }
     /// Add or remove one tag on many Drive items, all or none.
     fn set_items_tag(
@@ -4020,6 +4045,12 @@ impl LocalStorageBackend {
         self.relocate_version_files(location, from, to)?;
 
         if let Err(err) = self.relocate_drive_tags(from, to) {
+            let _ = self.relocate_version_files(location, to, from);
+            return Err(err);
+        }
+
+        if let Err(err) = self.relocate_launch_items(from, to) {
+            let _ = self.relocate_drive_tags(to, from);
             let _ = self.relocate_version_files(location, to, from);
             return Err(err);
         }
@@ -9720,6 +9751,34 @@ impl StorageBackend for LocalStorageBackend {
         self.set_items_tag_inner(location, relative_paths, tag, enabled)
     }
 
+    fn list_launch_sets(&self) -> Result<Vec<LaunchSet>, StorageError> {
+        self.list_launch_sets_inner()
+    }
+
+    fn create_launch_set(&self, name: &str) -> Result<String, StorageError> {
+        self.create_launch_set_inner(name)
+    }
+
+    fn rename_launch_set(&self, id: &str, name: &str) -> Result<(), StorageError> {
+        self.rename_launch_set_inner(id, name)
+    }
+
+    fn delete_launch_set(&self, id: &str) -> Result<(), StorageError> {
+        self.delete_launch_set_inner(id)
+    }
+
+    fn add_launch_items(&self, id: &str, paths: &[String]) -> Result<(), StorageError> {
+        self.add_launch_items_inner(id, paths)
+    }
+
+    fn remove_launch_items(&self, id: &str, paths: &[String]) -> Result<(), StorageError> {
+        self.remove_launch_items_inner(id, paths)
+    }
+
+    fn set_launch_item_app(&self, id: &str, path: &str, bundle_id: &str) -> Result<(), StorageError> {
+        self.set_launch_item_app_inner(id, path, bundle_id)
+    }
+
     fn view_group_by(&self, location: &str, relative_path: &str) -> Result<String, StorageError> {
         self.view_group_by_inner(location, relative_path)
     }
@@ -13267,6 +13326,118 @@ mod tests {
         assert_code(backend.set_view_group_by("drive", "../x", "kind"), "path_traversal");
         assert_code(backend.set_view_group_by("trash", "", "kind"), "unsupported");
         assert_code(backend.set_view_group_by("search", "School", "kind"), "invalid_path");
+    }
+
+    fn set_items(backend: &LocalStorageBackend, id: &str) -> Vec<(String, String, String)> {
+        backend
+            .list_launch_sets()
+            .unwrap()
+            .into_iter()
+            .find(|set| set.id == id)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| (item.relative_path, item.bundle_id, item.status))
+            .collect()
+    }
+
+    #[test]
+    fn launch_sets_are_created_renamed_filled_and_deleted() {
+        let (vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Work").unwrap();
+        fs::write(backend.documents_path().join("Work/plan.docx"), b"p").unwrap();
+        fs::write(backend.documents_path().join("Work/budget.xlsx"), b"b").unwrap();
+
+        let id = backend.create_launch_set("Monday").unwrap();
+        assert!(id.starts_with("ls_") && id.len() == 19, "{id}");
+        let paths = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        backend.add_launch_items(&id, &paths(&["Work/plan.docx", "Work", "Work/plan.docx"])).unwrap();
+        backend.set_launch_item_app(&id, "Work/plan.docx", "com.microsoft.Word").unwrap();
+        backend.set_launch_item_app(&id, "Work", "com.microsoft.VSCode").unwrap();
+        assert_eq!(
+            set_items(&backend, &id),
+            [
+                ("Work/plan.docx".to_string(), "com.microsoft.Word".to_string(), "available".to_string()),
+                ("Work".to_string(), "com.microsoft.VSCode".to_string(), "available".to_string()),
+            ],
+            "in the order added, once each"
+        );
+        // An empty bundle id means the default app.
+        backend.add_launch_items(&id, &paths(&["Work/budget.xlsx"])).unwrap();
+        assert_eq!(set_items(&backend, &id)[2].1, "");
+
+        backend.rename_launch_set(&id, "Monday morning").unwrap();
+        let sets = backend.list_launch_sets().unwrap();
+        assert_eq!((sets.len(), sets[0].name.as_str()), (1, "Monday morning"));
+        backend.remove_launch_items(&id, &paths(&["Work"])).unwrap();
+        assert_eq!(set_items(&backend, &id).len(), 2);
+
+        // Stored in the vault, as logical paths only.
+        let stored = fs::read_to_string(vault.root.join("metadata/launch-sets.json")).unwrap();
+        assert!(stored.contains("Work/plan.docx") && !stored.contains(vault.root.to_str().unwrap()));
+
+        backend.delete_launch_set(&id).unwrap();
+        assert!(backend.list_launch_sets().unwrap().is_empty());
+        assert_code(backend.delete_launch_set(&id), "not_found");
+    }
+
+    #[test]
+    fn launch_set_items_follow_renames_and_moves_and_show_trash_as_missing() {
+        let (_vault, backend) = TestVault::new();
+        backend.create_folder("drive", "", "Work").unwrap();
+        backend.create_folder("drive", "", "Archive").unwrap();
+        fs::write(backend.documents_path().join("Work/plan.docx"), b"p").unwrap();
+        fs::write(backend.documents_path().join("Work/notes.txt"), b"n").unwrap();
+        let id = backend.create_launch_set("Week").unwrap();
+        backend
+            .add_launch_items(&id, &["Work/plan.docx".to_string(), "Work/notes.txt".to_string()])
+            .unwrap();
+
+        backend.rename("drive", "Work/plan.docx", "plan-v2.docx").unwrap();
+        backend.rename("drive", "Work", "Projects").unwrap();
+        backend.move_item("drive", "Projects/notes.txt", "Archive").unwrap();
+        assert_eq!(
+            set_items(&backend, &id).iter().map(|item| item.0.as_str()).collect::<Vec<_>>(),
+            ["Projects/plan-v2.docx", "Archive/notes.txt"]
+        );
+
+        // In Trash: kept, marked; back from Trash: available again.
+        let trashed = backend.delete_to_trash("drive", "Projects/plan-v2.docx").unwrap();
+        assert_eq!(set_items(&backend, &id)[0].2, "in_trash");
+        backend.restore_from_trash(&trashed).unwrap();
+        assert_eq!(set_items(&backend, &id)[0].2, "available");
+        // Gone for good (or changed outside ARXSHIP): missing.
+        fs::remove_file(backend.documents_path().join("Archive/notes.txt")).unwrap();
+        assert_eq!(set_items(&backend, &id)[1].2, "missing");
+    }
+
+    #[test]
+    fn launch_set_requests_are_validated() {
+        let (_vault, backend) = TestVault::new();
+        fs::write(backend.documents_path().join("a.txt"), b"a").unwrap();
+        let id = backend.create_launch_set("Daily").unwrap();
+        assert_code(backend.create_launch_set("daily"), "already_exists");
+        assert_code(backend.create_launch_set("   "), "invalid_name");
+        assert_code(backend.create_launch_set(&"x".repeat(81)), "invalid_name");
+        assert_code(backend.rename_launch_set("ls_0000000000000000", "Other"), "not_found");
+        assert_code(backend.rename_launch_set("../x", "Other"), "invalid_path");
+        assert_code(backend.add_launch_items(&id, &["missing.txt".to_string()]), "not_found");
+        assert_code(backend.add_launch_items(&id, &["../outside".to_string()]), "path_traversal");
+        assert_code(backend.add_launch_items(&id, &[String::new()]), "invalid_path");
+        backend.add_launch_items(&id, &["a.txt".to_string()]).unwrap();
+        assert_code(backend.set_launch_item_app(&id, "a.txt", "com.apple.Terminal; rm"), "invalid_path");
+        assert_code(backend.set_launch_item_app(&id, "b.txt", "com.apple.TextEdit"), "not_found");
+        // Limits: 50 items per set, 50 sets.
+        for index in 0..60 {
+            fs::write(backend.documents_path().join(format!("f{index}.txt")), b"x").unwrap();
+        }
+        let many: Vec<String> = (0..60).map(|index| format!("f{index}.txt")).collect();
+        assert_code(backend.add_launch_items(&id, &many), "invalid_path");
+        assert_eq!(set_items(&backend, &id).len(), 1, "all or nothing");
+        for index in 1..50 {
+            backend.create_launch_set(&format!("Set {index}")).unwrap();
+        }
+        assert_code(backend.create_launch_set("One too many"), "invalid_path");
     }
 
     #[test]
