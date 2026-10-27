@@ -130,6 +130,17 @@ fn field(text: &str, key: &str) -> Option<String> {
     }
 }
 
+/// The values of a ` key=[...]` list field (imports name what arrived so).
+fn list_field(text: &str, key: &str) -> Vec<String> {
+    let Some(at) = text.find(&format!(" {key}=[")) else { return Vec::new() };
+    let rest = &text[at + key.len() + 2..];
+    serde_json::Deserializer::from_str(rest)
+        .into_iter::<Vec<String>>()
+        .next()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
 /// What an event is: the audit line's mutation, or the chain's own.
 fn mutation_of(text: &str) -> String {
     match text.split(' ').nth(1) {
@@ -303,10 +314,11 @@ impl LocalStorageBackend {
                 if is_chain_event(&text) {
                     continue;
                 }
-                let paths: Vec<String> = ["path", "from", "to", "source", "destination"]
+                let mut paths: Vec<String> = ["path", "from", "to", "source", "destination"]
                     .iter()
                     .filter_map(|key| field(&text, key))
                     .collect();
+                paths.extend(list_field(&text, "paths"));
                 if !paths.iter().any(|candidate| names.contains(candidate)) {
                     continue;
                 }
@@ -518,12 +530,14 @@ mod tests {
     #[test]
     fn a_files_chain_follows_it_through_renames() {
         let (root, backend) = vault("file");
+        // Imports name what arrived as a list: paths=[...].
+        event(&backend, 0, "mutation=import result=success into=\"Plans\" files=2 paths=[\"Plans/x.txt\",\"Plans/a.txt\"]");
         three_events(&backend);
         event(&backend, 4, "mutation=create_folder result=success parent=\"\" name=\"Other\" path=\"Other\"");
         let view = backend.chain_view_inner(Some("Plans/b.txt")).unwrap();
-        assert_eq!(view.iter().map(|entry| entry.mutation.as_str()).collect::<Vec<_>>(), vec!["trash", "rename"]);
+        assert_eq!(view.iter().map(|entry| entry.mutation.as_str()).collect::<Vec<_>>(), vec!["trash", "rename", "import"]);
         let before = backend.chain_view_inner(Some("Plans/a.txt")).unwrap();
-        assert_eq!(before.len(), 1, "the old name's own history");
+        assert_eq!(before.len(), 2, "the old name's own history: rename and import");
         let _ = fs::remove_dir_all(&root);
     }
 
