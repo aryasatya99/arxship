@@ -9,10 +9,12 @@ services. Logs and PID files live in a scratch folder.
 
 import test_guard as _guard  # first: refuses any database but the test one
 
+import contextlib
 import datetime as dt
 import importlib.util
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -163,6 +165,40 @@ def alive(pid: int) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def always_stopped(env: dict):
+    """Run arxship.sh starts inside this: whatever happens in the block, the
+    processes they started (the PID files in ARXSHIP_VAR/run) are stopped
+    with the script, then by signal if the script could not, and checked."""
+    run_dir = Path(env["ARXSHIP_VAR"]) / "run"
+    seen: set[int] = set()
+
+    def started_pids() -> set[int]:
+        pids = set()
+        for pid_file in run_dir.glob("*.pid") if run_dir.is_dir() else []:
+            with contextlib.suppress(ValueError, OSError):
+                pids.add(int(pid_file.read_text().strip()))
+        return pids
+
+    try:
+        yield
+    finally:
+        seen |= started_pids()
+        with contextlib.suppress(Exception):
+            run_script("stop", env=env)
+        for pid in seen:
+            for sent in (signal.SIGTERM, signal.SIGKILL):
+                if not alive(pid):
+                    break
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, sent)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and alive(pid):
+                    time.sleep(0.1)
+        left = sorted(pid for pid in seen if alive(pid))
+        assert not left, f"processes started by this test are still running: {left}"
+
+
 def test_start_status_and_stop_against_the_test_database():
     scratch = Path(tempfile.mkdtemp(prefix="arxship-sh-"))
     port = free_port()
@@ -179,42 +215,75 @@ def test_start_status_and_stop_against_the_test_database():
         "ARXSHIP_APP_CMD": f'mkdir -p "{app_log}" && echo "$(date -u +%Y-%m-%dT%H:%M:%S.000Z) INFO app: started fake" >> "{app_log}/arxship.log" && exec sleep 300',
     }
     try:
-        started = run_script("start", "--any-branch", env=env)
-        assert started.returncode == 0, started.stdout + started.stderr
-        assert f"API ready on :{port}" in started.stdout and "app started" in started.stdout, started.stdout
-        run_dir = scratch / "var" / "run"
-        api_pid, app_pid = (int((run_dir / f"{name}.pid").read_text()) for name in ("api", "app"))
-        assert alive(api_pid) and alive(app_pid)
-        assert "started by arxship.sh" in (scratch / "var" / "logs" / "backend.log").read_text()
-
-        again = run_script("start", "--any-branch", env=env)
-        assert again.returncode == 0 and "API already running" in again.stdout and "app already running" in again.stdout, again.stdout
-
-        status = run_script("status", env=env)
-        assert status.returncode == 0, status.stderr
-        rows = {line.split()[0]: line.split() for line in status.stdout.splitlines()[1:] if line.strip()}
-        assert rows["api"][1:4] == ["running", str(port), str(api_pid)], status.stdout
-        assert rows["app"][1] == "running" and rows["app"][3] == str(app_pid), status.stdout
-        assert rows["ollama"][1] == "stopped", status.stdout
-
-        logs = run_script("logs", "-n", "5", env=env)
-        assert logs.returncode == 0 and "backend.log" in logs.stdout and "app: started fake" in logs.stdout, logs.stdout
-
-        stopped = run_script("stop", env=env)
-        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
-        assert "app stopped" in stopped.stdout and "API stopped" in stopped.stdout, stopped.stdout
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and (alive(api_pid) or alive(app_pid)):
-            time.sleep(0.1)
-        assert not alive(api_pid) and not alive(app_pid), "SIGTERM did not end the process groups"
-        assert "shutdown" in (scratch / "var" / "logs" / "backend.log").read_text().lower(), "the API shut down cleanly"
-        assert not (run_dir / "api.pid").exists() and not (run_dir / "app.pid").exists()
-
-        twice = run_script("stop", env=env)
-        assert twice.returncode == 0 and "not running" in twice.stdout, twice.stdout
+        with always_stopped(env):
+            check_start_status_and_stop(env, scratch, port)
     finally:
-        run_script("stop", env=env)
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def check_start_status_and_stop(env: dict, scratch: Path, port: int) -> None:
+    started = run_script("start", "--any-branch", env=env)
+    assert started.returncode == 0, started.stdout + started.stderr
+    assert f"API ready on :{port}" in started.stdout and "app started" in started.stdout, started.stdout
+    run_dir = scratch / "var" / "run"
+    api_pid, app_pid = (int((run_dir / f"{name}.pid").read_text()) for name in ("api", "app"))
+    assert alive(api_pid) and alive(app_pid)
+    assert "started by arxship.sh" in (scratch / "var" / "logs" / "backend.log").read_text()
+
+    again = run_script("start", "--any-branch", env=env)
+    assert again.returncode == 0 and "API already running" in again.stdout and "app already running" in again.stdout, again.stdout
+
+    status = run_script("status", env=env)
+    assert status.returncode == 0, status.stderr
+    rows = {line.split()[0]: line.split() for line in status.stdout.splitlines()[1:] if line.strip()}
+    assert rows["api"][1:4] == ["running", str(port), str(api_pid)], status.stdout
+    assert rows["app"][1] == "running" and rows["app"][3] == str(app_pid), status.stdout
+    assert rows["ollama"][1] == "stopped", status.stdout
+
+    logs = run_script("logs", "-n", "5", env=env)
+    assert logs.returncode == 0 and "backend.log" in logs.stdout and "app: started fake" in logs.stdout, logs.stdout
+
+    stopped = run_script("stop", env=env)
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    assert "app stopped" in stopped.stdout and "API stopped" in stopped.stdout, stopped.stdout
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and (alive(api_pid) or alive(app_pid)):
+        time.sleep(0.1)
+    assert not alive(api_pid) and not alive(app_pid), "SIGTERM did not end the process groups"
+    assert "shutdown" in (scratch / "var" / "logs" / "backend.log").read_text().lower(), "the API shut down cleanly"
+    assert not (run_dir / "api.pid").exists() and not (run_dir / "app.pid").exists()
+
+    twice = run_script("stop", env=env)
+    assert twice.returncode == 0 and "not running" in twice.stdout, twice.stdout
+
+
+def test_a_failing_test_still_stops_the_api_it_started():
+    """The guard every start here runs under: a test that fails after
+    starting the API must not leave it running (it once left five)."""
+    scratch = Path(tempfile.mkdtemp(prefix="arxship-sh-guard-"))
+    port = free_port()
+    env = {
+        "ARXSHIP_VAR": str(scratch / "var"), "ARXSHIP_API_PORT": str(port),
+        "ARXSHIP_SKIP": "postgres,ollama,app", "ARXSHIP_PG_CONTAINER": "arxship-no-such-container",
+        "ARXSHIP_PYTHON": sys.executable,
+    }
+    api_pid = None
+    try:
+        with always_stopped(env):
+            started = run_script("start", "--any-branch", env=env)
+            assert started.returncode == 0, started.stdout + started.stderr
+            api_pid = int((scratch / "var" / "run" / "api.pid").read_text())
+            assert alive(api_pid)
+            raise RuntimeError("a test failing after start")
+    except RuntimeError as failure:
+        assert str(failure) == "a test failing after start", "the test's own failure is not hidden"
+    else:
+        raise AssertionError("the failure was swallowed")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    assert api_pid is not None and not alive(api_pid), "the API outlived its failing test"
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", port))  # the port is free again
 
 
 def test_start_fails_with_a_clear_message():
@@ -227,8 +296,12 @@ def test_start_fails_with_a_clear_message():
         assert result.returncode == 1, result
         assert "No backend virtualenv" in result.stderr, result.stderr
 
-        result = run_script("start", env={"ARXSHIP_VAR": str(scratch), "ARXSHIP_SKIP": "postgres,ollama,app",
-                                          "ARXSHIP_API_PORT": str(free_port()), "ARXSHIP_PG_CONTAINER": "x"})
+        # Without --any-branch: refused off main. On main it really starts
+        # the API, so it runs under the guard like every start.
+        env = {"ARXSHIP_VAR": str(scratch), "ARXSHIP_SKIP": "postgres,ollama,app",
+               "ARXSHIP_API_PORT": str(free_port()), "ARXSHIP_PG_CONTAINER": "x"}
+        with always_stopped(env):
+            result = run_script("start", env=env)
         branch = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
         if branch != "main":
             assert result.returncode == 1 and "not main" in result.stderr, result.stderr
