@@ -551,6 +551,18 @@ pub(crate) mod finder {
         )
     }
 
+    /// A checked Office file kept for a proposal: one line with its type and
+    /// size, never its name or contents.
+    pub fn stage_office_file(drive: &DriveService, token: &str, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+        let extension = crate::office::office_extension(relative_path).unwrap_or("other");
+        audited(
+            drive, token, "office_stage", "drive",
+            vec![("type", quoted(extension)), ("bytes", bytes.len().to_string())],
+            || drive.backend().stage_office_file(relative_path, bytes),
+            |_| Vec::new(),
+        )
+    }
+
     pub fn list_launch_sets(drive: &DriveService, token: &str) -> Result<Vec<crate::storage::LaunchSet>, StorageError> {
         private_read(drive, token, || drive.backend().list_launch_sets())
     }
@@ -1228,6 +1240,23 @@ pub fn ask_cancel(id: u64) -> bool {
 #[tauri::command]
 pub async fn ask_action_draft(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
     ask_api(crate::api_proxy::ApiRoute::ActionProposal, payload).await
+}
+
+/// F4: draft an Office file with the chosen AI provider. The API returns the
+/// file (base64) and a review summary; nothing is written to the vault.
+#[tauri::command]
+pub async fn office_draft(payload: serde_json::Value) -> Result<crate::api_proxy::ApiReply, StorageError> {
+    ask_api(crate::api_proxy::ApiRoute::OfficeDraft, payload).await
+}
+
+/// F4: check a drafted Office file in Rust and keep it for a proposal. The
+/// proposal then names it by the returned sha256.
+#[tauri::command]
+pub fn stage_office_file(relative_path: String, file_base64: String) -> Result<String, StorageError> {
+    authorized(|token| {
+        let bytes = crate::office::base64_decode(&file_base64)?;
+        finder::stage_office_file(&DriveService::local()?, token, &relative_path, &bytes)
+    })
 }
 
 /// Settings → Clean up search index, step 1: how many Ask index rows

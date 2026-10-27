@@ -74,6 +74,10 @@ pub struct AgentActionInfo {
     pub destination: String,
     pub query: String,
     pub content_utf8: String,
+    /// A staged Office file (its sha256), when the content is one. The bytes
+    /// stay in `metadata/office-staging`, never in this record.
+    #[serde(default)]
+    pub content_office_sha256: String,
     pub detail: String,
     /// Append order for actions created in the same second.
     /// Older records deserialize as zero and are not rewritten.
@@ -241,6 +245,8 @@ struct Proposal {
     destination: String,
     query: String,
     content: Vec<u8>,
+    /// An Office file staged in the vault, by hash; `content` is loaded from it.
+    content_office: String,
     proposal_hash: String,
     capability: String,
     read_only: bool,
@@ -376,7 +382,7 @@ pub(super) fn accept_agent_action(
         return Err(StorageError::conflict("Action is not awaiting review"));
     }
 
-    let proposal = proposal_from_record(&current)?;
+    let proposal = proposal_from_record(backend, &current)?;
 
     if let Err(err) = reauthorize(backend, principal_id, &proposal) {
         record_terminal(backend, &current, failure_status(&err), err.code)?;
@@ -2409,6 +2415,9 @@ fn prepare_action(
     let logical = backend.normalize_logical(&proposal.relative_path)?;
     let mut proposal = proposal;
     proposal.relative_path = logical;
+    if !proposal.content_office.is_empty() {
+        proposal.content = backend.staged_office_file(&proposal.content_office, &proposal.relative_path)?;
+    }
 
     let mut info = AgentActionInfo {
         action_id: LocalStorageBackend::allocate_prefixed_id("aa_", &ACTION_COUNTER),
@@ -2429,7 +2438,12 @@ fn prepare_action(
         new_name: proposal.new_name.clone(),
         destination: proposal.destination.clone(),
         query: proposal.query.clone(),
-        content_utf8: String::from_utf8(proposal.content.clone()).unwrap_or_default(),
+        content_utf8: if proposal.content_office.is_empty() {
+            String::from_utf8(proposal.content.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        },
+        content_office_sha256: proposal.content_office.clone(),
         detail: String::new(),
         sequence: ACTION_COUNTER.fetch_add(1, Ordering::Relaxed),
         recovered: false,
@@ -2826,7 +2840,7 @@ fn plan_mutation(
     let result_path = mutation_result_path(backend, info)?;
     let (dest_prior, target) = match info.action_type.as_str() {
         "write" | "create_file" => {
-            let hash = LocalStorageBackend::content_hash(info.content_utf8.as_bytes());
+            let hash = record_content_sha256(info);
             (String::new(), format!("file:{hash}"))
         }
         "create_folder" => (String::new(), "folder".to_string()),
@@ -2846,8 +2860,18 @@ fn plan_mutation(
     Ok((prior, dest_prior, target, result_path))
 }
 
+/// The sha256 of the content an action writes: a staged Office file is
+/// named by its hash; text content is hashed here.
+fn record_content_sha256(info: &AgentActionInfo) -> String {
+    if info.content_office_sha256.is_empty() {
+        LocalStorageBackend::content_hash(info.content_utf8.as_bytes())
+    } else {
+        info.content_office_sha256.clone()
+    }
+}
+
 fn proposal_still_bound(info: &AgentActionInfo) -> bool {
-    let content_sha256 = LocalStorageBackend::content_hash(info.content_utf8.as_bytes());
+    let content_sha256 = record_content_sha256(info);
     let hash = LocalStorageBackend::content_hash(
         format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{content_sha256}",
@@ -2880,7 +2904,7 @@ fn plan_matches_proposal(backend: &LocalStorageBackend, info: &AgentActionInfo) 
 
     match info.action_type.as_str() {
         "write" | "create_file" => {
-            let hash = LocalStorageBackend::content_hash(info.content_utf8.as_bytes());
+            let hash = record_content_sha256(info);
             info.target_state == format!("file:{hash}")
         }
         "create_folder" => info.target_state == "folder",
@@ -2974,7 +2998,7 @@ fn workspace_is_open(backend: &LocalStorageBackend, info: &AgentActionInfo) -> R
 /// Ok when the action is still based on the current version. Otherwise the
 /// error carries the version found (for a structured stale result).
 fn version_still_current(backend: &LocalStorageBackend, info: &AgentActionInfo) -> Result<(), String> {
-    let proposal = proposal_from_record(info).map_err(|_| "unavailable".to_string())?;
+    let proposal = proposal_from_record(backend, info).map_err(|_| "unavailable".to_string())?;
 
     if !needs_version(&proposal.action_type) {
         return Ok(());
@@ -3193,7 +3217,7 @@ fn commit_guarded_mutation(
 
         match info.status.as_str() {
             "proposed" => {
-                let proposal = proposal_from_record(&info)?;
+                let proposal = proposal_from_record(backend, &info)?;
 
                 if let Err(err) = reauthorize(backend, principal_id, &proposal) {
                     return seal_action(backend, action_id, failure_status(&err), err.code);
@@ -3285,7 +3309,7 @@ fn commit_guarded_mutation(
                             ));
                         }
 
-                        let proposal = proposal_from_record(&info)?;
+                        let proposal = proposal_from_record(backend, &info)?;
 
                         if let Err(err) = reauthorize(backend, principal_id, &proposal) {
                             return seal_action(backend, action_id, failure_status(&err), err.code);
@@ -3312,7 +3336,7 @@ fn commit_guarded_mutation(
                                 continue;
                             }
 
-                        let proposal = proposal_from_record(&info)?;
+                        let proposal = proposal_from_record(backend, &info)?;
                         note_workspace_apply(action_id);
                         let executed = execute_mutation(backend, principal_id, &proposal);
 
@@ -3637,7 +3661,78 @@ fn load_owned_automation(
     }
 }
 
-fn proposal_from_record(info: &AgentActionInfo) -> Result<Proposal, StorageError> {
+/// Staged Office files older than this are removed when another is staged.
+const OFFICE_STAGING_KEEP_SECS: u64 = 30 * 24 * 60 * 60;
+
+impl LocalStorageBackend {
+    fn office_staging_dir(&self) -> Result<std::path::PathBuf, StorageError> {
+        let metadata = self.ensure_vault_child("metadata")?;
+        let dir = metadata.join("office-staging");
+        if !dir.exists() {
+            fs::create_dir(&dir).map_err(|_| StorageError::io("Failed to stage the Office file"))?;
+        }
+        let dir = self.canonicalize_existing(&dir)?;
+        self.ensure_inside(&dir, &metadata)?;
+        Ok(dir)
+    }
+
+    /// Check an Office file and keep it for a proposal; returns its sha256.
+    pub(crate) fn stage_office_file_inner(&self, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+        let extension = crate::office::office_extension(relative_path)
+            .ok_or_else(|| crate::office::refused("only .xlsx, .docx and .pptx files can be proposed"))?;
+        crate::office::check_package(bytes, extension)?;
+        let dir = self.office_staging_dir()?;
+        let now = std::time::SystemTime::now();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let old = entry
+                    .metadata()
+                    .and_then(|metadata| metadata.modified())
+                    .ok()
+                    .and_then(|modified| now.duration_since(modified).ok())
+                    .is_some_and(|age| age.as_secs() > OFFICE_STAGING_KEEP_SECS);
+                if old {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        let hash = Self::content_hash(bytes);
+        let path = dir.join(&hash);
+        if !path.exists() {
+            let temporary = dir.join(format!(".{hash}.tmp"));
+            fs::write(&temporary, bytes).map_err(|_| StorageError::io("Failed to stage the Office file"))?;
+            if fs::rename(&temporary, &path).is_err() {
+                let _ = fs::remove_file(&temporary);
+                return Err(StorageError::io("Failed to stage the Office file"));
+            }
+        }
+        Ok(hash)
+    }
+
+    /// The staged bytes, checked again: the hash, and the package.
+    fn staged_office_file(&self, hash: &str, relative_path: &str) -> Result<Vec<u8>, StorageError> {
+        if !Self::valid_content_id(hash) {
+            return Err(StorageError::invalid_name("Office content id is invalid"));
+        }
+        let extension = crate::office::office_extension(relative_path)
+            .ok_or_else(|| crate::office::refused("only .xlsx, .docx and .pptx files can be proposed"))?;
+        let path = self.office_staging_dir()?.join(hash);
+        let bytes = fs::read(&path)
+            .map_err(|_| StorageError::not_found("The drafted Office file is no longer available. Draft it again."))?;
+        if Self::content_hash(&bytes) != hash {
+            return Err(StorageError::invalid_name("Office content id is invalid"));
+        }
+        crate::office::check_package(&bytes, extension)?;
+        Ok(bytes)
+    }
+}
+
+fn proposal_from_record(backend: &LocalStorageBackend, info: &AgentActionInfo) -> Result<Proposal, StorageError> {
+    let content = if info.content_office_sha256.is_empty() {
+        info.content_utf8.clone().into_bytes()
+    } else {
+        backend.staged_office_file(&info.content_office_sha256, &info.relative_path)?
+    };
     Ok(Proposal {
         action_type: info.action_type.clone(),
         workspace_id: info.workspace_id.clone(),
@@ -3648,7 +3743,8 @@ fn proposal_from_record(info: &AgentActionInfo) -> Result<Proposal, StorageError
         new_name: info.new_name.clone(),
         destination: info.destination.clone(),
         query: info.query.clone(),
-        content: info.content_utf8.clone().into_bytes(),
+        content,
+        content_office: info.content_office_sha256.clone(),
         proposal_hash: info.proposal_hash.clone(),
         capability: info.capability.clone(),
         read_only: is_read_only(&info.action_type),
@@ -4366,11 +4462,20 @@ fn parse_proposal(raw: &str, require_operation: bool) -> Result<Proposal, Storag
     reject_host(&expected_version)?;
     validate_action_path(&relative_path)?;
     validate_action_text(&expected_version, MAX_ACTION_VERSION_BYTES)?;
-    let (new_name, destination, query, content) = parse_parameters(object.get("parameters"), &action_type)?;
+    let (new_name, destination, query, content, content_office) =
+        parse_parameters(object.get("parameters"), &action_type)?;
+    if !content_office.is_empty() && crate::office::office_extension(&relative_path).is_none() {
+        return Err(StorageError::invalid_name("Only .xlsx, .docx and .pptx files take Office content"));
+    }
     let operations = required_operations(&action_type)?;
     let capability = operations.join("+");
     let read_only = is_read_only(&action_type);
-    let content_sha256 = LocalStorageBackend::content_hash(&content);
+    // An Office file is bound by the hash of its staged bytes.
+    let content_sha256 = if content_office.is_empty() {
+        LocalStorageBackend::content_hash(&content)
+    } else {
+        content_office.clone()
+    };
     let proposal_hash = LocalStorageBackend::content_hash(
         format!(
             "{action_type}\n{workspace_id}\n{agent_id}\n{relative_path}\n{expected_version}\n{new_name}\n{destination}\n{query}\n{content_sha256}"
@@ -4400,26 +4505,29 @@ fn parse_proposal(raw: &str, require_operation: bool) -> Result<Proposal, Storag
         destination,
         query,
         content,
+        content_office,
         proposal_hash,
         capability,
         read_only,
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn parse_parameters(
     value: Option<&serde_json::Value>,
     action_type: &str,
-) -> Result<(String, String, String, Vec<u8>), StorageError> {
+) -> Result<(String, String, String, Vec<u8>, String), StorageError> {
     let mut new_name = String::new();
     let mut destination = String::new();
     let mut query = String::new();
     let mut content = Vec::new();
+    let mut content_office = String::new();
 
     if let Some(value) = value {
         let object = value
             .as_object()
             .ok_or_else(|| StorageError::invalid_name("Action parameters are invalid"))?;
-        let allowed = ["content_utf8", "new_name", "destination", "query"];
+        let allowed = ["content_utf8", "content_office_sha256", "new_name", "destination", "query"];
 
         for key in object.keys() {
             if !allowed.contains(&key.as_str()) {
@@ -4448,6 +4556,17 @@ fn parse_parameters(
             }
 
             content = text.into_bytes();
+        }
+
+        if let Some(hash) = object.get("content_office_sha256") {
+            let hash = json_string(hash)?;
+            if !LocalStorageBackend::valid_content_id(&hash) {
+                return Err(StorageError::invalid_name("Office content id is invalid"));
+            }
+            if !matches!(action_type, "write" | "create_file") || object.contains_key("content_utf8") {
+                return Err(StorageError::invalid_name("This action does not take Office content"));
+            }
+            content_office = hash;
         }
 
         if let Some(name) = object.get("new_name") {
@@ -4490,7 +4609,7 @@ fn parse_parameters(
         _ => {}
     }
 
-    Ok((new_name, destination, query, content))
+    Ok((new_name, destination, query, content, content_office))
 }
 
 struct AutomationDraft {
@@ -4771,8 +4890,12 @@ fn parse_automation(raw: &str) -> Result<AutomationDraft, StorageError> {
         ));
     }
 
-    let (new_name, destination, query, content) =
+    let (new_name, destination, query, content, content_office) =
         parse_parameters(action.get("parameters"), &action_type)?;
+    // Office files are proposed one at a time after review, never by automation.
+    if !content_office.is_empty() {
+        return Err(StorageError::invalid_name("Automations cannot write Office files"));
+    }
     let content_utf8 = String::from_utf8(content)
         .map_err(|_| StorageError::invalid_name("Action content is invalid"))?;
 

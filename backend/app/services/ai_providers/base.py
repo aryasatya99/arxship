@@ -69,11 +69,14 @@ class AIProvider(ABC):
     ) -> str:
         return await self._run(system, prompt, structured=False, max_tokens=max_tokens, on_phase=on_phase)
 
-    async def generate_structured(self, system: str, prompt: str, *, max_tokens: int = 512) -> str:
-        """Ask for one JSON object. The caller validates it; nothing here trusts it."""
+    async def generate_structured(
+        self, system: str, prompt: str, *, max_tokens: int = 512, schema: dict | None = None,
+    ) -> str:
+        """Ask for one JSON object, shaped by `schema` (a JSON schema) when the
+        provider can enforce one. The caller validates it; nothing here trusts it."""
         if STRUCTURED not in self.capabilities:
             raise ProviderUnavailable(f"{self.name} cannot draft structured output.")
-        return await self._run(system, prompt, structured=True, max_tokens=max_tokens)
+        return await self._run(system, prompt, structured=True, max_tokens=max_tokens, schema=schema)
 
     async def _run(
         self,
@@ -82,12 +85,15 @@ class AIProvider(ABC):
         structured: bool,
         max_tokens: int,
         on_phase: Callable[[str], None] | None = None,
+        schema: dict | None = None,
     ) -> str:
         status = await self.availability()
         if not status.available:
             raise ProviderUnavailable(f"{self.name} is {status.label.lower()}.")
         try:
-            if on_phase is None or structured:
+            if schema is not None:
+                text = await self._complete(system, prompt, structured, max_tokens, schema=schema)
+            elif on_phase is None or structured:
                 text = await self._complete(system, prompt, structured, max_tokens)
             else:
                 text = await self._complete_with_progress(system, prompt, max_tokens, on_phase)

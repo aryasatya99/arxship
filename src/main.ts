@@ -99,6 +99,16 @@ import {
   type TagId,
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
+import { parseActionProposal } from "./agentAction.ts";
+import {
+  TEMPLATE_KINDS,
+  draftDoneText,
+  officeProposalJson,
+  reviewLines,
+  templateFileName,
+  type OfficeDraft,
+  type TemplateKind,
+} from "./officeTemplates.ts";
 import { appIconSrc, onlineAppConfirmText, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
 import {
   addPrompt,
@@ -5264,6 +5274,165 @@ function settingsTextIn(selector: string, text: string) {
   if (element) element.textContent = text;
 }
 
+// ---------- New from Template (F4) ----------
+
+let templateDraft: OfficeDraft | null = null;
+let templateToken = 0;
+
+function templateMessage(text: string) {
+  settingsTextIn("#template-message", text);
+}
+
+function openTemplatePanel() {
+  if (currentLocation !== "drive" || viewMode === "trash") {
+    if (statusEl) statusEl.textContent = "Templates are made in an ARXSHIP Drive folder.";
+    return;
+  }
+  const kind = document.querySelector<HTMLSelectElement>("#template-kind");
+  if (kind && kind.options.length === 0) {
+    for (const option of TEMPLATE_KINDS) kind.add(new Option(option.label, option.id));
+  }
+  templateDraft = null;
+  templateToken += 1;
+  templateMessage("");
+  const review = document.querySelector("#template-review");
+  if (review) review.textContent = "";
+  const propose = document.querySelector<HTMLButtonElement>("#template-propose");
+  if (propose) propose.disabled = true;
+  document.querySelector("#template-panel")?.classList.add("visible");
+}
+
+function closeTemplatePanel() {
+  templateToken += 1;
+  templateDraft = null;
+  document.querySelector("#template-panel")?.classList.remove("visible");
+}
+
+function templateKind(): (typeof TEMPLATE_KINDS)[number] {
+  const value = document.querySelector<HTMLSelectElement>("#template-kind")?.value as TemplateKind | undefined;
+  return TEMPLATE_KINDS.find((kind) => kind.id === value) ?? TEMPLATE_KINDS[0];
+}
+
+/** Ask the selected provider (Ollama unless chosen otherwise) for a draft. */
+async function draftTemplate() {
+  const kind = templateKind();
+  const named = templateFileName(document.querySelector<HTMLInputElement>("#template-name")?.value ?? "", kind.extension);
+  if ("error" in named) {
+    templateMessage(named.error);
+    return;
+  }
+  const prompt = document.querySelector<HTMLTextAreaElement>("#template-prompt")?.value.trim() ?? "";
+  if (!prompt) {
+    templateMessage("Describe the file to make.");
+    return;
+  }
+  const token = ++templateToken;
+  templateDraft = null;
+  const propose = document.querySelector<HTMLButtonElement>("#template-propose");
+  if (propose) propose.disabled = true;
+  const review = document.querySelector("#template-review");
+  if (review) review.textContent = "";
+  const started = Date.now();
+  const provider = currentProviderName();
+  const tick = () => templateMessage(`Drafting with ${provider}… ${Math.round((Date.now() - started) / 1000)} s`);
+  tick();
+  const ticker = window.setInterval(tick, 1000);
+  try {
+    const reply = await invoke<ApiReply>("office_draft", {
+      payload: { kind: kind.id, prompt, provider: selectedProvider },
+    });
+    if (token !== templateToken) return;
+    const body = (reply.body ?? {}) as Partial<OfficeDraft> & { detail?: unknown };
+    if (reply.status !== 200 || typeof body.file_base64 !== "string") {
+      templateMessage(typeof body.detail === "string" ? body.detail : "The template could not be made. Try a more specific request.");
+      return;
+    }
+    templateDraft = body as OfficeDraft;
+    if (review) review.textContent = reviewLines(templateDraft.review).join("\n");
+    templateMessage(draftDoneText(templateDraft));
+    if (propose) propose.disabled = false;
+  } catch (error) {
+    if (token === templateToken) templateMessage(errorText(error));
+  } finally {
+    window.clearInterval(ticker);
+  }
+}
+
+/**
+ * Stage the drafted file (Rust checks the package) and propose it as an
+ * agent change in this folder. It reaches the Drive only after Accept and
+ * Merge in the Inspector, like any agent change.
+ */
+async function proposeTemplate() {
+  const draft = templateDraft;
+  if (!draft) return;
+  const kind = templateKind();
+  const named = templateFileName(document.querySelector<HTMLInputElement>("#template-name")?.value ?? "", kind.extension);
+  if ("error" in named) {
+    templateMessage(named.error);
+    return;
+  }
+  if (items.some((item) => item.name.toLowerCase() === named.name.toLowerCase())) {
+    templateMessage("A file with this name already exists here. Choose another name.");
+    return;
+  }
+  const folder = currentPath;
+  const relativePath = folder ? `${folder}/${named.name}` : named.name;
+  const epoch = auth.epoch;
+  try {
+    const sha256 = await invoke<string>("stage_office_file", { relativePath, fileBase64: draft.file_base64 });
+    const bound = await invoke<{ agent_id: string; workspace_id: string }>("ensure_drive_workspace", {
+      driveScope: "drive",
+      relativePath: folder,
+    });
+    for (const operation of ["read", "create"]) {
+      await invoke("grant_workspace_permission", {
+        workspaceId: bound.workspace_id,
+        scope: "file",
+        operation,
+        location: "drive",
+        relativePath,
+      });
+    }
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const operationId = `op_${[...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+    const proposalJson = officeProposalJson({
+      workspaceId: bound.workspace_id,
+      agentId: bound.agent_id,
+      operationId,
+      relativePath,
+      sha256,
+    });
+    const parsed = parseActionProposal(proposalJson);
+    if ("error" in parsed) {
+      templateMessage(parsed.error);
+      return;
+    }
+    const submitted = await invoke<{ action_id: string; status: string; capability?: string }>("submit_agent_action", {
+      proposalJson,
+    });
+    if (auth.epoch !== epoch) return;
+    if (submitted.status !== "proposed") {
+      templateMessage("The file was not left pending for review.");
+      return;
+    }
+    closeTemplatePanel();
+    pendingAgentAction = {
+      anchorPath: folder,
+      actionId: submitted.action_id,
+      markup: inspectorActionMarkup({
+        ...inspectorView(parsed, submitted.action_id, "Office template"),
+        permission: submitted.capability ?? "",
+      }),
+    };
+    openInspectorPanel();
+    if (statusEl) statusEl.textContent = `${named.name} is proposed for review. Accept it, then Merge, to add it to the Drive.`;
+  } catch (error) {
+    templateMessage(errorText(error));
+  }
+}
+
 // ---------- Launch Sets (F3) ----------
 
 let launchSets: LaunchSet[] = [];
@@ -5574,6 +5743,10 @@ function setupShell() {
     chosen?.(null);
   });
   document.querySelector("#more-launch-sets")?.addEventListener("click", () => void openLaunchSetsPanel());
+  document.querySelector("#more-new-template")?.addEventListener("click", openTemplatePanel);
+  document.querySelector("#close-template")?.addEventListener("click", closeTemplatePanel);
+  document.querySelector("#template-draft")?.addEventListener("click", () => void draftTemplate());
+  document.querySelector("#template-propose")?.addEventListener("click", () => void proposeTemplate());
   document.querySelector("#close-launch-sets")?.addEventListener("click", closeLaunchSetsPanel);
   document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);

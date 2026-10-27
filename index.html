@@ -74,6 +74,7 @@
             <div class="more-menu" id="more-menu" role="menu">
               <button type="button" role="menuitem" id="more-new-folder">New Folder<kbd>⇧⌘N</kbd></button>
               <button type="button" role="menuitem" id="add-files-button">Add Files…</button>
+              <button type="button" role="menuitem" id="more-new-template">New from Template…</button>
               <button type="button" role="menuitem" id="more-launch-sets">Launch Sets…</button>
               <button type="button" role="menuitem" id="more-settings">Settings…</button>
               <div class="more-separator" role="separator"></div>
@@ -265,6 +266,29 @@
 
       <!-- Context Menu (populated dynamically by main.ts) -->
       <div id="context-menu" class="context-menu"></div>
+
+      <div id="template-panel" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="New from Template">
+          <div class="version-sheet-header">
+            <span>New from Template</span>
+            <button id="close-template" class="inspector-close" type="button" aria-label="Close New from Template">
+              ×
+            </button>
+          </div>
+          <div class="version-sheet-body template-form">
+            <p class="version-empty">Describe the file. A local model drafts its structure; ARXSHIP checks it and builds the file. You review it before anything is added to the Drive.</p>
+            <label>Type <select id="template-kind"></select></label>
+            <label>File name <input id="template-name" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Monthly budget" /></label>
+            <label>What should it hold? <textarea id="template-prompt" rows="4" placeholder="A monthly budget with planned and actual amounts per category and totals"></textarea></label>
+            <div class="template-actions">
+              <button id="template-draft" class="secondary-button" type="button">Draft</button>
+              <button id="template-propose" class="secondary-button" type="button" disabled>Propose for Review</button>
+            </div>
+            <p id="template-message" class="version-empty" role="status"></p>
+            <div id="template-review" class="template-review"></div>
+          </div>
+        </section>
+      </div>
 
       <div id="launch-sets-panel" class="version-overlay">
         <section class="version-sheet" role="dialog" aria-label="Launch Sets">

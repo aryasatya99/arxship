@@ -11,7 +11,7 @@ const ACTION_TYPES = new Set([
   "request_merge",
 ]);
 
-const PARAMETER_KEYS = new Set(["content_utf8", "new_name", "destination", "query"]);
+const PARAMETER_KEYS = new Set(["content_utf8", "content_office_sha256", "new_name", "destination", "query"]);
 
 export type AgentActionProposal = {
   action_type: string;
@@ -99,6 +99,10 @@ export function parseActionProposal(raw: string): AgentActionProposal | AgentAct
 
     if (text === null) {
       return { error: "Action field is invalid" };
+    }
+
+    if (key === "content_office_sha256" && !/^[0-9a-f]{64}$/.test(text)) {
+      return { error: "Office content id is invalid" };
     }
 
     const hostError = rejectHost(text) ?? (key === "content_utf8" ? null : rejectHidden(text));

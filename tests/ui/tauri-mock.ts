@@ -72,6 +72,7 @@ export function installTauriMock(): void {
       blocked: "", auto_cleanup: false, auto_since_unix: 0, max_versions: 50, max_age_days: 30,
     },
     failNextAfter: null as number | null,
+    officeFails: false,
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
     launchSets: [] as { id: string; name: string; items: { relative_path: string; bundle_id: string; status: string; kind: string }[] }[],
     /** Apps installed for Launch Sets, by bundle id. */
@@ -242,6 +243,21 @@ export function installTauriMock(): void {
       const entry = findEntry(String(args.relativePath ?? ""));
       if (!entry || entry.kind !== "file") throw { code: "unsupported", message: "Share works for one file at a time" };
     },
+    office_draft: (args) => {
+      const payload = args.payload as { kind: string; prompt: string };
+      if (state.officeFails) return { status: 422, body: { detail: "The template could not be made. Try a more specific request." } };
+      return {
+        status: 200,
+        body: {
+          kind: payload.kind, extension: "xlsx", file_base64: "UEsDBA==", attempts: 2, model: "qwen3:4b", seconds: 41.6,
+          review: { title: "Budget", sheets: [{ name: "Month", columns: ["Item", "Planned", "Actual"], rows: 3, formulas: ["=SUM(B2:B4)"] }] },
+        },
+      };
+    },
+    stage_office_file: () => "a".repeat(64),
+    ensure_drive_workspace: () => ({ agent_id: "ag_0123456789abcdef", workspace_id: "ws_0123456789abcdef" }),
+    grant_workspace_permission: () => ({}),
+    submit_agent_action: () => ({ action_id: "aa_0123456789abcdef", status: "proposed", capability: "create" }),
     list_launch_sets: () =>
       state.launchSets.map((set) => ({
         id: set.id,

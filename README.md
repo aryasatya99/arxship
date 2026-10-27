@@ -55,7 +55,7 @@ Validated on this machine. The repository does not pin these with an `engines` f
 
 ## Backend Python dependencies
 
-`backend/requirements.in` lists the backend's direct dependencies with version ranges. `backend/requirements.lock` pins every package to one exact version. Install from the lock, not from `requirements.in`.
+`backend/requirements.in` lists the backend's direct dependencies with version ranges. `backend/requirements.lock` pins every package to one exact version. Install from the lock, not from `requirements.in`. The Office template packages (openpyxl, python-pptx and their dependencies) are pinned with hashes in `backend/requirements-office.lock`; install them with `pip install --require-hashes -r requirements-office.lock`.
 
 The commands below create a new virtual environment and install the lock into it. If the target folder already exists, they stop and install nothing. They never change or delete an existing environment.
 

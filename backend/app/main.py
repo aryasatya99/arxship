@@ -21,6 +21,7 @@ from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
 from app.services.ask_stream import AskPlan, ask_events, early_answer, ndjson
 from app.services.failure_log import log_failure
+from app.services.office.draft import OfficeDraftError, draft_office_file
 from app.services.index_cleanup import CountsChanged, VaultUnreadable, clean_orphans, count_orphans
 from app.services.rag_service import answer_with_rag
 
@@ -259,6 +260,16 @@ class ActionProposalRequest(BaseModel):
     sources: list[str] = Field(default_factory=list)
 
 
+class OfficeDraftRequest(BaseModel):
+    kind: str
+    prompt: str
+    provider: str | None = None
+
+
+# Tests replace the provider for /office/draft with a scripted one.
+office_provider_override = None
+
+
 class IndexCleanupRequest(BaseModel):
     """The dry run's counts: a cleanup deletes exactly these, or nothing."""
 
@@ -325,6 +336,34 @@ async def action_proposal(
         raise HTTPException(status_code=503, detail="The model did not return a proposal") from failure
 
     return {"model_output": model_output}
+
+
+@app.post("/office/draft", include_in_schema=False)
+async def office_draft(request: OfficeDraftRequest, _principal: Principal = Depends(require_session)):
+    """Draft an Office file from a request. The model drafts a JSON spec that
+    is checked and built here; nothing is written to the vault. The window
+    proposes the returned file for review."""
+
+    try:
+        provider = office_provider_override or get_provider(request.provider)
+        draft = await draft_office_file(request.kind, request.prompt, provider)
+    except (ValueError, ScopeError) as failure:
+        raise HTTPException(status_code=400, detail=str(failure)) from failure
+    except OfficeDraftError as failure:
+        log_failure("POST /office/draft", 422, Exception(failure.last_reason[:200]))
+        raise HTTPException(status_code=422, detail=str(failure)) from failure
+    except ProviderError as failure:
+        log_failure("POST /office/draft", 503, failure)
+        raise HTTPException(status_code=503, detail=str(failure)) from failure
+    return {
+        "kind": draft.kind,
+        "extension": draft.extension,
+        "file_base64": draft.file_base64,
+        "review": draft.review,
+        "attempts": draft.attempts,
+        "model": draft.model,
+        "seconds": draft.seconds,
+    }
 
 
 def plan_ask(request: ChatRequest, principal: Principal) -> AskPlan:

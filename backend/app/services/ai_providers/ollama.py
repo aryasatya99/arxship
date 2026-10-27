@@ -54,11 +54,14 @@ class OllamaProvider(AIProvider):
     def model(self) -> str:
         return OLLAMA_MODEL
 
-    def request_body(self, system: str, prompt: str, structured: bool, max_tokens: int = 256) -> dict:
+    def request_body(
+        self, system: str, prompt: str, structured: bool, max_tokens: int = 256, schema: dict | None = None,
+    ) -> dict:
         body = {"model": OLLAMA_MODEL, "system": system, "prompt": prompt, "stream": False}
         if structured:
             # The reasoning text is never used and was most of the latency.
-            body.update({"think": False, "format": "json", "options": {"num_predict": max_tokens}})
+            # With a JSON schema, Ollama constrains the output to its shape.
+            body.update({"think": False, "format": schema or "json", "options": {"num_predict": max_tokens}})
         return body
 
     async def availability(self) -> Availability:
@@ -73,11 +76,13 @@ class OllamaProvider(AIProvider):
             return Availability(False, "Model not installed")
         return Availability(True, "Available")
 
-    async def _complete(self, system: str, prompt: str, structured: bool, max_tokens: int) -> str:
+    async def _complete(
+        self, system: str, prompt: str, structured: bool, max_tokens: int, schema: dict | None = None,
+    ) -> str:
         async with httpx.AsyncClient(timeout=OLLAMA_TIMEOUT) as client:
             response = await client.post(
                 f"{OLLAMA_URL}/api/generate",
-                json=self.request_body(system, prompt, structured, max_tokens),
+                json=self.request_body(system, prompt, structured, max_tokens, schema),
             )
             response.raise_for_status()
             return response.json().get("response", "")

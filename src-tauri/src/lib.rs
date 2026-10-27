@@ -15,6 +15,7 @@ mod remote;
 mod storage;
 mod watcher;
 mod apps;
+mod office;
 
 use tauri::Manager;
 
@@ -81,6 +82,8 @@ pub fn run() {
             commands::ask_cancel,
             app_log::log_window_error,
             commands::ask_action_draft,
+            commands::office_draft,
+            commands::stage_office_file,
             commands::get_item_metadata,
             commands::open_item,
             commands::import_document,

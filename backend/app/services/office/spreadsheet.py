@@ -1,0 +1,291 @@
+"""Spreadsheet templates: the JSON spec a model drafts, its strict checks,
+and the .xlsx ARXSHIP builds from it with openpyxl.
+
+A spec is sheets of typed columns and rows. In a "text" column every value
+is stored as text, even one starting with = + - or @ (it never becomes a
+formula). In the other columns a value starting with = is a formula and must
+pass `formulas.validate_formula`; anything else must fit the column's type.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import re
+
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+from .formulas import FormulaError, numeric_columns_read, validate_formula
+
+MAX_SHEETS = 20
+MAX_COLUMNS = 50
+MAX_ROWS = 5000
+MAX_CELLS = 100_000
+MAX_TEXT_CHARS = 2000
+MAX_OUTPUT_BYTES = 10 * 1024 * 1024
+
+COLUMN_TYPES = ("text", "number", "integer", "currency", "percent", "date")
+NUMBER_FORMATS = {
+    "number": "#,##0.##",
+    "integer": "0",
+    "currency": "#,##0.00",
+    "percent": "0.00%",
+    "date": "yyyy-mm-dd",
+}
+_SHEET_NAME_FORBIDDEN = re.compile(r"[\[\]:*?/\\]")
+
+JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string"},
+        "sheets": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_SHEETS,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "columns": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": MAX_COLUMNS,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "header": {"type": "string"},
+                                "type": {"type": "string", "enum": list(COLUMN_TYPES)},
+                            },
+                            "required": ["header", "type"],
+                        },
+                    },
+                    "rows": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": ["string", "number", "null"]}},
+                    },
+                },
+                "required": ["name", "columns", "rows"],
+            },
+        },
+    },
+    "required": ["sheets"],
+}
+
+INSTRUCTIONS = """Draft a spreadsheet as one JSON object with "title" and "sheets".
+Each sheet has "name" (at most 31 characters, none of [ ] : * ? / \\),
+"columns" (each {"header", "type"}; type is one of text, number, integer,
+currency, percent, date) and "rows" (arrays with one value per column).
+Rules:
+- Headers are short words with spaces, in the language of the request.
+- Give 4 to 8 realistic example rows.
+- A column that is computed from others (difference, total, amount x price,
+  duration) holds a formula in every row, for example "=C2-B2" or "=D2*E2".
+- End with a total row when amounts are summed, for example "=SUM(B2:B7)".
+- Row 1 is the header row, so the first data row is row 2.
+- Dates are "YYYY-MM-DD"; numbers are plain numbers without currency signs.
+- Formulas only in number, integer, currency or percent columns.
+Example:
+{"title": "Expenses", "sheets": [{"name": "March", "columns": [
+ {"header": "Item", "type": "text"}, {"header": "Planned", "type": "currency"},
+ {"header": "Actual", "type": "currency"}, {"header": "Difference", "type": "currency"}],
+ "rows": [["Rent", 1000, 1000, "=B2-C2"], ["Food", 300, 340, "=B3-C3"],
+ ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)", "=B4-C4"]]}]}"""
+
+
+class SpecError(ValueError):
+    """Why a spec is refused; safe to show and to give back to the model."""
+
+
+def _text(value, what: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SpecError(f"{what} must be a non-empty string")
+    value = value.strip()
+    if len(value) > MAX_TEXT_CHARS:
+        raise SpecError(f"{what} is too long")
+    return value
+
+
+def parse_spec(data) -> dict:
+    """The checked spec, or SpecError with a reason the model can act on."""
+    if not isinstance(data, dict):
+        raise SpecError("The reply must be one JSON object with a sheets list")
+    sheets = data.get("sheets")
+    if not isinstance(sheets, list) or not sheets:
+        raise SpecError("The sheets list must hold at least one sheet")
+    if len(sheets) > MAX_SHEETS:
+        raise SpecError(f"A template has at most {MAX_SHEETS} sheets")
+    names = [_sheet_name(sheet) for sheet in sheets]
+    seen = set()
+    for name in names:
+        if name.lower() in seen:
+            raise SpecError(f"The sheet name {name} is used twice")
+        seen.add(name.lower())
+
+    total_cells = 0
+    parsed = []
+    for sheet, name in zip(sheets, names, strict=True):
+        columns = sheet.get("columns")
+        if not isinstance(columns, list) or not columns or len(columns) > MAX_COLUMNS:
+            raise SpecError(f"Sheet {name} needs 1 to {MAX_COLUMNS} columns")
+        checked_columns = []
+        for column in columns:
+            if not isinstance(column, dict):
+                raise SpecError(f"Each column of sheet {name} must be an object")
+            header = _text(column.get("header"), f"A column header of sheet {name}")[:100]
+            kind = column.get("type")
+            if kind not in COLUMN_TYPES:
+                raise SpecError(f"Column {header}: type must be one of {', '.join(COLUMN_TYPES)}")
+            checked_columns.append({"header": header, "type": kind})
+        rows = sheet.get("rows")
+        if not isinstance(rows, list) or len(rows) > MAX_ROWS:
+            raise SpecError(f"Sheet {name} needs a rows list of at most {MAX_ROWS} rows")
+        total_cells += (len(rows) + 1) * len(checked_columns)
+        if total_cells > MAX_CELLS:
+            raise SpecError(f"A template has at most {MAX_CELLS} cells")
+        checked_rows = []
+        for index, row in enumerate(rows, start=2):
+            if not isinstance(row, list) or len(row) > len(checked_columns):
+                raise SpecError(f"Row {index} of sheet {name} has more values than columns")
+            row = row + [None] * (len(checked_columns) - len(row))
+            checked_rows.append([
+                _cell(value, column, names, f"{get_column_letter(position + 1)}{index} of sheet {name}", (name, position + 1, index))
+                for position, (value, column) in enumerate(zip(row, checked_columns, strict=True))
+            ])
+        _refuse_math_on_text(name, checked_columns, checked_rows)
+        parsed.append({"name": name, "columns": checked_columns, "rows": checked_rows})
+
+    title = data.get("title")
+    return {"title": title.strip()[:200] if isinstance(title, str) else "", "sheets": parsed}
+
+
+def _refuse_math_on_text(sheet: str, columns: list[dict], rows: list[list]) -> None:
+    """A small model often multiplies by the wrong column; text columns are
+    the case that is certainly wrong."""
+    for index, row in enumerate(rows, start=2):
+        for position, value in enumerate(row, start=1):
+            if not isinstance(value, dict):
+                continue
+            for other_sheet, first, last in numeric_columns_read(value["formula"]):
+                if other_sheet is not None and other_sheet.lower() != sheet.lower():
+                    continue
+                for column in range(first or 1, (last or len(columns)) + 1):
+                    if column <= len(columns) and columns[column - 1]["type"] == "text":
+                        raise SpecError(
+                            f"The formula in {get_column_letter(position)}{index} of sheet {sheet} does arithmetic "
+                            f"on the text column {columns[column - 1]['header']}; use a number column"
+                        )
+
+
+def _sheet_name(sheet) -> str:
+    if not isinstance(sheet, dict):
+        raise SpecError("Each sheet must be an object")
+    name = sheet.get("name")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 31 or _SHEET_NAME_FORBIDDEN.search(name):
+        raise SpecError("Each sheet name must have 1 to 31 characters and none of [ ] : * ? / \\")
+    return name.strip()
+
+
+def _cell(value, column: dict, sheet_names: list[str], where: str, at: tuple[str, int, int]):
+    kind = column["type"]
+    if value is None or value == "":
+        return None
+    if kind == "text":
+        if isinstance(value, bool):
+            return str(value)
+        if isinstance(value, (int, float)):
+            return value
+        return str(value)[:MAX_TEXT_CHARS]
+    if isinstance(value, str) and value.startswith("="):
+        try:
+            validate_formula(value, set(sheet_names), at)
+        except FormulaError as failure:
+            raise SpecError(f"The formula in {where} is refused: {failure}") from failure
+        return {"formula": value}
+    if kind == "date":
+        if isinstance(value, str):
+            parsed = _date(value.strip())
+            if parsed is not None:
+                return parsed
+        raise SpecError(f"{where} needs a date as YYYY-MM-DD")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SpecError(f"{where} needs a number (column {column['header']})")
+    return int(value) if kind == "integer" else value
+
+
+_DATE_FORMS = ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y")
+
+
+def _date(text: str) -> dt.date | None:
+    """YYYY-MM-DD, or the common YYYY/MM/DD, DD/MM/YYYY and DD-MM-YYYY."""
+    for form in _DATE_FORMS:
+        try:
+            return dt.datetime.strptime(text, form).date()
+        except ValueError:
+            continue
+    return None
+
+
+def build_xlsx(spec: dict) -> bytes:
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    workbook.properties.creator = "ARXSHIP"
+    if spec.get("title"):
+        workbook.properties.title = spec["title"]
+    header_font = Font(bold=True)
+    header_fill = PatternFill("solid", fgColor="E8EEF7")
+    for sheet_spec in spec["sheets"]:
+        sheet = workbook.create_sheet(sheet_spec["name"])
+        widths = []
+        for position, column in enumerate(sheet_spec["columns"], start=1):
+            cell = sheet.cell(row=1, column=position, value=column["header"])
+            cell.data_type = "s"
+            cell.font = header_font
+            cell.fill = header_fill
+            widths.append(len(column["header"]))
+        for row_index, row in enumerate(sheet_spec["rows"], start=2):
+            for position, (value, column) in enumerate(zip(row, sheet_spec["columns"], strict=True), start=1):
+                if value is None:
+                    continue
+                cell = sheet.cell(row=row_index, column=position)
+                if isinstance(value, dict):
+                    cell.value = value["formula"]
+                else:
+                    cell.value = value
+                    if isinstance(value, str):
+                        # Text stays text: = + - @ never start a formula here.
+                        cell.data_type = "s"
+                if column["type"] in NUMBER_FORMATS:
+                    cell.number_format = NUMBER_FORMATS[column["type"]]
+                widths[position - 1] = max(widths[position - 1], min(len(str(cell.value)), 50))
+        for position, width in enumerate(widths, start=1):
+            sheet.column_dimensions[get_column_letter(position)].width = min(max(width + 2, 8), 52)
+        sheet.freeze_panes = "A2"
+        if sheet_spec["rows"]:
+            last = get_column_letter(len(sheet_spec["columns"]))
+            sheet.auto_filter.ref = f"A1:{last}{len(sheet_spec['rows']) + 1}"
+    output = io.BytesIO()
+    workbook.save(output)
+    data = output.getvalue()
+    if len(data) > MAX_OUTPUT_BYTES:
+        raise SpecError("The workbook would be larger than 10 MB")
+    return data
+
+
+def review(spec: dict) -> dict:
+    """What the person checks before proposing the file: no cell contents."""
+    sheets = []
+    for sheet in spec["sheets"]:
+        formulas = []
+        for row in sheet["rows"]:
+            for value in row:
+                if isinstance(value, dict) and value["formula"] not in formulas:
+                    formulas.append(value["formula"])
+        sheets.append({
+            "name": sheet["name"],
+            "columns": [column["header"] for column in sheet["columns"]],
+            "rows": len(sheet["rows"]),
+            "formulas": formulas[:20],
+        })
+    return {"title": spec.get("title", ""), "sheets": sheets}

@@ -2535,3 +2535,38 @@ body.dragging * {
   font-size: 11px;
   padding: 2px 6px;
 }
+
+/* ---------- New from Template ---------- */
+
+.template-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.template-form input,
+.template-form select,
+.template-form textarea {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 5px 7px;
+  background: transparent;
+}
+
+.template-actions {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+
+.template-review {
+  font-size: 12px;
+  white-space: pre-wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}

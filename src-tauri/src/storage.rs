@@ -1040,6 +1040,10 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<Vec<String>, StorageError> {
         Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
     }
+    /// Check a drafted Office file and stage it for an agent proposal.
+    fn stage_office_file(&self, _relative_path: &str, _bytes: &[u8]) -> Result<String, StorageError> {
+        Err(StorageError::unsupported("Office templates are local"))
+    }
     /// Launch Sets (F3): named lists of Drive items and the app each opens in.
     fn list_launch_sets(&self) -> Result<Vec<LaunchSet>, StorageError> {
         Err(StorageError::unsupported("Launch Sets are local"))
@@ -9753,6 +9757,10 @@ impl StorageBackend for LocalStorageBackend {
 
     fn list_launch_sets(&self) -> Result<Vec<LaunchSet>, StorageError> {
         self.list_launch_sets_inner()
+    }
+
+    fn stage_office_file(&self, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
+        self.stage_office_file_inner(relative_path, bytes)
     }
 
     fn create_launch_set(&self, name: &str) -> Result<String, StorageError> {
@@ -23603,6 +23611,58 @@ mod tests {
         assert!(backend.read_workspace_item(LOCAL_PRINCIPAL_ID, &workspace_id, &injected).is_ok());
         let audit = fs::read_to_string(vault.root.join("metadata/identity/audit.log")).unwrap();
         assert!(!audit.contains("rm -rf") && !audit.contains("evil.example"), "content never reaches the audit log");
+    }
+
+    #[test]
+    fn a_drafted_office_file_is_staged_proposed_by_hash_and_accepted_into_the_workspace() {
+        let (vault, backend) = TestVault::new();
+        let (agent_id, workspace_id) = open_drive_workspace(&backend);
+        let before = primary_snapshot(&vault.root);
+        let workbook = crate::office::tests::workbook();
+        let hash = backend.stage_office_file("Budget.xlsx", &workbook).unwrap();
+        assert_eq!(hash, LocalStorageBackend::content_hash(&workbook));
+
+        let propose = |path: &str, parameters: serde_json::Value, n: u64| {
+            backend.submit_agent_action(
+                LOCAL_PRINCIPAL_ID,
+                &json_proposal(serde_json::json!({
+                    "action_type": "create_file", "workspace_id": workspace_id, "agent_id": agent_id,
+                    "relative_path": path, "expected_version": "", "operation_id": op(n),
+                    "parameters": parameters,
+                })),
+            )
+        };
+        let proposed = propose("Budget.xlsx", serde_json::json!({ "content_office_sha256": hash }), 930).unwrap();
+        assert_eq!(proposed.status, "proposed");
+        assert_eq!(proposed.content_office_sha256, hash);
+        assert!(proposed.content_utf8.is_empty());
+        // The record names the file by hash; the bytes are not in it.
+        let records = fs::read_dir(vault.root.join("agent-actions/records")).unwrap();
+        for record in records.flatten() {
+            assert!(fs::metadata(record.path()).unwrap().len() < 16 * 1024, "a record holds file bytes");
+        }
+        assert_eq!(primary_snapshot(&vault.root), before, "a proposal reached Primary");
+        let accepted = backend.accept_agent_action(LOCAL_PRINCIPAL_ID, &proposed.action_id).unwrap();
+        assert_eq!(accepted.status, "completed", "{}", accepted.detail);
+        assert_eq!(workspace_bytes(&backend, &workspace_id, "Budget.xlsx"), workbook);
+        assert_eq!(primary_snapshot(&vault.root), before, "Accept reached Primary before Merge");
+
+        // Refused: a non-Office name, an unknown hash, both kinds of content.
+        assert!(propose("Budget.txt", serde_json::json!({ "content_office_sha256": hash }), 931).is_err());
+        assert!(propose("Other.xlsx", serde_json::json!({ "content_office_sha256": "0".repeat(64) }), 932).is_err());
+        assert!(propose("Both.xlsx", serde_json::json!({ "content_office_sha256": hash, "content_utf8": "x" }), 933).is_err());
+        // A package with a macro is never staged.
+        let macro_book = crate::office::tests::zip_with(&[
+            ("[Content_Types].xml", b"x"),
+            ("xl/workbook.xml", b"x"),
+            ("xl/vbaProject.bin", b"x"),
+        ]);
+        assert_code(backend.stage_office_file("Macro.xlsx", &macro_book), "unsupported");
+        assert_code(backend.stage_office_file("Budget.xlsm", &workbook), "unsupported");
+        // A staged file changed on disk is refused at Accept time.
+        fs::write(vault.root.join("metadata/office-staging").join(&hash), b"tampered").unwrap();
+        let again = propose("Again.xlsx", serde_json::json!({ "content_office_sha256": hash }), 934);
+        assert!(again.is_err(), "tampered staging was accepted");
     }
 
     #[test]
