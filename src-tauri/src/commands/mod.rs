@@ -551,6 +551,62 @@ pub(crate) mod finder {
         )
     }
 
+    pub fn list_launch_sets(drive: &DriveService, token: &str) -> Result<Vec<crate::storage::LaunchSet>, StorageError> {
+        private_read(drive, token, || drive.backend().list_launch_sets())
+    }
+
+    /// Launch Sets as the window shows them: app names, and whether each app is installed.
+    pub fn launch_sets(
+        drive: &DriveService,
+        token: &str,
+        catalog: &dyn crate::apps::AppCatalog,
+    ) -> Result<Vec<crate::drive::LaunchSetView>, StorageError> {
+        private_read(drive, token, || drive.launch_sets(catalog))
+    }
+
+    /// Launch Set changes: the set id and counts, never item paths or the
+    /// set's name (it is the person's text).
+    pub fn create_launch_set(drive: &DriveService, token: &str, name: &str) -> Result<String, StorageError> {
+        audited(drive, token, "launch_set_create", "drive", Vec::new(), || drive.backend().create_launch_set(name), |id| {
+            vec![("set", quoted(id))]
+        })
+    }
+
+    pub fn rename_launch_set(drive: &DriveService, token: &str, id: &str, name: &str) -> Result<(), StorageError> {
+        audited(drive, token, "launch_set_rename", "drive", vec![("set", quoted(id))], || drive.backend().rename_launch_set(id, name), |_| Vec::new())
+    }
+
+    pub fn delete_launch_set(drive: &DriveService, token: &str, id: &str) -> Result<(), StorageError> {
+        audited(drive, token, "launch_set_delete", "drive", vec![("set", quoted(id))], || drive.backend().delete_launch_set(id), |_| Vec::new())
+    }
+
+    pub fn add_launch_items(drive: &DriveService, token: &str, id: &str, paths: &[String]) -> Result<(), StorageError> {
+        audited(
+            drive, token, "launch_set_add", "drive",
+            vec![("set", quoted(id)), ("count", paths.len().to_string())],
+            || drive.backend().add_launch_items(id, paths),
+            |_| Vec::new(),
+        )
+    }
+
+    pub fn remove_launch_items(drive: &DriveService, token: &str, id: &str, paths: &[String]) -> Result<(), StorageError> {
+        audited(
+            drive, token, "launch_set_remove", "drive",
+            vec![("set", quoted(id)), ("count", paths.len().to_string())],
+            || drive.backend().remove_launch_items(id, paths),
+            |_| Vec::new(),
+        )
+    }
+
+    pub fn set_launch_item_app(drive: &DriveService, token: &str, id: &str, path: &str, bundle_id: &str) -> Result<(), StorageError> {
+        audited(
+            drive, token, "launch_set_app", "drive",
+            vec![("set", quoted(id)), ("app", quoted(bundle_id))],
+            || drive.backend().set_launch_item_app(id, path, bundle_id),
+            |_| Vec::new(),
+        )
+    }
+
     /// `open_item` with the launcher passed in, for tests.
     #[cfg(test)]
     pub fn open_item_with(
@@ -1055,6 +1111,41 @@ pub fn share_item(window: tauri::WebviewWindow, location: String, relative_path:
     authorized(|token| {
         finder::share_item(&DriveService::local()?, token, &location, &relative_path, &crate::apps::WindowShare(window))
     })
+}
+
+#[tauri::command]
+pub fn list_launch_sets() -> Result<Vec<crate::drive::LaunchSetView>, StorageError> {
+    authorized(|token| finder::launch_sets(&DriveService::local()?, token, &crate::apps::SystemApps))
+}
+
+#[tauri::command]
+pub fn create_launch_set(name: String) -> Result<String, StorageError> {
+    authorized(|token| finder::create_launch_set(&DriveService::local()?, token, &name))
+}
+
+#[tauri::command]
+pub fn rename_launch_set(id: String, name: String) -> Result<(), StorageError> {
+    authorized(|token| finder::rename_launch_set(&DriveService::local()?, token, &id, &name))
+}
+
+#[tauri::command]
+pub fn delete_launch_set(id: String) -> Result<(), StorageError> {
+    authorized(|token| finder::delete_launch_set(&DriveService::local()?, token, &id))
+}
+
+#[tauri::command]
+pub fn add_launch_items(id: String, relative_paths: Vec<String>) -> Result<(), StorageError> {
+    authorized(|token| finder::add_launch_items(&DriveService::local()?, token, &id, &relative_paths))
+}
+
+#[tauri::command]
+pub fn remove_launch_items(id: String, relative_paths: Vec<String>) -> Result<(), StorageError> {
+    authorized(|token| finder::remove_launch_items(&DriveService::local()?, token, &id, &relative_paths))
+}
+
+#[tauri::command]
+pub fn set_launch_item_app(id: String, relative_path: String, bundle_id: String) -> Result<(), StorageError> {
+    authorized(|token| finder::set_launch_item_app(&DriveService::local()?, token, &id, &relative_path, &bundle_id))
 }
 
 #[tauri::command]
@@ -2548,6 +2639,9 @@ mod tests {
         fn icon_png(&self, _app_path: &Path) -> Option<Vec<u8>> {
             Some(vec![0x89, b'P', b'N', b'G'])
         }
+        fn app_for_bundle(&self, bundle_id: &str) -> Option<crate::apps::AppEntry> {
+            self.apps.iter().find(|app| app.bundle_id == bundle_id).cloned()
+        }
         fn open(&self, target: &Path, app_path: &Path) -> Result<(), crate::storage::StorageError> {
             self.opened.borrow_mut().push((target.to_path_buf(), app_path.display().to_string()));
             Ok(())
@@ -2598,6 +2692,25 @@ mod tests {
         assert!(finder::open_item_with_app(&drive, &owner, "trash", "old-plan.txt", "com.apple.Preview", &catalog).is_err());
         assert!(finder::open_item_with_app(&drive, "not-a-session", "drive", "Plans/site.dwg", "com.apple.Preview", &catalog).is_err());
         assert_eq!(catalog.opened.borrow().len(), 1, "nothing else was opened");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn launch_sets_list_with_app_names_and_whether_each_app_is_installed() {
+        let (base, drive, owner) = phase3_fixture();
+        let catalog = FakeCatalog::new();
+        let set = drive.backend().create_launch_set("Plans").unwrap();
+        drive.backend().add_launch_items(&set, &["Plans/plan.txt".to_string(), "Plans".to_string()]).unwrap();
+        drive.backend().set_launch_item_app(&set, "Plans/plan.txt", "com.microsoft.VSCode").unwrap();
+        drive.backend().set_launch_item_app(&set, "Plans", "com.example.Uninstalled").unwrap();
+        let sets = finder::launch_sets(&drive, &owner, &catalog).unwrap();
+        let items = &sets[0].items;
+        assert_eq!((items[0].name.as_str(), items[0].kind.as_str(), items[0].status.as_str()), ("plan.txt", "file", "available"));
+        assert_eq!((items[0].app_name.as_str(), items[0].app_installed), ("Visual Studio Code", true));
+        assert_eq!((items[1].app_name.as_str(), items[1].app_installed), ("", false));
+        let json = serde_json::to_string(&sets).unwrap();
+        assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
+        assert!(finder::launch_sets(&drive, "not-a-session", &catalog).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3314,6 +3427,26 @@ mod audit_tests {
         assert!(!line.values().any(|value| value.contains("c.txt")), "no paths: {line:?}");
         finder::set_view_group_by(&drive, &session, "drive", "Folder", "kind").unwrap();
         expect(last(&base), "view_group_by", "success", &[("path", "Folder"), ("group_by", "kind")]);
+        // Launch Sets: one line per change, with the set id and counts only.
+        let set = finder::create_launch_set(&drive, &session, "Monday").unwrap();
+        expect(last(&base), "launch_set_create", "success", &[("set", &set)]);
+        let items = vec!["Folder".to_string(), "Folder/c.txt".to_string()];
+        finder::add_launch_items(&drive, &session, &set, &items).unwrap();
+        let line = last(&base);
+        expect(line.clone(), "launch_set_add", "success", &[("set", &set), ("count", "2")]);
+        assert!(!line.values().any(|value| value.contains("c.txt")), "no paths: {line:?}");
+        finder::set_launch_item_app(&drive, &session, &set, "Folder/c.txt", "com.apple.TextEdit").unwrap();
+        expect(last(&base), "launch_set_app", "success", &[("set", &set), ("app", "com.apple.TextEdit")]);
+        finder::rename_launch_set(&drive, &session, &set, "Monday AM").unwrap();
+        expect(last(&base), "launch_set_rename", "success", &[("set", &set)]);
+        finder::remove_launch_items(&drive, &session, &set, &items[..1]).unwrap();
+        expect(last(&base), "launch_set_remove", "success", &[("set", &set), ("count", "1")]);
+        let lines = mutations(&base).len();
+        assert_eq!(finder::list_launch_sets(&drive, &session).unwrap()[0].items.len(), 1);
+        assert_eq!(mutations(&base).len(), lines, "listing is a read");
+        assert!(finder::list_launch_sets(&drive, "not-a-session").is_err());
+        finder::delete_launch_set(&drive, &session, &set).unwrap();
+        expect(last(&base), "launch_set_delete", "success", &[("set", &set)]);
         // Version retention: the preview writes no line; clean-up and the
         // automatic setting write one each, with counts only.
         let lines = mutations(&base).len();

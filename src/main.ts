@@ -100,6 +100,7 @@ import {
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
 import { appIconSrc, onlineAppConfirmText, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
+import { addPrompt, deleteSetMessage, itemAppLabel, itemStatusLabel, type LaunchItem, type LaunchSet } from "./launchSets.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -1942,6 +1943,8 @@ function showSelectionMenu(x: number, y: number) {
   if (selectionIsDrive()) {
     addMenuSeparator(menu);
     addBulkTagButtons(menu, paths, true);
+    addMenuSeparator(menu);
+    addMenuItem(menu, "Add to Launch Set…", () => void openLaunchSetsPanel(paths));
   }
   placeContextMenu(menu as HTMLElement, x, y);
 }
@@ -3488,6 +3491,10 @@ function showContextMenu(x: number, y: number) {
     addMenuItem(menu, "Share…", () => {
       void shareItem(item);
     });
+  }
+
+  if (resultLocation(item) === "drive") {
+    addMenuItem(menu, "Add to Launch Set…", () => void openLaunchSetsPanel([item.relative_path]));
   }
 
   if (canShowFork(item)) {
@@ -5127,20 +5134,29 @@ async function openProjectsShortcut() {
 
 /** Toolbar and sidebar controls of the Finder-like shell. */
 let openWithToken = 0;
+/** In "choose" mode the panel picks an app (for a Launch Set item) instead of opening. */
+let openWithChoose: ((app: AppChoice | null) => void) | null = null;
 
 function closeOpenWithPanel() {
   openWithToken += 1;
+  openWithChoose = null;
   document.querySelector("#open-with-panel")?.classList.remove("visible");
 }
 
-/** The apps macOS lists for the item (default first); one click opens it there. */
-async function openWithPanel(item: FileSystemItem) {
+/**
+ * The apps macOS lists for the item (default first); one click opens it
+ * there, or, with `choose`, hands the app (null: the default app) back.
+ */
+async function openWithPanel(item: FileSystemItem, choose?: (app: AppChoice | null) => void) {
   const panel = document.querySelector("#open-with-panel");
   const list = document.querySelector("#open-with-list");
   if (!panel || !list) return;
   const token = ++openWithToken;
+  openWithChoose = choose ?? null;
   const location = resultLocation(item);
-  settingsTextIn("#open-with-target", `Open “${item.name}” with:`);
+  const useDefault = document.querySelector<HTMLButtonElement>("#open-with-default");
+  if (useDefault) useDefault.hidden = !choose;
+  settingsTextIn("#open-with-target", choose ? `Choose the app for “${item.name}”:` : `Open “${item.name}” with:`);
   settingsTextIn("#open-with-message", "Looking for apps…");
   list.innerHTML = "";
   panel.classList.add("visible");
@@ -5174,7 +5190,15 @@ async function openWithPanel(item: FileSystemItem) {
       badge.textContent = notes.join(" · ");
       button.append(badge);
     }
-    button.addEventListener("click", () => void openItemWithApp(item, app));
+    button.addEventListener("click", () => {
+      const chosen = openWithChoose;
+      if (chosen) {
+        closeOpenWithPanel();
+        chosen(app);
+        return;
+      }
+      void openItemWithApp(item, app);
+    });
     list.appendChild(button);
   }
 }
@@ -5228,6 +5252,181 @@ function settingsTextIn(selector: string, text: string) {
   if (element) element.textContent = text;
 }
 
+// ---------- Launch Sets (F3) ----------
+
+let launchSets: LaunchSet[] = [];
+/** Paths waiting to be added ("Add to Launch Set…"), or null. */
+let launchSetAdding: string[] | null = null;
+
+function launchSetsMessage(text: string) {
+  settingsTextIn("#launch-sets-message", text);
+}
+
+async function openLaunchSetsPanel(adding: string[] | null = null) {
+  launchSetAdding = adding;
+  document.querySelector("#launch-sets-panel")?.classList.add("visible");
+  launchSetsMessage("");
+  await refreshLaunchSets();
+}
+
+function closeLaunchSetsPanel() {
+  launchSetAdding = null;
+  document.querySelector("#launch-sets-panel")?.classList.remove("visible");
+}
+
+async function refreshLaunchSets() {
+  try {
+    launchSets = await privateInvoke<LaunchSet[]>("list_launch_sets");
+  } catch (error) {
+    launchSets = [];
+    launchSetsMessage(errorText(error));
+  }
+  renderLaunchSets();
+}
+
+/** Run a Launch Set change, then show the sets again. */
+async function changeLaunchSets(command: string, args: Record<string, unknown>) {
+  try {
+    await invoke(command, args);
+  } catch (error) {
+    launchSetsMessage(errorText(error));
+  }
+  await refreshLaunchSets();
+}
+
+function launchSetButton(label: string, onClick: () => void, className = "secondary-button"): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function renderLaunchSets() {
+  const list = document.querySelector("#launch-sets-list");
+  if (!list) return;
+  list.innerHTML = "";
+  settingsTextIn(
+    "#launch-sets-intro",
+    launchSetAdding ? addPrompt(launchSetAdding.length) : "Open several Drive items, each in its own app, with one click.",
+  );
+  if (launchSets.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "version-empty";
+    empty.textContent = "No Launch Sets yet.";
+    list.appendChild(empty);
+    return;
+  }
+  for (const set of launchSets) {
+    const section = document.createElement("section");
+    section.className = "launch-set";
+    const header = document.createElement("div");
+    header.className = "launch-set-header";
+    const name = document.createElement("span");
+    name.className = "launch-set-name";
+    name.textContent = set.name;
+    header.appendChild(name);
+    if (launchSetAdding) {
+      const paths = launchSetAdding;
+      header.appendChild(
+        launchSetButton("Add Here", () => {
+          launchSetAdding = null;
+          void changeLaunchSets("add_launch_items", { id: set.id, relativePaths: paths });
+        }),
+      );
+    }
+    header.appendChild(launchSetButton("Rename…", () => void renameLaunchSet(set)));
+    header.appendChild(launchSetButton("Delete…", () => void deleteLaunchSet(set)));
+    section.appendChild(header);
+    for (const item of set.items) section.appendChild(launchItemRow(set, item));
+    list.appendChild(section);
+  }
+}
+
+function launchItemRow(set: LaunchSet, item: LaunchItem): HTMLElement {
+  const row = document.createElement("div");
+  row.className = "launch-item";
+  const name = document.createElement("span");
+  name.className = "launch-item-name";
+  name.textContent = item.name;
+  name.title = item.relative_path;
+  row.appendChild(name);
+  const status = itemStatusLabel(item);
+  if (status) {
+    const badge = document.createElement("span");
+    badge.className = "launch-item-status";
+    badge.textContent = status;
+    row.appendChild(badge);
+  }
+  const app = launchSetButton(itemAppLabel(item), () => void chooseLaunchItemApp(set, item), "launch-item-app");
+  app.disabled = item.status !== "available";
+  row.appendChild(app);
+  const remove = launchSetButton("×", () => {
+    void changeLaunchSets("remove_launch_items", { id: set.id, relativePaths: [item.relative_path] });
+  }, "launch-item-remove");
+  remove.setAttribute("aria-label", "Remove from set");
+  row.appendChild(remove);
+  return row;
+}
+
+async function chooseLaunchItemApp(set: LaunchSet, item: LaunchItem) {
+  const target = {
+    name: item.name,
+    relative_path: item.relative_path,
+    kind: item.kind === "folder" ? "folder" : "file",
+    size_bytes: 0,
+    extension: "",
+    modified_unix: 0,
+    created_unix: null,
+    location: "drive",
+  } as FileSystemItem;
+  await openWithPanel(target, (app) => {
+    void changeLaunchSets("set_launch_item_app", {
+      id: set.id,
+      relativePath: item.relative_path,
+      bundleId: app?.bundle_id ?? "",
+    });
+  });
+}
+
+async function newLaunchSet() {
+  const name = await buildDialog({ title: "New Launch Set", confirmLabel: "Create", showInput: true, placeholder: "Name" });
+  if (name === null) return;
+  let id: string;
+  try {
+    id = await invoke<string>("create_launch_set", { name });
+  } catch (error) {
+    launchSetsMessage(errorText(error));
+    return;
+  }
+  const adding = launchSetAdding;
+  if (adding) {
+    launchSetAdding = null;
+    await changeLaunchSets("add_launch_items", { id, relativePaths: adding });
+    return;
+  }
+  await refreshLaunchSets();
+}
+
+async function renameLaunchSet(set: LaunchSet) {
+  const name = await buildDialog({ title: "Rename Launch Set", inputValue: set.name, confirmLabel: "Rename", showInput: true });
+  if (name === null) return;
+  await changeLaunchSets("rename_launch_set", { id: set.id, name });
+}
+
+async function deleteLaunchSet(set: LaunchSet) {
+  const confirmed = await buildDialog({
+    title: "Delete Launch Set?",
+    message: deleteSetMessage(set.name),
+    confirmLabel: "Delete",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (confirmed === null) return;
+  await changeLaunchSets("delete_launch_set", { id: set.id });
+}
+
 let externalRefresh: number | null = null;
 
 /**
@@ -5278,6 +5477,14 @@ function setupShell() {
 
   void listen<DriveChange[]>("drive-items-changed", (event) => onDriveChanges(event.payload));
   document.querySelector("#close-open-with")?.addEventListener("click", closeOpenWithPanel);
+  document.querySelector("#open-with-default")?.addEventListener("click", () => {
+    const chosen = openWithChoose;
+    closeOpenWithPanel();
+    chosen?.(null);
+  });
+  document.querySelector("#more-launch-sets")?.addEventListener("click", () => void openLaunchSetsPanel());
+  document.querySelector("#close-launch-sets")?.addEventListener("click", closeLaunchSetsPanel);
+  document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 
   document.querySelector("#more-new-folder")?.addEventListener("click", () => {

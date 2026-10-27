@@ -71,6 +71,10 @@ export function installTauriMock(): void {
       files: 3, versions: 7, bytes: 2_400_000, removable_versions: 2, removable_blobs: 2, removable_bytes: 600_000,
       blocked: "", auto_cleanup: false, auto_since_unix: 0, max_versions: 50, max_age_days: 30,
     },
+    /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
+    launchSets: [] as { id: string; name: string; items: { relative_path: string; bundle_id: string; status: string; kind: string }[] }[],
+    /** Apps installed for Launch Sets, by bundle id. */
+    installedApps: { "com.apple.Preview": "Preview", "com.microsoft.VSCode": "Visual Studio Code" } as Record<string, string>,
     /** Drive tags by path, as `drive_tag_map` answers. */
     tags: {} as Record<string, string[]>,
     /** Group By per folder view, keyed "location:path". */
@@ -232,6 +236,52 @@ export function installTauriMock(): void {
       failing("share_item");
       const entry = findEntry(String(args.relativePath ?? ""));
       if (!entry || entry.kind !== "file") throw { code: "unsupported", message: "Share works for one file at a time" };
+    },
+    list_launch_sets: () =>
+      state.launchSets.map((set) => ({
+        id: set.id,
+        name: set.name,
+        items: set.items.map((item) => ({
+          ...item,
+          name: item.relative_path.split("/").pop(),
+          app_name: state.installedApps[item.bundle_id] ?? "",
+          app_installed: item.bundle_id === "" || item.bundle_id in state.installedApps,
+        })),
+      })),
+    create_launch_set: (args) => {
+      failing("create_launch_set");
+      const name = String(args.name).trim();
+      if (state.launchSets.some((set) => set.name.toLowerCase() === name.toLowerCase())) {
+        throw { code: "already_exists", message: "A Launch Set with this name already exists" };
+      }
+      const id = `ls_${String(state.launchSets.length + 1).padStart(16, "0")}`;
+      state.launchSets.push({ id, name, items: [] });
+      return id;
+    },
+    rename_launch_set: (args) => {
+      const set = state.launchSets.find((entry) => entry.id === args.id);
+      if (set) set.name = String(args.name).trim();
+    },
+    delete_launch_set: (args) => {
+      state.launchSets = state.launchSets.filter((entry) => entry.id !== args.id);
+    },
+    add_launch_items: (args) => {
+      const set = state.launchSets.find((entry) => entry.id === args.id)!;
+      for (const path of args.relativePaths as string[]) {
+        if (!set.items.some((item) => item.relative_path === path)) {
+          const entry = findEntry(path);
+          set.items.push({ relative_path: path, bundle_id: "", status: "available", kind: entry?.kind ?? "file" });
+        }
+      }
+    },
+    remove_launch_items: (args) => {
+      const set = state.launchSets.find((entry) => entry.id === args.id)!;
+      set.items = set.items.filter((item) => !(args.relativePaths as string[]).includes(item.relative_path));
+    },
+    set_launch_item_app: (args) => {
+      const set = state.launchSets.find((entry) => entry.id === args.id)!;
+      const item = set.items.find((entry) => entry.relative_path === args.relativePath)!;
+      item.bundle_id = String(args.bundleId);
     },
     open_with_apps: () => [
       { name: "Preview", bundle_id: "com.apple.Preview", is_default: true, icon_png_base64: "iVBORw0KGgo=", uploads_online: false },

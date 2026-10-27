@@ -9,6 +9,27 @@ pub struct DriveService {
     backend: Box<dyn StorageBackend>,
 }
 
+/// A Launch Set as the window shows it.
+#[derive(Debug, serde::Serialize)]
+pub struct LaunchSetView {
+    pub id: String,
+    pub name: String,
+    pub items: Vec<LaunchItemView>,
+}
+
+/// `app_name` is "" for the default app or an app that is not installed;
+/// `app_installed` is true for the default app.
+#[derive(Debug, serde::Serialize)]
+pub struct LaunchItemView {
+    pub relative_path: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String,
+    pub bundle_id: String,
+    pub app_name: String,
+    pub app_installed: bool,
+}
+
 #[derive(Debug, serde::Serialize)]
 pub struct OpenResult {
     pub action: String,
@@ -100,6 +121,34 @@ impl DriveService {
             return Err(StorageError::unsupported("Share works for one file at a time"));
         }
         presenter.present(&path)
+    }
+
+    pub fn launch_sets(&self, catalog: &dyn crate::apps::AppCatalog) -> Result<Vec<LaunchSetView>, StorageError> {
+        Ok(self
+            .backend
+            .list_launch_sets()?
+            .into_iter()
+            .map(|set| LaunchSetView {
+                id: set.id,
+                name: set.name,
+                items: set
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let app = catalog.app_for_bundle(&item.bundle_id);
+                        LaunchItemView {
+                            name: item.relative_path.rsplit('/').next().unwrap_or(&item.relative_path).to_string(),
+                            app_installed: item.bundle_id.is_empty() || app.is_some(),
+                            app_name: app.map(|app| app.name).unwrap_or_default(),
+                            relative_path: item.relative_path,
+                            kind: item.kind,
+                            status: item.status,
+                            bundle_id: item.bundle_id,
+                        }
+                    })
+                    .collect(),
+            })
+            .collect())
     }
 
     pub fn backend(&self) -> &dyn StorageBackend {

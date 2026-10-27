@@ -4,6 +4,7 @@ Changes in behavior that a person using ARXSHIP can notice. Newest first.
 
 ## Unreleased (2026-10-23)
 
+- **Launch Sets.** More → Launch Sets… keeps named lists of Drive files and folders, each with the app it opens in (picked from the Open With list, or the default app). Add the current selection with "Add to Launch Set…". Sets are kept in the vault; an item follows its file through renames and moves, and a file in Trash or gone stays in the set marked "In Trash" or "Missing".
 - **Open With warns about AI and cloud apps.** Apps known to send what they open to an online service (ChatGPT, Claude, Kimi, Perplexity, Canva, Notion, by bundle id) are marked "May upload online" and ask "This app may upload the file to an online service…" before opening. They are not blocked.
 - **Rows keep their names for VoiceOver.** Every listing row now has an accessible name (its name and what is shown under it). Rows outside the view are not drawn (for speed), and without it they were unnamed to VoiceOver and other assistive apps.
 - **Share.** "Share…" on one file (not a folder, not Trash) first says that a copy will leave the vault and that ARXSHIP cannot take it back, then shows the macOS share sheet (AirDrop, Mail, Messages, …). Nothing is sent until a service is chosen and confirmed there. The audit log gets one line per share, without the file's path. Sharing by link waits for the Remote API hardening.

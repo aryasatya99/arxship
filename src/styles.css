@@ -2476,3 +2476,62 @@ body.dragging * {
   color: var(--text-secondary);
   font-size: 11px;
 }
+
+/* ---------- Launch Sets ---------- */
+
+.launch-sets-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 10px 0;
+}
+
+.launch-set {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.launch-set-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.launch-set-name {
+  flex: 1;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.launch-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+}
+
+.launch-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.launch-item-status {
+  color: #b25000;
+  font-size: 11px;
+}
+
+.launch-item-app,
+.launch-item-remove {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  padding: 2px 6px;
+}

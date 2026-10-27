@@ -58,6 +58,8 @@ pub trait AppCatalog {
     /// Apps that can open `target`, default first.
     fn apps_for(&self, target: &Path) -> Vec<AppEntry>;
     fn icon_png(&self, app_path: &Path) -> Option<Vec<u8>>;
+    /// The installed app with this bundle id, if any.
+    fn app_for_bundle(&self, bundle_id: &str) -> Option<AppEntry>;
     /// Open `target` in the app at `app_path`.
     fn open(&self, target: &Path, app_path: &Path) -> Result<(), StorageError>;
 }
@@ -197,6 +199,15 @@ mod mac {
             offered(apps)
         }
 
+        fn app_for_bundle(&self, bundle_id: &str) -> Option<AppEntry> {
+            if bundle_id.is_empty() {
+                return None;
+            }
+            let workspace = NSWorkspace::sharedWorkspace();
+            let url = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?;
+            entry(&url, false)
+        }
+
         fn icon_png(&self, app_path: &Path) -> Option<Vec<u8>> {
             let workspace = NSWorkspace::sharedWorkspace();
             let image = workspace.iconForFile(&NSString::from_str(app_path.to_str()?));
@@ -232,6 +243,10 @@ impl AppCatalog for SystemApps {
     }
 
     fn icon_png(&self, _app_path: &Path) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn app_for_bundle(&self, _bundle_id: &str) -> Option<AppEntry> {
         None
     }
 
