@@ -20,6 +20,7 @@ mod office;
 mod ots;
 mod keychain;
 mod provider_keys;
+mod seed;
 
 use tauri::Manager;
 

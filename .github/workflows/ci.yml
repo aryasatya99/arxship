@@ -54,10 +54,12 @@ jobs:
               - scripts/uvicorn_log.json
               - backend/ruff.toml
               - backend/requirements-dev.lock
-              # Read by backend tests: Claude prices (test_claude_provider.py)
-              # and the OpenTimestamps fixtures (test_ots_crosscheck.py).
+              # Read by backend tests: Claude prices (test_claude_provider.py),
+              # the OpenTimestamps fixtures (test_ots_crosscheck.py).
               - src/claudeBudget.ts
               - src-tauri/tests/fixtures/ots/**
+              # The frozen L1 key vectors (test_l1_vectors.py).
+              - src-tauri/tests/fixtures/l1/**
             web:
               - *ci
               - src/**

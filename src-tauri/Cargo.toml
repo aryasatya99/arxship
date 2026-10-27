@@ -47,6 +47,12 @@ tar = { version = "=0.4.46", default-features = false }
 ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
 # OpenTimestamps (B3 stage 2): RIPEMD-160 appears in early Bitcoin proofs.
 ripemd = "0.1"
+# L1 recovery phrase: BIP39 words and checksum (rust-bitcoin, CC0), HKDF and
+# XChaCha20-Poly1305 (RustCrypto, already in the lockfile through age).
+bip39 = { version = "3", default-features = false, features = ["std", "zeroize"] }
+hkdf = "0.12"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+bech32 = "0.11"
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

@@ -1,0 +1,85 @@
+{
+  "about": "ARXSHIP L1 derivation vectors. Frozen: never edit. Python (backend/test_l1_vectors.py) and Rust (src-tauri/src/seed.rs) must both reproduce them.",
+  "hkdf_salt": "ARXSHIP L1 v1",
+  "argon2id": {
+    "time_cost": 3,
+    "memory_cost": 65536,
+    "parallelism": 1,
+    "hash_len": 32
+  },
+  "argon2_salt": "arxship/v1/passphrase-argon2id",
+  "labels": [
+    "arxship/v1/kek/private-vault",
+    "arxship/v1/kek/blocks",
+    "arxship/v1/kek/backup",
+    "arxship/v1/sign/chain",
+    "arxship/v1/sign/node",
+    "arxship/v1/account-recovery",
+    "arxship/v1/check"
+  ],
+  "cases": [
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "passphrase": "",
+      "bip39_seed": "408b285c123836004f4b8842c89324c1f01382450c0d439af345ba7fc49acf705489c6fc77dbd4e3dc1dd8cc6bc9f043db8ada1e243c4a0eafb290d399480840",
+      "ikm": "408b285c123836004f4b8842c89324c1f01382450c0d439af345ba7fc49acf705489c6fc77dbd4e3dc1dd8cc6bc9f043db8ada1e243c4a0eafb290d399480840",
+      "prk": "114749abe54c1678cd576f2c3bbf90c04e66fb4e9c825c1bc6e537b473580ef1",
+      "keys": {
+        "arxship/v1/kek/private-vault": "a6ae816cebfaed788a89f4a2c3f260ae98b8b6ab4e8cafdab2fab9a65bc5320e",
+        "arxship/v1/kek/blocks": "d25b3b46d598a5ab63e735d26a5d4e334590fb517602d3d0f4f75e60f060408e",
+        "arxship/v1/kek/backup": "a1752233d89dd64bbbd8d55fd8d9554ee16a0d1cb8feb0ccfaa8c4b609ca6aa2",
+        "arxship/v1/sign/chain": "434574b196e6724023d77e161e4a5fd6e892bf7665e5dd816d9cc218745014d0",
+        "arxship/v1/sign/node": "494547782183fd4f97e35142b6603cf4b8c33e3a19b7d84772355154f80b8ed6",
+        "arxship/v1/account-recovery": "22c50f3b4aea771a9506096d87ada09a3ce34a970ccb388573c389997aaa3b30",
+        "arxship/v1/check": "b5eeb1cba99876f8e17326990a4ba9ac7741c401d7b659fcd53cac8c9f7f0100"
+      },
+      "verifier": "4f6fffe04ecc7c2f2b3772cfe00e5365fcd1d4f95df736dad953517beb4e9190",
+      "age_recipient": "age1julpkqcm2fvujf30ug5t04j659ne06x5yvp3vv08hcwc8th80vss0jcqz6",
+      "chain_public_key": "86ac75f63f176a7df899fc17856cdf6e1f6de5c243980e8750db3e410a893db4",
+      "node_public_key": "86579c29308367504bb8ef91c92cbbd579f7a30f17bafa16754d04b6aaaefd0b",
+      "wrapped_0x11": "aadb7a0d89cc60b5c3b35ecdc88e8f6c1f25f97ec09bc866b8c8dab017273da45ce711e8cf85c1641932993e74c7e679"
+    },
+    {
+      "phrase": "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+      "passphrase": "correct horse battery staple 2026",
+      "bip39_seed": "17629b38dd1dc0e772bb58f20e912e2b46c419aa09a20b9191dda7686e05ddd3729bb58adf5507fe40161103baac36c5ffa9af00856df166a4b2f526e6fe81e3",
+      "ikm": "4d683776813a13741fe2e538cfec7726d278aedb947f757c0f4038f720fd799b",
+      "prk": "5c4dc26710ae87d16a90d8320ba80727c09e4017adc06d5af85bacb9e0582ebf",
+      "keys": {
+        "arxship/v1/kek/private-vault": "6bc732b31699f1090e12042b10582806eef2f490937512b2eb1a9c5e95539ac8",
+        "arxship/v1/kek/blocks": "8ab0898bcf95a237b8252357b5298c0bd2b4ff70051185348c8de9d6681b188f",
+        "arxship/v1/kek/backup": "8ee3d9568b5f11a3bff6a39c9d4ddfc2d9df7ae6bb41c490cf1bf0614524a677",
+        "arxship/v1/sign/chain": "95e11b086f66e7ab155439ecefb7121d0cf82452c1be3a483ea00f81b76cd852",
+        "arxship/v1/sign/node": "5c3a47af697ef806e29b9f92b7003fcf4709dd60816da517529e8285babbec90",
+        "arxship/v1/account-recovery": "7de7dfa3291471a1b27db342038ce134afb16f8a5da2006ab533b6f225b46363",
+        "arxship/v1/check": "3926dbbf91e6a9d3b7243cb2b554edf85b33a30a984a4d57937dbafd00090c30"
+      },
+      "verifier": "012dd1a3d91b1a0b29ceab66f5adc67c95ac3d340f6879ba7c655544b7223336",
+      "age_recipient": "age1ugyk879f93rnj0kpnh8cpr6krypur2dyxar55mce334faysw33mqnnhfxa",
+      "chain_public_key": "36bef8c5c75f430975611b879258f688f6c7dec3a6f6fd86d5f5118bb20aa72c",
+      "node_public_key": "f4ff4c12f206d859cfdf7757b376c3843189f0775b01dd01c7242d89dc4246b6",
+      "wrapped_0x11": "eb5f4b6d52e4eceb237fcc8258ed4b5e27890a38e05dab17cc093b82e025b29b4e06fef8d6cb1c0e6db4d610db921210"
+    },
+    {
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote",
+      "passphrase": "",
+      "bip39_seed": "e28a37058c7f5112ec9e16a3437cf363a2572d70b6ceb3b6965447623d620f14d06bb321a26b33ec15fcd84a3b5ddfd5520e230c924c87aaa0d559749e044fef",
+      "ikm": "e28a37058c7f5112ec9e16a3437cf363a2572d70b6ceb3b6965447623d620f14d06bb321a26b33ec15fcd84a3b5ddfd5520e230c924c87aaa0d559749e044fef",
+      "prk": "4ce615e0ac877487f3bb9f5fe9b3a170771f51aa2653fbff036872a4823bccf5",
+      "keys": {
+        "arxship/v1/kek/private-vault": "70e735ff0c8f1a4ff8f2c8f650a9ad1cf332ea8da3a18fb5b0aa18f6be773bc2",
+        "arxship/v1/kek/blocks": "7b26739264260301ed67bce04b80db9806cf167abc5c795b5889541cd5081e8c",
+        "arxship/v1/kek/backup": "312fcee280934592d4aadc9bf3c889ef7dbe8660a282094c26a733823bb2cf92",
+        "arxship/v1/sign/chain": "3f75dc7af17f6e386b5d7d48da192df8c32c02d807d8a953c6c582cc4dcc0291",
+        "arxship/v1/sign/node": "38a5dec632065a6360c8069ef82a587f905f67862a69c671d22b900a8eb19c0a",
+        "arxship/v1/account-recovery": "250f43db0a799ee7b4bbb76439592590d7589dd56bbdc5e73095450353df10db",
+        "arxship/v1/check": "e8632ee28ec1c5f25dc3297aa92b555c00115e54efb6f82ef5a0a22eca37e617"
+      },
+      "verifier": "85e5b21e5f6493ea50fdf987d8176ca87353d3a5d2031ecb6789feeb0efc65f0",
+      "age_recipient": "age1npa2mrcmvxmrtwzayqw64p5ffw6ss72zqqajwyhs75ex3yxyeq5qqz7n0g",
+      "chain_public_key": "1ff5984d5f343cf03f549fd41ceebfaeb79beb68e505cfe7e1fcee0abaa8d0e7",
+      "node_public_key": "bcdf050a4acb6231fae758fc245f162520cce68117f52ab8c67063365d2938e4",
+      "wrapped_0x11": "eaaf8968d87a562fb1a107200830b60328ee714607c522a281294cdc9dbe30857ff3153c089b0a5f8025e7b2d6741293"
+    }
+  ]
+}
