@@ -92,7 +92,8 @@ Rules:
   "=D2*E2". ARXSHIP copies it into every row; leave that column null in rows.
 - End with a total row when amounts are summed, for example "=SUM(B2:B7)".
 - Row 1 is the header row, so the first data row is row 2.
-- Dates are "YYYY-MM-DD"; numbers are plain numbers without currency signs.
+- Write every date exactly as YYYY-MM-DD, for example 2026-11-03 (not
+  03/11/2026, not 3 Nov 2026). Numbers are plain numbers without currency signs.
 - Formulas only in number, integer, currency or percent columns.
 Example:
 {"title": "Expenses", "sheets": [{"name": "March", "columns": [
@@ -142,7 +143,9 @@ def parse_spec(data) -> dict:
         for column in columns:
             if not isinstance(column, dict):
                 raise SpecError(f"Each column of sheet {name} must be an object")
-            header = _text(column.get("header"), f"A column header of sheet {name}")[:100]
+            header = _text(column.get("header"), f"A column header of sheet {name}")
+            # Headers are words with spaces: "Tanggal_Mulai" becomes "Tanggal Mulai".
+            header = " ".join(header.replace("_", " ").split())[:100]
             kind = column.get("type")
             if kind not in COLUMN_TYPES:
                 raise SpecError(f"Column {header}: type must be one of {', '.join(COLUMN_TYPES)}")
@@ -254,16 +257,59 @@ def _cell(value, column: dict, sheet_names: list[str], where: str, at: tuple[str
     return int(value) if kind == "integer" else value
 
 
-_DATE_FORMS = ("%Y-%m-%d", "%Y/%m/%d", "%d/%m/%Y", "%d-%m-%Y")
+# Month names and abbreviations, Indonesian and English.
+_MONTHS = {
+    name: number
+    for number, names in enumerate(
+        [
+            "januari january jan",
+            "februari february feb peb",
+            "maret march mar",
+            "april apr",
+            "mei may",
+            "juni june jun",
+            "juli july jul",
+            "agustus august agu agt aug",
+            "september sept sep",
+            "oktober october okt oct",
+            "november nopember nov nop",
+            "desember december des dec",
+        ],
+        start=1,
+    )
+    for name in names.split()
+}
+_ISO = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T ]\d{1,2}:\d{2}(?::\d{2})?)?")
+_NUMERIC = re.compile(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})")
+_DAY_MONTH = re.compile(r"(\d{1,2})\s+([A-Za-z]+)\.?,?\s+(\d{4})")
+_MONTH_DAY = re.compile(r"([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})")
 
 
 def _date(text: str) -> dt.date | None:
-    """YYYY-MM-DD, or the common YYYY/MM/DD, DD/MM/YYYY and DD-MM-YYYY."""
-    for form in _DATE_FORMS:
+    """A date in a common form, normalised: YYYY-MM-DD (with or without a
+    time), YYYY/MM/DD, DD/MM/YYYY (day first, as in Indonesia, unless the
+    day cannot be the month), DD-MM-YYYY, DD.MM.YYYY, "3 Nov 2026",
+    "3 November 2026", "November 3, 2026"; month names in Indonesian or
+    English. None when it is not a real date."""
+    text = text.strip()
+
+    def make(year: str, month: int | str | None, day: str) -> dt.date | None:
         try:
-            return dt.datetime.strptime(text, form).date()
-        except ValueError:
-            continue
+            return dt.date(int(year), int(month), int(day)) if month is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    if match := _ISO.fullmatch(text):
+        return make(match[1], match[2], match[3])
+    if match := _NUMERIC.fullmatch(text):
+        first, second = int(match[1]), int(match[2])
+        if second > 12 and first <= 12:
+            first, second = second, first
+        return make(match[3], second, str(first))
+    if match := _DAY_MONTH.fullmatch(text):
+        return make(match[3], _MONTHS.get(match[2].lower()), match[1])
+    if match := _MONTH_DAY.fullmatch(text):
+        return make(match[3], _MONTHS.get(match[1].lower()), match[2])
     return None
 
 

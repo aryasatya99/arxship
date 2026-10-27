@@ -15,7 +15,7 @@ from typing import Callable
 from app.services.ai_providers import AIProvider
 from app.services.ai_security import model_input_text, safe_label
 
-from . import document, presentation, spreadsheet
+from . import document, language, presentation, spreadsheet
 
 FRIENDLY_FAILURE = "The template could not be made. Try a more specific request."
 MAX_RETRIES = 2
@@ -37,6 +37,8 @@ class Kind:
     build: Callable[[dict], bytes]
     review: Callable[[dict], dict]
     error: type[Exception]
+    # The labels whose language is checked (sheet names, headers, titles).
+    labels: Callable[[dict], list[str]]
 
 
 KINDS: dict[str, Kind] = {
@@ -48,6 +50,8 @@ KINDS: dict[str, Kind] = {
         build=spreadsheet.build_xlsx,
         review=spreadsheet.review,
         error=spreadsheet.SpecError,
+        labels=lambda spec: [sheet["name"] for sheet in spec["sheets"]]
+        + [column["header"] for sheet in spec["sheets"] for column in sheet["columns"]],
     ),
     "document": Kind(
         extension="docx",
@@ -57,6 +61,7 @@ KINDS: dict[str, Kind] = {
         build=document.build_docx,
         review=document.review,
         error=document.SpecError,
+        labels=lambda spec: [spec["title"]] + [section["heading"] for section in spec["sections"]],
     ),
     "presentation": Kind(
         extension="pptx",
@@ -66,6 +71,7 @@ KINDS: dict[str, Kind] = {
         build=presentation.build_pptx,
         review=presentation.review,
         error=presentation.SpecError,
+        labels=lambda spec: [spec["title"]] + [slide["title"] for slide in spec["slides"]],
     ),
 }
 
@@ -97,7 +103,10 @@ async def draft_office_file(kind: str, request: str, provider: AIProvider) -> Of
     if not request:
         raise ValueError("Describe the file to make")
 
-    base_prompt = f"{spec_kind.instructions}\n\nRequest:\n{request}"
+    wanted = language.request_language(request)
+    base_prompt = "\n\n".join(
+        part for part in (spec_kind.instructions, language.prompt_line(wanted), f"Request:\n{request}") if part
+    )
     prompt = base_prompt
     last_reason = ""
     started = time.monotonic()
@@ -110,6 +119,11 @@ async def draft_office_file(kind: str, request: str, provider: AIProvider) -> Of
         else:
             try:
                 spec = spec_kind.parse(data)
+                foreign = language.foreign_labels(wanted, [label for label in spec_kind.labels(spec) if label])
+                if foreign:
+                    raise spec_kind.error(
+                        f"Write these in {wanted}, like the request: {', '.join(foreign[:8])}"
+                    )
                 content = spec_kind.build(spec)
             except spec_kind.error as failure:
                 last_reason = str(failure)

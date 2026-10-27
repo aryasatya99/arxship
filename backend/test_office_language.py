@@ -104,6 +104,9 @@ def dates_in_common_forms_become_dates():
     for bad in ["31/02/2026", "tomorrow", "2026-13-01", "3 Foo 2026", ""]:
         assert spreadsheet._date(bad) is None, bad
     assert "exactly as YYYY-MM-DD, for example 2026-11-03" in spreadsheet.INSTRUCTIONS
+    headers = spreadsheet.parse_spec({"sheets": [{"name": "Jadwal", "columns": [
+        {"header": "Tanggal_Mulai", "type": "date"}, {"header": " Durasi__Hari ", "type": "number"}], "rows": []}]})
+    assert [c["header"] for c in headers["sheets"][0]["columns"]] == ["Tanggal Mulai", "Durasi Hari"], "underscores become spaces"
 
 
 check("the request language is recognised", the_request_language_is_recognised)
