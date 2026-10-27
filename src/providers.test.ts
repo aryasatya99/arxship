@@ -4,6 +4,7 @@ import {
   providerFailureMessage,
   providerMenuDetail,
   providerName,
+  withSavedKey,
 } from "./providers.ts";
 
 function assert(condition: boolean, message: string): void {
@@ -71,6 +72,23 @@ test("a local search failure does not suggest switching models", () => {
     "ARXSHIP search is unavailable. Start Ollama Local for retrieval.",
   );
   assert(message === "ARXSHIP search is unavailable. Start Ollama Local for retrieval.", "no switch hint");
+});
+
+test("Claude is usable only with a saved key and the SDK installed", () => {
+  const listed = parseProviders({
+    providers: [
+      { id: "claude", name: "Claude", model: "claude-sonnet-5-5", available: false, status: "Not configured", installed: false },
+      { id: "ollama", name: "Ollama Local", model: "qwen3:4b", available: true, status: "Available" },
+    ],
+  });
+  assert(listed[1].installed === true, "installed defaults to true");
+  const none = withSavedKey(listed, false);
+  assert(none[0].available === false && none[0].status === "Not configured", "no key");
+  const noSdk = withSavedKey(listed, true);
+  assert(noSdk[0].available === false && noSdk[0].status === "Key saved; SDK not installed", "key without SDK");
+  const ready = withSavedKey([{ ...listed[0], installed: true }, listed[1]], true);
+  assert(ready[0].available === true && ready[0].status === "Ready (not tested)", "ready");
+  assert(withSavedKey(listed, true)[1] === listed[1], "others unchanged");
 });
 
 console.log(`${passed} passed`);

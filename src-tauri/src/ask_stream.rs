@@ -356,8 +356,14 @@ pub fn stream(
         // Nothing is sent; the window shows its usual "too large" message.
         return Ok(StreamEnd { status: 413, body: serde_json::json!({ "detail": REQUEST_TOO_LARGE }), cancelled: false });
     }
+    // A cloud provider's key (F4-M1), only when the question chose it.
+    let key_header = Zeroizing::new(
+        crate::provider_keys::header_for(payload)
+            .map(|(name, value)| format!("{name}: {}\r\n", value.as_str()))
+            .unwrap_or_default(),
+    );
     let cancelled = begin(id);
-    let result = exchange(session, base, id, &token, &body, limits, &cancelled, emit);
+    let result = exchange(session, base, id, &token, &key_header, &body, limits, &cancelled, emit);
     finish(id);
     result
 }
@@ -368,6 +374,7 @@ fn exchange(
     base: &str,
     id: u64,
     token: &str,
+    key_header: &str,
     body: &[u8],
     limits: Limits,
     cancelled: &AtomicBool,
@@ -386,7 +393,7 @@ fn exchange(
     // Wiped when dropped; the socket's own buffers are outside this.
     let request = Zeroizing::new(format!(
         "POST {STREAM_PATH} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
-         Accept: application/x-ndjson\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\
+         Accept: application/x-ndjson\r\nAuthorization: Bearer {token}\r\n{key_header}Content-Length: {}\r\n\
          Connection: close\r\n\r\n",
         body.len()
     ));

@@ -36,6 +36,7 @@ async def provider_statuses() -> list[dict]:
                 "model": provider.model(),
                 "available": status.available,
                 "status": status.label,
+                "installed": await provider.installed(),
                 "capabilities": sorted(provider.capabilities),
                 "default": provider.id == DEFAULT_PROVIDER,
             }

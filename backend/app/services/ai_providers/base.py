@@ -49,6 +49,10 @@ class AIProvider(ABC):
     @abstractmethod
     async def _complete(self, system: str, prompt: str, structured: bool, max_tokens: int) -> str: ...
 
+    async def installed(self) -> bool:
+        """Whether the provider's SDK is present (no credentials are checked)."""
+        return True
+
     def unavailable_message(self) -> str:
         return f"{self.name} is unavailable."
 

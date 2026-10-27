@@ -11,6 +11,8 @@ export type ProviderStatus = {
   model: string;
   available: boolean;
   status: string;
+  /** Whether its SDK is installed in the API (cloud providers). */
+  installed: boolean;
 };
 
 export const DEFAULT_PROVIDER: ProviderId = "ollama";
@@ -36,8 +38,23 @@ export function parseProviders(body: unknown): ProviderStatus[] {
         model: typeof entry.model === "string" ? entry.model.slice(0, 80) : "",
         available: entry.available === true,
         status: typeof entry.status === "string" ? entry.status.slice(0, 40) : "Unavailable",
+        installed: entry.installed !== false,
       },
     ];
+  });
+}
+
+/**
+ * Claude's key lives in the keychain (Rust), not in the API, so the API's
+ * public status alone says "Not configured". Combined with whether Rust has
+ * a key saved: usable only with a key and the SDK installed. Not yet tested
+ * against the real API, and the label says so.
+ */
+export function withSavedKey(statuses: ProviderStatus[], claudeKeySaved: boolean): ProviderStatus[] {
+  return statuses.map((status) => {
+    if (status.id !== "claude" || !claudeKeySaved) return status;
+    if (!status.installed) return { ...status, available: false, status: "Key saved; SDK not installed" };
+    return { ...status, available: true, status: "Ready (not tested)" };
   });
 }
 

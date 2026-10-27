@@ -16,6 +16,7 @@ from app.services.remote_drive import RemoteError, current_request_id, reset_req
 from app.services.storage_provider import registry_for
 from app.services.action_proposal import build_action_prompt, complete_action_prompt
 from app.services.ai_providers import ProviderError, get_provider, provider_statuses
+from app.services.ai_providers.keys import ANTHROPIC_KEY_HEADER, anthropic_key
 from app.services.arxship_session import Principal, principal_user, require_session
 from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
@@ -183,6 +184,18 @@ app.include_router(remote_drive_router)
 app.include_router(public_api_router)
 app.state.remote_blob_root = Path(__file__).resolve().parents[1] / "var" / "remote-blobs"
 app.state.storage_providers = registry_for(app.state.remote_blob_root)
+
+
+@app.middleware("http")
+async def provider_key_for_this_request(request: Request, call_next):
+    """A cloud provider key from the desktop app's header, for this request
+    only (F4-M1). It is cleared afterwards and never logged or returned."""
+
+    token = anthropic_key.set(request.headers.get(ANTHROPIC_KEY_HEADER) or None)
+    try:
+        return await call_next(request)
+    finally:
+        anthropic_key.reset(token)
 
 
 @app.middleware("http")

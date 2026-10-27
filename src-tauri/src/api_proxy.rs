@@ -94,11 +94,15 @@ pub fn post(
     // Wiped when dropped; the HTTP client keeps its own copy of the header.
     let authorization = zeroize::Zeroizing::new(format!("Bearer {}", token.as_str()));
     let agent = ureq::AgentBuilder::new().timeout(route.timeout()).build();
-    let result = agent
+    let mut request = agent
         .post(&format!("{base}{}", route.path()))
         .set("Content-Type", "application/json")
-        .set("Authorization", &authorization)
-        .send_bytes(&body);
+        .set("Authorization", &authorization);
+    // A cloud provider's key (F4-M1), only when the request chose it.
+    if let Some((name, value)) = crate::provider_keys::header_for(payload) {
+        request = request.set(name, &value);
+    }
+    let result = request.send_bytes(&body);
 
     let (status, response) = match result {
         Ok(response) => (response.status(), response),
@@ -186,6 +190,26 @@ mod tests {
         assert_eq!(reply.body["response"], "hi");
         assert!(!serde_json::to_string(&reply).unwrap().contains(&token), "the reply carries no token");
         assert!(session.is_active());
+    }
+
+    #[test]
+    fn a_providers_key_goes_only_to_requests_that_chose_it() {
+        let _lock = crate::provider_keys::TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = "sk-ant-api03-TESTONLY-headerkey-0000000000";
+        crate::provider_keys::save("claude", key).unwrap();
+        let session = signed_in(&format!("ses_{}", "ef".repeat(32)));
+
+        let (base, server) = serve_once("200 OK", r#"{"model_output":"{}"}"#);
+        post(&session, &base, ApiRoute::OfficeDraft, &serde_json::json!({ "kind": "document", "prompt": "x", "provider": "claude" })).unwrap();
+        let request = server.join().unwrap();
+        let (head, body) = request.split_once("\n\n").unwrap();
+        assert!(head.to_ascii_lowercase().contains(&format!("x-arxship-anthropic-key: {}", key.to_ascii_lowercase())), "{head}");
+        assert!(!body.contains(key), "the key is never in the body");
+
+        let (base, server) = serve_once("200 OK", r#"{"model_output":"{}"}"#);
+        post(&session, &base, ApiRoute::OfficeDraft, &serde_json::json!({ "kind": "document", "prompt": "x", "provider": "ollama" })).unwrap();
+        assert!(!server.join().unwrap().contains(key), "a local request carries no key");
+        crate::provider_keys::clear("claude").unwrap();
     }
 
     #[test]

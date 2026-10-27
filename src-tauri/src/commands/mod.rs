@@ -582,6 +582,16 @@ pub(crate) mod finder {
         })
     }
 
+    /// Saving or removing a provider key: one line naming the provider only.
+    pub fn change_provider_key(
+        drive: &DriveService,
+        token: &str,
+        provider: &str,
+        change: impl FnOnce() -> Result<(), StorageError>,
+    ) -> Result<(), StorageError> {
+        audited(drive, token, "ai_provider_key", "drive", vec![("provider", quoted(provider))], change, |_| Vec::new())
+    }
+
     /// A checked Office file kept for a proposal: one line with its type and
     /// size, never its name or contents.
     pub fn stage_office_file(drive: &DriveService, token: &str, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
@@ -1296,6 +1306,37 @@ pub async fn office_fill_draft(
     .await
     .map_err(|_| StorageError::io("Failed to read file"))??;
     ask_api(crate::api_proxy::ApiRoute::OfficeFill, payload).await
+}
+
+/// F4-M1: whether a cloud provider's key is saved (and its last four
+/// characters). The key itself never leaves Rust.
+#[tauri::command]
+pub fn provider_key_status(provider: String) -> Result<crate::provider_keys::KeyStatus, StorageError> {
+    authorized(|token| {
+        signed_in(&DriveService::local()?, token)?;
+        crate::provider_keys::status(&provider)
+    })
+}
+
+/// Save a provider key in the keychain. Audited by provider only.
+#[tauri::command]
+pub fn save_provider_key(provider: String, key: String) -> Result<crate::provider_keys::KeyStatus, StorageError> {
+    // Wiped when this command returns.
+    let key = zeroize::Zeroizing::new(key);
+    authorized(|token| {
+        let drive = DriveService::local()?;
+        finder::change_provider_key(&drive, token, &provider, || crate::provider_keys::save(&provider, &key))?;
+        crate::provider_keys::status(&provider)
+    })
+}
+
+#[tauri::command]
+pub fn clear_provider_key(provider: String) -> Result<crate::provider_keys::KeyStatus, StorageError> {
+    authorized(|token| {
+        let drive = DriveService::local()?;
+        finder::change_provider_key(&drive, token, &provider, || crate::provider_keys::clear(&provider))?;
+        crate::provider_keys::status(&provider)
+    })
 }
 
 /// F4: check a drafted Office file in Rust and keep it for a proposal. The

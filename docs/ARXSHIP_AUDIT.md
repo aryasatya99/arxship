@@ -377,7 +377,7 @@ ollama pull qwen3:4b && ollama pull nomic-embed-text
 npm run tauri dev                                   # from repo root
 ```
 
-**Environment variables (names only).** `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `ARXSHIP_DB_APP_USER`, `ARXSHIP_DB_APP_PASSWORD`, `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `ARXSHIP_VAULT_ROOT` (backend), `ARXSHIP_CHAT_MAX_BODY_BYTES`, `ANTHROPIC_API_KEY`, `ARXSHIP_CLAUDE_MODEL`, `OPENAI_API_KEY`, `ARXSHIP_OPENAI_MODEL`, `GEMINI_API_KEY`, `ARXSHIP_GEMINI_MODEL`, `ARXSHIP_REMOTE_API` (Rust), `TAURI_DEV_HOST`. Test-only: `ARXSHIP_LOCK_*`, `ARXSHIP_TEST_*`.
+**Environment variables (names only).** `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `ARXSHIP_DB_APP_USER`, `ARXSHIP_DB_APP_PASSWORD`, `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `ARXSHIP_VAULT_ROOT` (backend), `ARXSHIP_CHAT_MAX_BODY_BYTES`, (the Claude key is in the macOS keychain, not the environment), `OPENAI_API_KEY`, `ARXSHIP_OPENAI_MODEL`, `GEMINI_API_KEY`, `ARXSHIP_GEMINI_MODEL`, `ARXSHIP_REMOTE_API` (Rust), `TAURI_DEV_HOST`. Test-only: `ARXSHIP_LOCK_*`, `ARXSHIP_TEST_*`.
 
 **Tests.** Frontend: `for f in src/*.test.ts; do node "$f"; done`. Rust: see above. SDK: `cd sdk && npm test`. Backend: `ARXSHIP_VAULT_ROOT=<empty scratch dir> backend/.venv/bin/python backend/test_<name>.py` (DB tests need Postgres and **currently use the dev DB**).
 

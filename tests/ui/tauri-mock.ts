@@ -73,6 +73,8 @@ export function installTauriMock(): void {
     },
     failNextAfter: null as number | null,
     officeFails: false,
+    /** The Claude key Rust would hold in the keychain ("" = none). */
+    claudeKey: "",
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
     launchSets: [] as { id: string; name: string; items: { relative_path: string; bundle_id: string; status: string; kind: string }[] }[],
     /** Apps installed for Launch Sets, by bundle id. */
@@ -259,6 +261,17 @@ export function installTauriMock(): void {
       };
     },
     stage_office_file: () => "a".repeat(64),
+    provider_key_status: () => ({ provider: "claude", configured: state.claudeKey !== "", last4: state.claudeKey.slice(-4) }),
+    save_provider_key: (args) => {
+      const key = String(args.key).trim();
+      if (!key.startsWith("sk-ant-")) throw { code: "invalid_name", message: "That does not look like an Anthropic API key (it starts with sk-ant-)" };
+      state.claudeKey = key;
+      return { provider: "claude", configured: true, last4: key.slice(-4) };
+    },
+    clear_provider_key: () => {
+      state.claudeKey = "";
+      return { provider: "claude", configured: false, last4: "" };
+    },
     office_fill_draft: () => ({
       status: 200,
       body: {

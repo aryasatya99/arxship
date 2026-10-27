@@ -276,6 +276,7 @@ import {
   providerFailureMessage,
   providerMenuDetail,
   providerName,
+  withSavedKey,
   type ProviderId,
   type ProviderStatus,
 } from "./providers.ts";
@@ -568,6 +569,16 @@ async function refreshProviders() {
   } catch {
     providerStatuses = [];
   }
+  // Claude's key is in the keychain (Rust); the API's public status cannot know it.
+  let claudeKeySaved = false;
+  if (canReadPrivate(auth)) {
+    try {
+      claudeKeySaved = (await invoke<{ configured: boolean }>("provider_key_status", { provider: "claude" })).configured;
+    } catch {
+      claudeKeySaved = false;
+    }
+  }
+  providerStatuses = withSavedKey(providerStatuses, claudeKeySaved);
   renderProviderControls();
 }
 
@@ -6897,6 +6908,51 @@ async function refreshBackupStatus(): Promise<void> {
   }
   renderBackupStatus();
   await refreshVersionStorage();
+  await refreshClaudeKey();
+}
+
+type KeyStatus = { provider: string; configured: boolean; last4: string };
+
+function claudeKeyText(status: KeyStatus | null): string {
+  if (!status || !status.configured) return "Not configured. Ollama (on this Mac) stays the default model.";
+  return `Key saved (ends in ${status.last4}). Not tested with the real Claude API yet.`;
+}
+
+async function refreshClaudeKey(): Promise<void> {
+  try {
+    const status = await invoke<KeyStatus>("provider_key_status", { provider: "claude" });
+    settingsText("#claude-key-status", claudeKeyText(status));
+  } catch (error) {
+    settingsText("#claude-key-status", errorText(error));
+  }
+}
+
+/** The key goes to Rust (keychain) and is cleared from the field at once. */
+async function saveClaudeKey(): Promise<void> {
+  const input = document.querySelector<HTMLInputElement>("#claude-key");
+  if (!input) return;
+  const key = input.value.trim();
+  input.value = "";
+  settingsText("#claude-key-message", "");
+  if (!key) return;
+  try {
+    const status = await invoke<KeyStatus>("save_provider_key", { provider: "claude", key });
+    settingsText("#claude-key-status", claudeKeyText(status));
+  } catch (error) {
+    settingsText("#claude-key-message", errorText(error));
+  }
+  void refreshProviders();
+}
+
+async function clearClaudeKey(): Promise<void> {
+  try {
+    const status = await invoke<KeyStatus>("clear_provider_key", { provider: "claude" });
+    settingsText("#claude-key-status", claudeKeyText(status));
+    if (selectedProvider === "claude") selectedProvider = "ollama";
+  } catch (error) {
+    settingsText("#claude-key-message", errorText(error));
+  }
+  void refreshProviders();
 }
 
 let versionRetention: VersionRetention | null = null;
@@ -7298,6 +7354,8 @@ async function cleanUpSearchIndex(context: "settings" | "after-restore"): Promis
 function setupSettings(): void {
   document.querySelector("#more-settings")?.addEventListener("click", () => void openSettingsPanel());
   document.querySelector("#version-cleanup")?.addEventListener("click", () => void cleanUpOldVersions());
+  document.querySelector("#claude-key-save")?.addEventListener("click", () => void saveClaudeKey());
+  document.querySelector("#claude-key-clear")?.addEventListener("click", () => void clearClaudeKey());
   document.querySelector<HTMLInputElement>("#version-auto-cleanup")?.addEventListener("change", (event) => {
     void setAutoCleanup((event.target as HTMLInputElement).checked);
   });

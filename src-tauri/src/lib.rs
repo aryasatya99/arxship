@@ -16,6 +16,7 @@ mod storage;
 mod watcher;
 mod apps;
 mod office;
+mod provider_keys;
 
 use tauri::Manager;
 
@@ -83,6 +84,9 @@ pub fn run() {
             app_log::log_window_error,
             commands::ask_action_draft,
             commands::office_draft,
+            commands::provider_key_status,
+            commands::save_provider_key,
+            commands::clear_provider_key,
             commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,

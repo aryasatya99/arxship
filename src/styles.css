@@ -2570,3 +2570,16 @@ body.dragging * {
   white-space: pre-wrap;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
+
+.settings-input {
+  display: block;
+  width: 100%;
+  margin: 6px 0;
+  padding: 5px 7px;
+  font: inherit;
+  font-size: 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+}

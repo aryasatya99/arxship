@@ -473,6 +473,13 @@
               <button id="backup-start" class="secondary-button" type="button">Back Up…</button>
               <button id="restore-start" class="secondary-button" type="button">Restore…</button>
               <button id="verify-start" class="secondary-button" type="button">Verify Backup…</button>
+              <h3 class="settings-heading">AI Providers</h3>
+              <p class="version-empty">Claude (Anthropic) is optional. Its API key is kept in your macOS keychain, never in the vault or a file; requests that choose Claude send it to Anthropic.</p>
+              <p id="claude-key-status" class="version-empty" role="status"></p>
+              <input id="claude-key" class="settings-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="sk-ant-…" aria-label="Claude API key" />
+              <button id="claude-key-save" class="secondary-button" type="button">Save Key</button>
+              <button id="claude-key-clear" class="secondary-button" type="button">Remove Key</button>
+              <p id="claude-key-message" class="version-empty" role="status"></p>
               <h3 class="settings-heading">Version History</h3>
               <p class="version-empty">Before ARXSHIP opens a Drive file in another app, it saves the file as a version, so changes made there can be undone.</p>
               <p id="version-retention" class="version-empty"></p>

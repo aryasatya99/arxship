@@ -246,9 +246,9 @@ With Ollama, inference stays on this Mac. It is not a production inference servi
 
 The code includes optional integrations for three cloud providers. The Ask panel has a provider menu: Ollama Local (the default), Claude, ChatGPT, and Gemini. The window remembers the last choice. A cloud provider is available only when the API process finds both its Python SDK and its settings. Otherwise the menu shows "Not installed" or "Not configured".
 
-| Provider | Python package | Settings the API reads (environment or `.env`) |
+| Provider | Python package | Settings |
 | --- | --- | --- |
-| Claude | `anthropic` | `ANTHROPIC_API_KEY`; model from `ARXSHIP_CLAUDE_MODEL`, default `claude-opus-5-5` |
+| Claude | `anthropic` | API key entered in Settings → AI Providers and kept in the macOS keychain (never in `.env`); the app sends it only with requests that choose Claude. Model `claude-sonnet-5-5`. See [docs/F4_CLAUDE.md](docs/F4_CLAUDE.md) |
 | ChatGPT | `openai` | `OPENAI_API_KEY` and `ARXSHIP_OPENAI_MODEL` (no default) |
 | Gemini | `google-genai` | `GEMINI_API_KEY` and `ARXSHIP_GEMINI_MODEL` (no default) |
 
