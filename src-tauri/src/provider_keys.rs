@@ -7,12 +7,15 @@
 
 use zeroize::Zeroizing;
 
-use crate::storage::StorageError;
+use crate::storage::{StorageBackend, StorageError};
 
 /// Providers that take a key here.
 pub const KEYED_PROVIDERS: &[&str] = &["claude"];
 /// The request header the API reads the Claude key from (loopback only).
 pub const CLAUDE_KEY_HEADER: &str = "X-Arxship-Anthropic-Key";
+/// The model chosen in Settings, and "per-request limit;left this month" (USD).
+pub const CLAUDE_MODEL_HEADER: &str = "X-Arxship-Claude-Model";
+pub const CLAUDE_BUDGET_HEADER: &str = "X-Arxship-Claude-Budget";
 const SERVICE: &str = "ARXSHIP AI Provider";
 const MAX_KEY_CHARS: usize = 256;
 
@@ -76,13 +79,66 @@ pub fn status(provider: &str) -> Result<KeyStatus, StorageError> {
     })
 }
 
-/// The header to add to an API request whose payload chose a keyed
-/// provider, if its key is saved.
-pub fn header_for(payload: &serde_json::Value) -> Option<(&'static str, Zeroizing<String>)> {
-    match payload.get("provider").and_then(|value| value.as_str()) {
-        Some("claude") => load("claude").map(|key| (CLAUDE_KEY_HEADER, key)),
-        _ => None,
+/// The headers for an API request whose payload chose Claude, if its key
+/// is saved: the key, the model, and the spending limits. Limits that cannot
+/// be read are sent as zero, so the API refuses rather than spends.
+pub fn headers_for(payload: &serde_json::Value) -> Vec<(&'static str, Zeroizing<String>)> {
+    if payload.get("provider").and_then(|value| value.as_str()) != Some("claude") {
+        return Vec::new();
     }
+    let Some(key) = load("claude") else { return Vec::new() };
+    let budget = budget_backend().and_then(|backend| backend.ai_budget().ok());
+    let (model, limits) = match budget {
+        Some(budget) => (budget.model.clone(), format!("{:.4};{:.4}", budget.per_request_usd, budget.remaining_usd())),
+        None => ("claude-sonnet-5-5".to_string(), "0;0".to_string()),
+    };
+    vec![
+        (CLAUDE_KEY_HEADER, key),
+        (CLAUDE_MODEL_HEADER, Zeroizing::new(model)),
+        (CLAUDE_BUDGET_HEADER, Zeroizing::new(limits)),
+    ]
+}
+
+/// Record what a Claude request cost (`cost_usd` in the API's reply).
+pub fn record_cost(payload: &serde_json::Value, cost: Option<f64>) {
+    if payload.get("provider").and_then(|value| value.as_str()) != Some("claude") {
+        return;
+    }
+    let believable = cost.filter(|cost| cost.is_finite() && *cost > 0.0 && *cost <= 100.0);
+    if let (Some(cost), Some(backend)) = (believable, budget_backend()) {
+        let _ = backend.record_ai_spend(cost);
+    }
+}
+
+/// Where the limits and the ledger live: this Mac's vault. Tests point it
+/// at a scratch vault and never reach the real one.
+#[cfg(not(test))]
+fn budget_backend() -> Option<crate::storage::LocalStorageBackend> {
+    crate::storage::LocalStorageBackend::new().ok()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_VAULT: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn budget_backend() -> Option<crate::storage::LocalStorageBackend> {
+    TEST_VAULT.with(|vault| vault.borrow().clone()).map(crate::storage::LocalStorageBackend::with_root)
+}
+
+/// Tests: a fresh scratch vault for this thread's limits and ledger.
+#[cfg(test)]
+pub(crate) fn use_scratch_budget_vault(tag: &str) -> crate::storage::LocalStorageBackend {
+    let root = std::env::temp_dir().join(format!(
+        "arxship-budget-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let backend = crate::storage::LocalStorageBackend::with_root(root.clone());
+    backend.initialize().unwrap();
+    TEST_VAULT.with(|vault| *vault.borrow_mut() = Some(root));
+    backend
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -194,13 +250,36 @@ mod tests {
         assert_eq!((shown.configured, shown.last4.as_str()), (true, "WXYZ"));
         assert!(!serde_json::to_string(&shown).unwrap().contains("TESTONLY"), "the key never reaches the window");
 
-        let (header, value) = header_for(&serde_json::json!({ "provider": "claude" })).unwrap();
-        assert_eq!((header, value.as_str()), (CLAUDE_KEY_HEADER, KEY));
-        assert!(header_for(&serde_json::json!({ "provider": "ollama" })).is_none());
-        assert!(header_for(&serde_json::json!({})).is_none(), "no provider: no key");
+        let headers = headers_for(&serde_json::json!({ "provider": "claude" }));
+        assert_eq!((headers[0].0, headers[0].1.as_str()), (CLAUDE_KEY_HEADER, KEY));
+        // No readable limits: zero, so the API refuses rather than spends.
+        assert_eq!(headers[2].1.as_str(), "0;0");
+        assert!(headers_for(&serde_json::json!({ "provider": "ollama" })).is_empty());
+        assert!(headers_for(&serde_json::json!({})).is_empty(), "no provider: no key");
 
         clear("claude").unwrap();
         assert!(!status("claude").unwrap().configured);
-        assert!(header_for(&serde_json::json!({ "provider": "claude" })).is_none());
+        assert!(headers_for(&serde_json::json!({ "provider": "claude" })).is_empty());
+    }
+
+    #[test]
+    fn claude_requests_carry_the_model_and_limits_and_their_cost_is_recorded() {
+        let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let vault = use_scratch_budget_vault("headers");
+        save("claude", KEY).unwrap();
+        vault.set_ai_budget(0.75, 5.0, "claude-opus-5-5").unwrap();
+        vault.record_ai_spend(1.5).unwrap();
+        let claude = serde_json::json!({ "provider": "claude" });
+        let headers: Vec<_> = headers_for(&claude).into_iter().map(|(name, value)| (name, value.to_string())).collect();
+        assert_eq!(headers[1], (CLAUDE_MODEL_HEADER, "claude-opus-5-5".to_string()));
+        assert_eq!(headers[2], (CLAUDE_BUDGET_HEADER, "0.7500;3.5000".to_string()));
+
+        record_cost(&claude, Some(0.25));
+        for ignored in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(500.0)] {
+            record_cost(&claude, ignored);
+        }
+        record_cost(&serde_json::json!({ "provider": "ollama" }), Some(0.25));
+        assert!((vault.ai_budget().unwrap().spent_usd - 1.75).abs() < 1e-9);
+        clear("claude").unwrap();
     }
 }

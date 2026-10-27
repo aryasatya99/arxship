@@ -75,6 +75,8 @@ export function installTauriMock(): void {
     officeFails: false,
     /** The Claude key Rust would hold in the keychain ("" = none). */
     claudeKey: "",
+    /** The Claude limits and this month's spending Rust keeps in the vault. */
+    aiBudget: { per_request_usd: 0.5, monthly_usd: 10, model: "claude-sonnet-5-5", month: "2026-10", spent_usd: 1.25 },
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
     launchSets: [] as { id: string; name: string; items: { relative_path: string; bundle_id: string; status: string; kind: string }[] }[],
     /** Apps installed for Launch Sets, by bundle id. */
@@ -267,6 +269,11 @@ export function installTauriMock(): void {
       if (!key.startsWith("sk-ant-")) throw { code: "invalid_name", message: "That does not look like an Anthropic API key (it starts with sk-ant-)" };
       state.claudeKey = key;
       return { provider: "claude", configured: true, last4: key.slice(-4) };
+    },
+    ai_budget_status: () => ({ ...state.aiBudget }),
+    set_ai_budget: (args) => {
+      state.aiBudget = { ...state.aiBudget, per_request_usd: Number(args.perRequestUsd), monthly_usd: Number(args.monthlyUsd), model: String(args.model) };
+      return { ...state.aiBudget };
     },
     clear_provider_key: () => {
       state.claudeKey = "";

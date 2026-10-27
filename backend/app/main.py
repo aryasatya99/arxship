@@ -16,7 +16,17 @@ from app.services.remote_drive import RemoteError, current_request_id, reset_req
 from app.services.storage_provider import registry_for
 from app.services.action_proposal import build_action_prompt, complete_action_prompt
 from app.services.ai_providers import ProviderError, get_provider, provider_statuses
-from app.services.ai_providers.keys import ANTHROPIC_KEY_HEADER, anthropic_key
+from app.services.ai_providers.claude import BudgetExceeded
+from app.services.ai_providers.keys import (
+    ANTHROPIC_KEY_HEADER,
+    CLAUDE_BUDGET_HEADER,
+    CLAUDE_MODEL_HEADER,
+    anthropic_key,
+    claude_budget,
+    claude_model,
+    last_cost,
+    parse_budget,
+)
 from app.services.arxship_session import Principal, principal_user, require_session
 from app.services.document_service import index_sources, take_snapshot
 from app.services.rag_scope import LogicalSource, ScopeError, normalize_context, validate_source
@@ -191,11 +201,17 @@ async def provider_key_for_this_request(request: Request, call_next):
     """A cloud provider key from the desktop app's header, for this request
     only (F4-M1). It is cleared afterwards and never logged or returned."""
 
-    token = anthropic_key.set(request.headers.get(ANTHROPIC_KEY_HEADER) or None)
+    tokens = (
+        anthropic_key.set(request.headers.get(ANTHROPIC_KEY_HEADER) or None),
+        claude_model.set(request.headers.get(CLAUDE_MODEL_HEADER) or None),
+        claude_budget.set(parse_budget(request.headers.get(CLAUDE_BUDGET_HEADER))),
+        last_cost.set(None),
+    )
     try:
         return await call_next(request)
     finally:
-        anthropic_key.reset(token)
+        for var, token in zip((anthropic_key, claude_model, claude_budget, last_cost), tokens, strict=True):
+            var.reset(token)
 
 
 @app.middleware("http")
@@ -352,14 +368,23 @@ async def action_proposal(
         model_output = await complete_action_prompt(prompt, provider)
     except ScopeError as failure:
         raise HTTPException(status_code=400, detail=str(failure)) from failure
+    except BudgetExceeded as failure:
+        return _paid_failure(402, str(failure))
     except ProviderError as failure:
         log_failure("POST /chat/action-proposal", 503, failure)
-        raise HTTPException(status_code=503, detail=str(failure)) from failure
+        return _paid_failure(503, str(failure))
     except Exception as failure:
         log_failure("POST /chat/action-proposal", 503, failure)
         raise HTTPException(status_code=503, detail="The model did not return a proposal") from failure
 
-    return {"model_output": model_output}
+    return {"model_output": model_output, "cost_usd": last_cost.get() or 0}
+
+
+def _paid_failure(status: int, detail: str) -> JSONResponse:
+    """A failure that still reports what a cloud provider charged before it
+    (earlier tries), so the app's monthly ledger stays true."""
+
+    return JSONResponse({"detail": detail, "cost_usd": last_cost.get() or 0}, status_code=status)
 
 
 @app.post("/office/draft", include_in_schema=False)
@@ -375,10 +400,12 @@ async def office_draft(request: OfficeDraftRequest, _principal: Principal = Depe
         raise HTTPException(status_code=400, detail=str(failure)) from failure
     except OfficeDraftError as failure:
         log_failure("POST /office/draft", 422, Exception(failure.last_reason[:200]))
-        raise HTTPException(status_code=422, detail=str(failure)) from failure
+        return _paid_failure(422, str(failure))
+    except BudgetExceeded as failure:
+        return _paid_failure(402, str(failure))
     except ProviderError as failure:
         log_failure("POST /office/draft", 503, failure)
-        raise HTTPException(status_code=503, detail=str(failure)) from failure
+        return _paid_failure(503, str(failure))
     return {
         "kind": draft.kind,
         "extension": draft.extension,
@@ -387,6 +414,7 @@ async def office_draft(request: OfficeDraftRequest, _principal: Principal = Depe
         "attempts": draft.attempts,
         "model": draft.model,
         "seconds": draft.seconds,
+        "cost_usd": last_cost.get() or 0,
     }
 
 
@@ -411,10 +439,12 @@ async def office_fill(request: OfficeFillRequest, _principal: Principal = Depend
         raise HTTPException(status_code=400, detail=str(failure)) from failure
     except OfficeDraftError as failure:
         log_failure("POST /office/fill", 422, Exception(failure.last_reason[:200]))
-        raise HTTPException(status_code=422, detail=str(failure)) from failure
+        return _paid_failure(422, str(failure))
+    except BudgetExceeded as failure:
+        return _paid_failure(402, str(failure))
     except ProviderError as failure:
         log_failure("POST /office/fill", 503, failure)
-        raise HTTPException(status_code=503, detail=str(failure)) from failure
+        return _paid_failure(503, str(failure))
     return {
         "kind": request.kind,
         "extension": request.kind,
@@ -423,6 +453,7 @@ async def office_fill(request: OfficeFillRequest, _principal: Principal = Depend
         "attempts": draft.attempts,
         "model": draft.model,
         "seconds": draft.seconds,
+        "cost_usd": last_cost.get() or 0,
     }
 
 

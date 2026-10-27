@@ -35,6 +35,7 @@ import anyio
 from app.db.database import SessionLocal
 from app.services.ai_providers import AIProvider, ProviderError
 from app.services.ai_providers.base import WRITING, ProviderUnavailable
+from app.services.ai_providers.keys import last_cost
 from app.services.arxship_session import Principal, principal_user
 from app.services.document_service import IndexReport, index_sources, take_snapshot
 from app.services.embedding_service import SEARCH_UNAVAILABLE
@@ -165,7 +166,9 @@ async def _pipeline(plan: AskPlan, emit: Callable[[dict], None], trace: _Trace, 
 
         answer = await generate_answer(plan.provider, results, plan.prompt, on_phase=progress)
         emit({"type": "answer", "text": answer, "indexing": indexing})
-        emit({"type": "done"})
+        # What a cloud provider charged, for the app's monthly ledger.
+        cost = last_cost.get()
+        emit({"type": "done", "cost_usd": cost} if cost else {"type": "done"})
     finally:
         db.rollback()
         db.close()

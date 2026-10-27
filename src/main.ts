@@ -281,6 +281,17 @@ import {
   type ProviderStatus,
 } from "./providers.ts";
 import {
+  CLAUDE_MODELS,
+  PRICES_CHECKED,
+  budgetText,
+  checkLimits,
+  claudeModel,
+  claudePreview,
+  priceText,
+  type AiBudget,
+  type ClaudeTask,
+} from "./claudeBudget.ts";
+import {
   acceptActionCommand,
   classifyAsk,
   inspectorActionMarkup,
@@ -3008,6 +3019,8 @@ function formatBytes(bytes: number): string {
   return `${(bytes / Math.pow(1024, index)).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
+const DIALOG_ALTERNATIVE = "\u0000alternative";
+
 function buildDialog(options: {
   title: string;
   message?: string;
@@ -3019,6 +3032,10 @@ function buildDialog(options: {
   showInput: boolean;
   /** Focus Cancel and do not confirm on Enter. */
   safeDefault?: boolean;
+  /** A third button; choosing it resolves to DIALOG_ALTERNATIVE. */
+  alternativeLabel?: string;
+  /** No confirm button (only Cancel and the alternative). */
+  hideConfirm?: boolean;
 }): Promise<string | null> {
   return new Promise((resolve) => {
     const overlay = document.createElement("div");
@@ -3066,7 +3083,14 @@ function buildDialog(options: {
     confirmButton.textContent = options.confirmLabel;
 
     actions.appendChild(cancelButton);
-    actions.appendChild(confirmButton);
+    if (options.alternativeLabel) {
+      const alternativeButton = document.createElement("button");
+      alternativeButton.className = "secondary-button";
+      alternativeButton.textContent = options.alternativeLabel;
+      alternativeButton.addEventListener("click", () => close(DIALOG_ALTERNATIVE));
+      actions.appendChild(alternativeButton);
+    }
+    if (!options.hideConfirm) actions.appendChild(confirmButton);
     modal.appendChild(actions);
     overlay.appendChild(modal);
     document.body.appendChild(overlay);
@@ -3081,7 +3105,7 @@ function buildDialog(options: {
       if (event.key === "Escape") {
         event.stopPropagation();
         close(null);
-      } else if (event.key === "Enter" && !options.safeDefault) {
+      } else if (event.key === "Enter" && !options.safeDefault && !options.hideConfirm) {
         event.stopPropagation();
 
         if (options.showInput) {
@@ -3114,7 +3138,7 @@ function buildDialog(options: {
     if (input) {
       input.focus();
       input.select();
-    } else if (options.safeDefault) {
+    } else if (options.safeDefault || options.hideConfirm) {
       cancelButton.focus();
     } else {
       confirmButton.focus();
@@ -3134,6 +3158,38 @@ function promptDialog(
     confirmLabel: "OK",
     showInput: true,
   });
+}
+
+/**
+ * F4-M2: before a request goes to Claude, show what Anthropic receives and
+ * what it may cost; the person can send it, use Ollama for this request
+ * instead, or cancel (null). Other providers pass straight through.
+ */
+async function providerForRequest(task: ClaudeTask, prompt: string): Promise<ProviderId | null> {
+  if (selectedProvider !== "claude") return selectedProvider;
+  let preview;
+  try {
+    const budget = await invoke<AiBudget>("ai_budget_status");
+    preview = claudePreview(task, {
+      prompt,
+      model: budget.model,
+      perRequest: budget.per_request_usd,
+      remaining: budget.monthly_usd - budget.spent_usd,
+    });
+  } catch (error) {
+    preview = { title: "Claude is not available", lines: [], blocked: `Claude's limits could not be read: ${errorText(error)}` };
+  }
+  const choice = await buildDialog({
+    title: preview.title,
+    message: [...(preview.blocked ? [preview.blocked] : []), ...preview.lines].join("\n"),
+    confirmLabel: "Send to Claude",
+    hideConfirm: preview.blocked !== null,
+    alternativeLabel: "Use Ollama Instead",
+    showInput: false,
+    safeDefault: true,
+  });
+  if (choice === null) return null;
+  return choice === DIALOG_ALTERNATIVE ? "ollama" : "claude";
 }
 
 async function confirmDialog(message: string): Promise<boolean> {
@@ -4097,6 +4153,7 @@ async function submitClassifiedAction(
   classified: ClassifiedAction,
   sources: RagSource[],
   resources: WorkspaceResourceRef[],
+  draftProvider: ProviderId,
 ): Promise<void> {
   const actionEpoch = auth.epoch;
 
@@ -4158,8 +4215,7 @@ async function submitClassifiedAction(
   // slow local model cannot hold the proposal; nothing is submitted until
   // the draft settles.
   const draftStarted = Date.now();
-  const draftProvider = selectedProvider;
-  const draftName = currentProviderName();
+  const draftName = providerName(draftProvider, providerStatuses);
   let draftNote = "";
   const draftMessage = () =>
     `Drafting the proposal with ${draftName}… ${Math.round((Date.now() - draftStarted) / 1000)}s`;
@@ -4363,6 +4419,9 @@ async function askArxship(prompt: string) {
     return;
   }
 
+  const askedProvider = await providerForRequest("ask", prompt);
+  if (!askedProvider) return;
+
   if (input) input.disabled = true;
   if (sendButton) sendButton.disabled = true;
 
@@ -4380,7 +4439,6 @@ async function askArxship(prompt: string) {
   question.textContent = prompt.trim();
   body?.appendChild(question);
   document.querySelector("#ai-panel")?.classList.add("has-thread");
-  const askedProvider = selectedProvider;
 
   const loading = document.createElement("div");
 
@@ -4455,7 +4513,7 @@ async function askArxship(prompt: string) {
     }
 
     if (classified.kind === "action") {
-      await submitClassifiedAction(loading, classified, collected, resources);
+      await submitClassifiedAction(loading, classified, collected, resources, askedProvider);
       return;
     }
 
@@ -5360,6 +5418,8 @@ async function draftTemplate() {
     templateMessage("Describe the file to make.");
     return;
   }
+  const chosenProvider = await providerForRequest(fill ? "fill" : "template", prompt);
+  if (!chosenProvider) return;
   const token = ++templateToken;
   templateDraft = null;
   const propose = document.querySelector<HTMLButtonElement>("#template-propose");
@@ -5367,7 +5427,7 @@ async function draftTemplate() {
   const review = document.querySelector("#template-review");
   if (review) review.textContent = "";
   const started = Date.now();
-  const provider = currentProviderName();
+  const provider = providerName(chosenProvider, providerStatuses);
   const tick = () => templateMessage(`Drafting with ${provider}… ${Math.round((Date.now() - started) / 1000)} s`);
   tick();
   const ticker = window.setInterval(tick, 1000);
@@ -5377,10 +5437,10 @@ async function draftTemplate() {
           location: resultLocation(fill),
           relativePath: fill.relative_path,
           prompt,
-          provider: selectedProvider,
+          provider: chosenProvider,
         })
       : await invoke<ApiReply>("office_draft", {
-          payload: { kind: kind.id, prompt, provider: selectedProvider },
+          payload: { kind: kind.id, prompt, provider: chosenProvider },
         });
     if (token !== templateToken) return;
     const body = (reply.body ?? {}) as Partial<OfficeDraft> & { detail?: unknown };
@@ -6909,6 +6969,7 @@ async function refreshBackupStatus(): Promise<void> {
   renderBackupStatus();
   await refreshVersionStorage();
   await refreshClaudeKey();
+  await refreshClaudeBudget();
 }
 
 type KeyStatus = { provider: string; configured: boolean; last4: string };
@@ -6916,6 +6977,50 @@ type KeyStatus = { provider: string; configured: boolean; last4: string };
 function claudeKeyText(status: KeyStatus | null): string {
   if (!status || !status.configured) return "Not configured. Ollama (on this Mac) stays the default model.";
   return `Key saved (ends in ${status.last4}). Not tested with the real Claude API yet.`;
+}
+
+function renderClaudeBudget(budget: AiBudget): void {
+  const select = document.querySelector<HTMLSelectElement>("#claude-model");
+  if (select && select.options.length === 0) {
+    for (const model of CLAUDE_MODELS) select.add(new Option(model.name, model.id));
+  }
+  if (select) select.value = claudeModel(budget.model).id;
+  const per = document.querySelector<HTMLInputElement>("#claude-per-request");
+  const monthly = document.querySelector<HTMLInputElement>("#claude-monthly");
+  if (per) per.value = budget.per_request_usd.toFixed(2);
+  if (monthly) monthly.value = budget.monthly_usd.toFixed(2);
+  settingsText("#claude-spent", budgetText(budget));
+  settingsText(
+    "#claude-prices",
+    `${CLAUDE_MODELS.map(priceText).join(". ")}. Prices from Anthropic, checked ${PRICES_CHECKED}.`,
+  );
+}
+
+async function refreshClaudeBudget(): Promise<void> {
+  try {
+    renderClaudeBudget(await invoke<AiBudget>("ai_budget_status"));
+  } catch (error) {
+    settingsText("#claude-spent", errorText(error));
+  }
+}
+
+async function saveClaudeBudget(): Promise<void> {
+  const per = document.querySelector<HTMLInputElement>("#claude-per-request")?.value ?? "";
+  const monthly = document.querySelector<HTMLInputElement>("#claude-monthly")?.value ?? "";
+  const model = document.querySelector<HTMLSelectElement>("#claude-model")?.value ?? CLAUDE_MODELS[0].id;
+  const limits = checkLimits(per, monthly);
+  if ("error" in limits) {
+    settingsText("#claude-budget-message", limits.error);
+    return;
+  }
+  try {
+    renderClaudeBudget(
+      await invoke<AiBudget>("set_ai_budget", { perRequestUsd: limits.perRequest, monthlyUsd: limits.monthly, model }),
+    );
+    settingsText("#claude-budget-message", "Saved.");
+  } catch (error) {
+    settingsText("#claude-budget-message", errorText(error));
+  }
 }
 
 async function refreshClaudeKey(): Promise<void> {
@@ -7356,6 +7461,7 @@ function setupSettings(): void {
   document.querySelector("#version-cleanup")?.addEventListener("click", () => void cleanUpOldVersions());
   document.querySelector("#claude-key-save")?.addEventListener("click", () => void saveClaudeKey());
   document.querySelector("#claude-key-clear")?.addEventListener("click", () => void clearClaudeKey());
+  document.querySelector("#claude-budget-save")?.addEventListener("click", () => void saveClaudeBudget());
   document.querySelector<HTMLInputElement>("#version-auto-cleanup")?.addEventListener("change", (event) => {
     void setAutoCleanup((event.target as HTMLInputElement).checked);
   });

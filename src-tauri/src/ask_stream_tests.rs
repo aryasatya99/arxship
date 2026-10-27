@@ -120,7 +120,7 @@ fn events_arrive_checked_and_in_order_across_chunk_boundaries() {
             AskEvent::Heartbeat,
             AskEvent::Sources { sources: vec![serde_json::json!({ "relative_path": "a.txt" })] },
             AskEvent::Answer { text: "<b>hi</b>".into(), indexing: serde_json::json!({ "complete": true }) },
-            AskEvent::Done,
+            AskEvent::Done { cost_usd: None },
         ]
     );
     assert!(request.starts_with("POST /chat/stream HTTP/1.1"), "{request}");
@@ -352,7 +352,7 @@ fn a_newer_question_cancels_the_one_in_flight() {
     assert!(slow.join().unwrap().1, "the first question's connection was closed");
     assert_eq!(first_end.unwrap(), StreamEnd::cancelled());
     assert_eq!(first_events, vec![phase("indexing")]);
-    assert_eq!((second.unwrap(), second_events), (StreamEnd::finished(), vec![AskEvent::Done]));
+    assert_eq!((second.unwrap(), second_events), (StreamEnd::finished(), vec![AskEvent::Done { cost_usd: None }]));
 }
 
 #[test]
@@ -486,7 +486,7 @@ fn only_a_loopback_address_is_ever_contacted() {
         });
         let (result, events) = ask(&session, &base, 61, Limits::DEFAULT);
         server.join().unwrap();
-        assert_eq!((result.unwrap(), events), (StreamEnd::finished(), vec![AskEvent::Done]));
+        assert_eq!((result.unwrap(), events), (StreamEnd::finished(), vec![AskEvent::Done { cost_usd: None }]));
     }
 }
 
@@ -564,7 +564,7 @@ fn line_endings_vary_but_events_still_parse() {
         let (base, server) = raw_reply(reply.into_bytes());
         let (result, got) = ask(&session, &base, 64, Limits::DEFAULT);
         server.join().unwrap();
-        assert_eq!((result.unwrap(), got), (StreamEnd::finished(), vec![phase("indexing"), AskEvent::Done]));
+        assert_eq!((result.unwrap(), got), (StreamEnd::finished(), vec![phase("indexing"), AskEvent::Done { cost_usd: None }]));
     }
 
     // A Content-Length reply that stops short.
@@ -573,4 +573,13 @@ fn line_endings_vary_but_events_still_parse() {
     let (_result, got) = ask(&session, &base, 65, Limits::DEFAULT);
     server.join().unwrap();
     assert_eq!(got, vec![phase("indexing"), AskEvent::error("stream_ended", STREAM_ENDED)]);
+}
+
+#[test]
+fn a_done_event_carries_only_a_believable_cost() {
+    assert_eq!(parse_event(br#"{"type":"done","cost_usd":0.0125}"#), Some(AskEvent::Done { cost_usd: Some(0.0125) }));
+    for line in [&br#"{"type":"done","cost_usd":1e9}"#[..], br#"{"type":"done","cost_usd":-1}"#, br#"{"type":"done","cost_usd":"1"}"#] {
+        assert_eq!(parse_event(line), Some(AskEvent::Done { cost_usd: None }));
+    }
+    assert_eq!(serde_json::to_string(&AskEvent::Done { cost_usd: None }).unwrap(), r#"{"type":"done"}"#);
 }

@@ -592,6 +592,33 @@ pub(crate) mod finder {
         audited(drive, token, "ai_provider_key", "drive", vec![("provider", quoted(provider))], change, |_| Vec::new())
     }
 
+    /// The Claude limits, model and this month's spending (Settings).
+    pub fn ai_budget(drive: &DriveService, token: &str) -> Result<crate::storage::AiBudget, StorageError> {
+        private_read(drive, token, || drive.backend().ai_budget())
+    }
+
+    /// Changing the Claude limits or model: one line with the new values
+    /// (numbers and a model id, nothing private).
+    pub fn set_ai_budget(
+        drive: &DriveService,
+        token: &str,
+        per_request_usd: f64,
+        monthly_usd: f64,
+        model: &str,
+    ) -> Result<crate::storage::AiBudget, StorageError> {
+        audited(
+            drive, token, "ai_budget", "drive",
+            vec![
+                ("per_request_usd", format!("{per_request_usd:.2}")),
+                ("monthly_usd", format!("{monthly_usd:.2}")),
+                ("model", quoted(model)),
+            ],
+            || drive.backend().set_ai_budget(per_request_usd, monthly_usd, model),
+            |_| Vec::new(),
+        )?;
+        drive.backend().ai_budget()
+    }
+
     /// A checked Office file kept for a proposal: one line with its type and
     /// size, never its name or contents.
     pub fn stage_office_file(drive: &DriveService, token: &str, relative_path: &str, bytes: &[u8]) -> Result<String, StorageError> {
@@ -1337,6 +1364,17 @@ pub fn clear_provider_key(provider: String) -> Result<crate::provider_keys::KeyS
         finder::change_provider_key(&drive, token, &provider, || crate::provider_keys::clear(&provider))?;
         crate::provider_keys::status(&provider)
     })
+}
+
+/// F4-M2: the Claude limits, model and this month's spending.
+#[tauri::command]
+pub fn ai_budget_status() -> Result<crate::storage::AiBudget, StorageError> {
+    authorized(|token| finder::ai_budget(&DriveService::local()?, token))
+}
+
+#[tauri::command]
+pub fn set_ai_budget(per_request_usd: f64, monthly_usd: f64, model: String) -> Result<crate::storage::AiBudget, StorageError> {
+    authorized(|token| finder::set_ai_budget(&DriveService::local()?, token, per_request_usd, monthly_usd, &model))
 }
 
 /// F4: check a drafted Office file in Rust and keep it for a proposal. The
@@ -2833,6 +2871,23 @@ mod tests {
         let json = serde_json::to_string(&sets).unwrap();
         assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
         assert!(finder::launch_sets(&drive, "not-a-session", &catalog).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_claude_budget_is_read_and_changed_only_in_a_session_and_changes_are_audited() {
+        let (base, drive, owner) = phase3_fixture();
+        let budget = finder::ai_budget(&drive, &owner).unwrap();
+        assert_eq!((budget.per_request_usd, budget.monthly_usd, budget.model.as_str()), (0.50, 10.0, "claude-sonnet-5-5"));
+        let changed = finder::set_ai_budget(&drive, &owner, 1.0, 25.0, "claude-opus-5-5").unwrap();
+        assert_eq!((changed.per_request_usd, changed.monthly_usd, changed.model.as_str()), (1.0, 25.0, "claude-opus-5-5"));
+        assert!(finder::set_ai_budget(&drive, &owner, 0.0, 25.0, "claude-opus-5-5").is_err(), "a zero limit is refused");
+        assert!(finder::set_ai_budget(&drive, &owner, 1.0, 25.0, "gpt-9").is_err(), "unknown model");
+        assert!(finder::set_ai_budget(&drive, &owner, 30.0, 25.0, "claude-opus-5-5").is_err(), "per request above monthly");
+        assert!(finder::ai_budget(&drive, "not-a-session").is_err());
+        assert!(finder::set_ai_budget(&drive, "not-a-session", 1.0, 2.0, "claude-sonnet-5-5").is_err());
+        let audit = fs::read_to_string(base.join("vault/metadata/identity/audit.log")).unwrap();
+        assert!(audit.contains("ai_budget") && audit.contains("monthly_usd=25.00"), "{audit}");
         let _ = fs::remove_dir_all(&base);
     }
 

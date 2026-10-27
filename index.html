@@ -480,6 +480,16 @@
               <button id="claude-key-save" class="secondary-button" type="button">Save Key</button>
               <button id="claude-key-clear" class="secondary-button" type="button">Remove Key</button>
               <p id="claude-key-message" class="version-empty" role="status"></p>
+              <label class="settings-label" for="claude-model">Claude model</label>
+              <select id="claude-model" class="settings-input"></select>
+              <label class="settings-label" for="claude-per-request">Limit per request (USD)</label>
+              <input id="claude-per-request" class="settings-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              <label class="settings-label" for="claude-monthly">Limit per month (USD)</label>
+              <input id="claude-monthly" class="settings-input" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" />
+              <button id="claude-budget-save" class="secondary-button" type="button">Save Limits</button>
+              <p id="claude-budget-message" class="version-empty" role="status"></p>
+              <p id="claude-spent" class="version-empty" role="status"></p>
+              <p id="claude-prices" class="version-empty"></p>
               <h3 class="settings-heading">Version History</h3>
               <p class="version-empty">Before ARXSHIP opens a Drive file in another app, it saves the file as a version, so changes made there can be undone.</p>
               <p id="version-retention" class="version-empty"></p>

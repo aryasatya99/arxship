@@ -87,6 +87,8 @@ pub fn run() {
             commands::provider_key_status,
             commands::save_provider_key,
             commands::clear_provider_key,
+            commands::ai_budget_status,
+            commands::set_ai_budget,
             commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,

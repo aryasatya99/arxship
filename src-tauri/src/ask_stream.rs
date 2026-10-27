@@ -70,7 +70,11 @@ pub enum AskEvent {
     Sources { sources: Vec<serde_json::Value> },
     Answer { text: String, indexing: serde_json::Value },
     Error { code: String, message: String },
-    Done,
+    /// `cost_usd`: what a cloud provider charged for the answer, if any.
+    Done {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
 }
 
 impl AskEvent {
@@ -79,7 +83,7 @@ impl AskEvent {
     }
 
     fn ends(&self) -> bool {
-        matches!(self, Self::Done | Self::Error { .. })
+        matches!(self, Self::Done { .. } | Self::Error { .. })
     }
 }
 
@@ -101,6 +105,9 @@ impl StreamEnd {
         Self { status: 0, body: serde_json::Value::Null, cancelled: true }
     }
 }
+
+/// A cost above this is not believed (one request is capped far lower).
+const MAX_COST_USD: f64 = 100.0;
 
 /// One NDJSON line from the API, checked. `None`: dropped.
 pub fn parse_event(line: &[u8]) -> Option<AskEvent> {
@@ -126,7 +133,12 @@ pub fn parse_event(line: &[u8]) -> Option<AskEvent> {
             (plain && message.chars().count() <= MAX_ERROR_MESSAGE)
                 .then(|| AskEvent::error(code, message))
         }
-        "done" => Some(AskEvent::Done),
+        "done" => Some(AskEvent::Done {
+            cost_usd: value
+                .get("cost_usd")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|cost| cost.is_finite() && *cost > 0.0 && *cost <= MAX_COST_USD),
+        }),
         _ => None,
     }
 }
@@ -358,12 +370,19 @@ pub fn stream(
     }
     // A cloud provider's key (F4-M1), only when the question chose it.
     let key_header = Zeroizing::new(
-        crate::provider_keys::header_for(payload)
+        crate::provider_keys::headers_for(payload)
+            .iter()
             .map(|(name, value)| format!("{name}: {}\r\n", value.as_str()))
-            .unwrap_or_default(),
+            .collect::<String>(),
     );
     let cancelled = begin(id);
-    let result = exchange(session, base, id, &token, &key_header, &body, limits, &cancelled, emit);
+    let mut emit_and_record = |event: AskEvent| {
+        if let AskEvent::Done { cost_usd } = &event {
+            crate::provider_keys::record_cost(payload, *cost_usd);
+        }
+        emit(event)
+    };
+    let result = exchange(session, base, id, &token, &key_header, &body, limits, &cancelled, &mut emit_and_record);
     finish(id);
     result
 }

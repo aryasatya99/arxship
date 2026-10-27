@@ -98,8 +98,8 @@ pub fn post(
         .post(&format!("{base}{}", route.path()))
         .set("Content-Type", "application/json")
         .set("Authorization", &authorization);
-    // A cloud provider's key (F4-M1), only when the request chose it.
-    if let Some((name, value)) = crate::provider_keys::header_for(payload) {
+    // A cloud provider's key, model and limits (F4), only when the request chose it.
+    for (name, value) in crate::provider_keys::headers_for(payload) {
         request = request.set(name, &value);
     }
     let result = request.send_bytes(&body);
@@ -128,7 +128,9 @@ pub fn post(
         // belongs to the ended session; drop it here, unread by the window.
         return Err(StorageError::unauthorized(SESSION_INVALID));
     }
-    let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    // What a cloud provider charged, also on failures after paid tries.
+    crate::provider_keys::record_cost(payload, body.get("cost_usd").and_then(serde_json::Value::as_f64));
     Ok(ApiReply { status, body })
 }
 
@@ -197,18 +199,23 @@ mod tests {
         let _lock = crate::provider_keys::TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let key = "sk-ant-api03-TESTONLY-headerkey-0000000000";
         crate::provider_keys::save("claude", key).unwrap();
+        let vault = crate::provider_keys::use_scratch_budget_vault("proxy");
         let session = signed_in(&format!("ses_{}", "ef".repeat(32)));
 
-        let (base, server) = serve_once("200 OK", r#"{"model_output":"{}"}"#);
+        // What Claude charged is recorded, even on a failure after paid tries.
+        let (base, server) = serve_once("422 Unprocessable Entity", r#"{"detail":"x","cost_usd":0.125}"#);
         post(&session, &base, ApiRoute::OfficeDraft, &serde_json::json!({ "kind": "document", "prompt": "x", "provider": "claude" })).unwrap();
         let request = server.join().unwrap();
         let (head, body) = request.split_once("\n\n").unwrap();
         assert!(head.to_ascii_lowercase().contains(&format!("x-arxship-anthropic-key: {}", key.to_ascii_lowercase())), "{head}");
         assert!(!body.contains(key), "the key is never in the body");
+        assert!(head.to_ascii_lowercase().contains("x-arxship-claude-budget: 0.5000;10.0000"), "{head}");
+        assert!((crate::storage::StorageBackend::ai_budget(&vault).unwrap().spent_usd - 0.125).abs() < 1e-9);
 
-        let (base, server) = serve_once("200 OK", r#"{"model_output":"{}"}"#);
+        let (base, server) = serve_once("200 OK", r#"{"model_output":"{}","cost_usd":9}"#);
         post(&session, &base, ApiRoute::OfficeDraft, &serde_json::json!({ "kind": "document", "prompt": "x", "provider": "ollama" })).unwrap();
         assert!(!server.join().unwrap().contains(key), "a local request carries no key");
+        assert!((crate::storage::StorageBackend::ai_budget(&vault).unwrap().spent_usd - 0.125).abs() < 1e-9, "only Claude is billed");
         crate::provider_keys::clear("claude").unwrap();
     }
 

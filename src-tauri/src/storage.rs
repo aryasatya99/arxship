@@ -18,6 +18,9 @@ mod identity;
 mod tags;
 #[path = "launch_sets.rs"]
 mod launch_sets;
+#[path = "ai_budget.rs"]
+mod ai_budget;
+pub use ai_budget::AiBudget;
 pub use launch_sets::{LaunchItem, LaunchSet};
 // Vault backup and restore; Settings → Backup (commands/backup.rs).
 #[path = "backup.rs"]
@@ -1039,6 +1042,16 @@ pub trait StorageBackend: Send + Sync {
         _enabled: bool,
     ) -> Result<Vec<String>, StorageError> {
         Err(StorageError::unsupported(TAGS_ONLY_DRIVE))
+    }
+    /// Claude spending limits, model, and this month's spending (F4-M2).
+    fn ai_budget(&self) -> Result<AiBudget, StorageError> {
+        Err(StorageError::unsupported("AI limits are local"))
+    }
+    fn set_ai_budget(&self, _per_request: f64, _monthly: f64, _model: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("AI limits are local"))
+    }
+    fn record_ai_spend(&self, _cost: f64) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("AI limits are local"))
     }
     /// Check a drafted Office file and stage it for an agent proposal.
     fn stage_office_file(&self, _relative_path: &str, _bytes: &[u8]) -> Result<String, StorageError> {
@@ -9763,6 +9776,18 @@ impl StorageBackend for LocalStorageBackend {
         self.stage_office_file_inner(relative_path, bytes)
     }
 
+    fn ai_budget(&self) -> Result<AiBudget, StorageError> {
+        self.ai_budget_inner()
+    }
+
+    fn set_ai_budget(&self, per_request: f64, monthly: f64, model: &str) -> Result<(), StorageError> {
+        self.set_ai_budget_inner(per_request, monthly, model)
+    }
+
+    fn record_ai_spend(&self, cost: f64) -> Result<(), StorageError> {
+        self.record_ai_spend_inner(cost)
+    }
+
     fn create_launch_set(&self, name: &str) -> Result<String, StorageError> {
         self.create_launch_set_inner(name)
     }
@@ -13347,6 +13372,33 @@ mod tests {
             .into_iter()
             .map(|item| (item.relative_path, item.bundle_id, item.status))
             .collect()
+    }
+
+    #[test]
+    fn the_ai_budget_has_defaults_limits_and_a_monthly_ledger() {
+        let (_vault, backend) = TestVault::new();
+        let budget = backend.ai_budget().unwrap();
+        assert_eq!((budget.per_request_usd, budget.monthly_usd, budget.model.as_str(), budget.spent_usd), (0.50, 10.0, "claude-sonnet-5-5", 0.0));
+        assert_eq!(budget.month.len(), 7, "{}", budget.month);
+
+        backend.set_ai_budget(1.25, 20.0, "claude-opus-5-5").unwrap();
+        backend.record_ai_spend(0.40).unwrap();
+        backend.record_ai_spend(0.35).unwrap();
+        let budget = backend.ai_budget().unwrap();
+        assert_eq!((budget.per_request_usd, budget.monthly_usd, budget.model.as_str()), (1.25, 20.0, "claude-opus-5-5"));
+        assert!((budget.spent_usd - 0.75).abs() < 1e-9);
+        assert!((budget.remaining_usd() - 19.25).abs() < 1e-9);
+
+        // A new month starts from zero.
+        backend.set_ai_budget_month_for_test("2000-01");
+        assert_eq!(backend.ai_budget().unwrap().spent_usd, 0.0);
+
+        for (per, monthly, model) in [(0.0, 10.0, "claude-sonnet-5-5"), (0.5, 0.0, "claude-sonnet-5-5"), (101.0, 10.0, "claude-sonnet-5-5"),
+                                      (0.5, 10.0, "claude-fable-5-1"), (f64::NAN, 10.0, "claude-sonnet-5-5")] {
+            assert_code(backend.set_ai_budget(per, monthly, model), "invalid_path");
+        }
+        assert_code(backend.record_ai_spend(-1.0), "invalid_path");
+        assert_code(backend.record_ai_spend(f64::INFINITY), "invalid_path");
     }
 
     #[test]
