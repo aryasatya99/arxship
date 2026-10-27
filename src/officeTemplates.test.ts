@@ -17,6 +17,8 @@ const lines = reviewLines({
   sheets: [{ name: "Month", columns: ["Item", "Cost"], rows: 1, formulas: ["=SUM(B2:B9)"] }],
 });
 assert(JSON.stringify(lines) === JSON.stringify(["Title: Budget", "Sheet “Month”: Item, Cost (1 row)", "  Formula =SUM(B2:B9)"]), "review");
+const columnFormula = reviewLines({ title: "", sheets: [{ name: "S", columns: ["Qty", "Value"], rows: 2, formulas: ["Value: =A2*2 in every row"] }] });
+assert(columnFormula[columnFormula.length - 1] === "  Value: =A2*2 in every row", JSON.stringify(columnFormula));
 assert(
   draftDoneText({ model: "qwen3:4b", seconds: 41.6, attempts: 2 }) ===
     "Drafted by qwen3:4b in 42 s after 2 tries. Check it, then propose it for review.",

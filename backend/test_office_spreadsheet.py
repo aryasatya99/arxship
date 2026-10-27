@@ -245,7 +245,42 @@ def the_route_needs_a_session_and_returns_the_file():
         vault.close()
 
 
+def a_column_formula_is_written_into_every_row():
+    spec = {"sheets": [{"name": "Stock", "columns": [
+        {"header": "Item", "type": "text"},
+        {"header": "Qty", "type": "integer"},
+        {"header": "Price", "type": "currency"},
+        {"header": "Value", "type": "currency", "formula": "=B2*C2"},
+        {"header": "Share", "type": "percent", "formula": "=D2/$D$6"},
+    ], "rows": [["Pen", 10, 2.5], ["Ink", 3, 7, None], ["Pad", 5, 4, 999], ["Tape", 2, 1.25],
+                ["Total", "=SUM(B2:B5)", None, "=SUM(D2:D5)", None]]}]}
+    parsed = spreadsheet.parse_spec(spec)
+    rows = parsed["sheets"][0]["rows"]
+    assert [row[3] for row in rows[:2]] == [{"formula": "=B2*C2", "column": True}, {"formula": "=B3*C3", "column": True}]
+    assert rows[2][3] == {"formula": "=B4*C4", "column": True}, "the column formula wins over a typed value"
+    assert rows[4][3] == {"formula": "=SUM(D2:D5)"}, "a row's own formula (a total) is kept"
+    assert rows[3][4] == {"formula": "=D5/$D$6", "column": True}, "absolute references stay"
+    sheet = load_workbook(io.BytesIO(spreadsheet.build_xlsx(parsed)))["Stock"]
+    assert [sheet[f"D{row}"].value for row in range(2, 7)] == ["=B2*C2", "=B3*C3", "=B4*C4", "=B5*C5", "=SUM(D2:D5)"]
+    assert sheet["E6"].value == "=D6/$D$6"
+    assert spreadsheet.review(parsed)["sheets"][0]["formulas"][:2] == ["Value: =B2*C2 in every row", "Share: =D2/$D$6 in every row"]
+
+    def reason(columns):
+        try:
+            spreadsheet.parse_spec({"sheets": [{"name": "A", "columns": columns, "rows": [["x", 1]]}]})
+        except spreadsheet.SpecError as error:
+            return str(error)
+        raise AssertionError("accepted")
+
+    assert "text column" in reason([{"header": "a", "type": "text", "formula": "=B2"}, {"header": "b", "type": "number"}])
+    assert "refused" in reason([{"header": "a", "type": "text"}, {"header": "b", "type": "number", "formula": "=WEBSERVICE(\"x\")"}])
+    assert "circular" in reason([{"header": "a", "type": "text"}, {"header": "b", "type": "number", "formula": "=B2+1"}]).lower()
+    assert "text column" in reason([{"header": "a", "type": "text"}, {"header": "b", "type": "number", "formula": "=A2*2"}])
+    assert spreadsheet.JSON_SCHEMA["properties"]["sheets"]["items"]["properties"]["columns"]["items"]["properties"]["formula"] == {"type": "string"}
+
+
 check("formulas: allowlist, no web, DDE, external or unknown references", formulas_are_checked)
+check("a column formula is written into every row", a_column_formula_is_written_into_every_row)
 check("text starting with = + - @ that is not a valid formula stays text", text_that_looks_like_a_formula_stays_text)
 check("bad specs are refused with a reason the model can use", bad_specs_are_refused_with_a_reason)
 check("dates in common forms are stored as dates", dates_in_common_forms_are_stored_as_dates)

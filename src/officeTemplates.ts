@@ -63,7 +63,7 @@ export function reviewLines(review: TemplateReview): string[] {
   if (review.title) lines.push(`Title: ${review.title}`);
   for (const sheet of review.sheets ?? []) {
     lines.push(`Sheet “${sheet.name}”: ${sheet.columns.join(", ")} (${sheet.rows} ${sheet.rows === 1 ? "row" : "rows"})`);
-    for (const formula of sheet.formulas) lines.push(`  Formula ${formula}`);
+    for (const formula of sheet.formulas) lines.push(formula.startsWith("=") ? `  Formula ${formula}` : `  ${formula}`);
   }
   for (const heading of review.headings ?? []) lines.push(`Section: ${heading}`);
   for (const [index, slide] of (review.slides ?? []).entries()) {

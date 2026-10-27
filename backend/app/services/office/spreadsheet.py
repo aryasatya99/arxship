@@ -5,6 +5,11 @@ A spec is sheets of typed columns and rows. In a "text" column every value
 is stored as text, even one starting with = + - or @ (it never becomes a
 formula). In the other columns a value starting with = is a formula and must
 pass `formulas.validate_formula`; anything else must fit the column's type.
+
+A computed column carries one "formula", written for row 2; ARXSHIP copies
+it into every row (references shift like Excel's fill-down), so a small model
+cannot forget rows. A row's own formula (a total) is kept; any other value
+in that column is replaced.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ import io
 import re
 
 from openpyxl import Workbook
+from openpyxl.formula.translate import Translator
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -57,6 +63,7 @@ JSON_SCHEMA = {
                             "properties": {
                                 "header": {"type": "string"},
                                 "type": {"type": "string", "enum": list(COLUMN_TYPES)},
+                                "formula": {"type": "string"},
                             },
                             "required": ["header", "type"],
                         },
@@ -80,8 +87,9 @@ currency, percent, date) and "rows" (arrays with one value per column).
 Rules:
 - Headers are short words with spaces, in the language of the request.
 - Give 4 to 8 realistic example rows.
-- A column that is computed from others (difference, total, amount x price,
-  duration) holds a formula in every row, for example "=C2-B2" or "=D2*E2".
+- A column that is computed from others (difference, amount x price,
+  duration) gets "formula": its formula for row 2, for example "=C2-B2" or
+  "=D2*E2". ARXSHIP copies it into every row; leave that column null in rows.
 - End with a total row when amounts are summed, for example "=SUM(B2:B7)".
 - Row 1 is the header row, so the first data row is row 2.
 - Dates are "YYYY-MM-DD"; numbers are plain numbers without currency signs.
@@ -89,9 +97,10 @@ Rules:
 Example:
 {"title": "Expenses", "sheets": [{"name": "March", "columns": [
  {"header": "Item", "type": "text"}, {"header": "Planned", "type": "currency"},
- {"header": "Actual", "type": "currency"}, {"header": "Difference", "type": "currency"}],
- "rows": [["Rent", 1000, 1000, "=B2-C2"], ["Food", 300, 340, "=B3-C3"],
- ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)", "=B4-C4"]]}]}"""
+ {"header": "Actual", "type": "currency"},
+ {"header": "Difference", "type": "currency", "formula": "=B2-C2"}],
+ "rows": [["Rent", 1000, 1000, null], ["Food", 300, 340, null],
+ ["Total", "=SUM(B2:B3)", "=SUM(C2:C3)", null]]}]}"""
 
 
 class SpecError(ValueError):
@@ -137,7 +146,15 @@ def parse_spec(data) -> dict:
             kind = column.get("type")
             if kind not in COLUMN_TYPES:
                 raise SpecError(f"Column {header}: type must be one of {', '.join(COLUMN_TYPES)}")
-            checked_columns.append({"header": header, "type": kind})
+            checked = {"header": header, "type": kind}
+            formula = column.get("formula")
+            if formula not in (None, ""):
+                if kind == "text":
+                    raise SpecError(f"Column {header} is a text column; formulas go in number columns")
+                if not isinstance(formula, str) or not formula.startswith("="):
+                    raise SpecError(f"The formula of column {header} must start with =")
+                checked["formula"] = formula.strip()
+            checked_columns.append(checked)
         rows = sheet.get("rows")
         if not isinstance(rows, list) or len(rows) > MAX_ROWS:
             raise SpecError(f"Sheet {name} needs a rows list of at most {MAX_ROWS} rows")
@@ -149,6 +166,10 @@ def parse_spec(data) -> dict:
             if not isinstance(row, list) or len(row) > len(checked_columns):
                 raise SpecError(f"Row {index} of sheet {name} has more values than columns")
             row = row + [None] * (len(checked_columns) - len(row))
+            row = [
+                _fill_down(column, position + 1, index, value)
+                for position, (value, column) in enumerate(zip(row, checked_columns, strict=True))
+            ]
             checked_rows.append([
                 _cell(value, column, names, f"{get_column_letter(position + 1)}{index} of sheet {name}", (name, position + 1, index))
                 for position, (value, column) in enumerate(zip(row, checked_columns, strict=True))
@@ -158,6 +179,18 @@ def parse_spec(data) -> dict:
 
     title = data.get("title")
     return {"title": title.strip()[:200] if isinstance(title, str) else "", "sheets": parsed}
+
+
+def _fill_down(column: dict, position: int, row: int, value):
+    """The column's formula for this row, unless the row has its own formula."""
+    formula = column.get("formula")
+    if formula is None or (isinstance(value, str) and value.startswith("=")):
+        return value
+    origin = f"{get_column_letter(position)}2"
+    try:
+        return {"fill": Translator(formula, origin=origin).translate_formula(f"{get_column_letter(position)}{row}")}
+    except Exception as failure:
+        raise SpecError(f"The formula of column {column['header']} cannot be read") from failure
 
 
 def _refuse_math_on_text(sheet: str, columns: list[dict], rows: list[list]) -> None:
@@ -189,6 +222,13 @@ def _sheet_name(sheet) -> str:
 
 def _cell(value, column: dict, sheet_names: list[str], where: str, at: tuple[str, int, int]):
     kind = column["type"]
+    if isinstance(value, dict):
+        # A column formula filled into this row: checked like any formula.
+        try:
+            validate_formula(value["fill"], set(sheet_names), at)
+        except FormulaError as failure:
+            raise SpecError(f"The formula of column {column['header']} is refused: {failure}") from failure
+        return {"formula": value["fill"], "column": True}
     if value is None or value == "":
         return None
     if kind == "text":
@@ -277,10 +317,12 @@ def review(spec: dict) -> dict:
     """What the person checks before proposing the file: no cell contents."""
     sheets = []
     for sheet in spec["sheets"]:
-        formulas = []
+        formulas = [
+            f"{column['header']}: {column['formula']} in every row" for column in sheet["columns"] if column.get("formula")
+        ]
         for row in sheet["rows"]:
             for value in row:
-                if isinstance(value, dict) and value["formula"] not in formulas:
+                if isinstance(value, dict) and not value.get("column") and value["formula"] not in formulas:
                     formulas.append(value["formula"])
         sheets.append({
             "name": sheet["name"],
