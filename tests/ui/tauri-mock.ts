@@ -246,12 +246,16 @@ export function installTauriMock(): void {
     office_draft: (args) => {
       const payload = args.payload as { kind: string; prompt: string };
       if (state.officeFails) return { status: 422, body: { detail: "The template could not be made. Try a more specific request." } };
+      const extension = ({ spreadsheet: "xlsx", document: "docx", presentation: "pptx" } as Record<string, string>)[payload.kind];
+      const review =
+        payload.kind === "presentation"
+          ? { title: "Launch", slides: [{ title: "Goals", bullets: 3 }, { title: "Next steps", bullets: 1 }] }
+          : payload.kind === "document"
+            ? { title: "Leave request", headings: ["Opening", "Details", "Closing"] }
+            : { title: "Budget", sheets: [{ name: "Month", columns: ["Item", "Planned", "Actual"], rows: 3, formulas: ["=SUM(B2:B4)"] }] };
       return {
         status: 200,
-        body: {
-          kind: payload.kind, extension: "xlsx", file_base64: "UEsDBA==", attempts: 2, model: "qwen3:4b", seconds: 41.6,
-          review: { title: "Budget", sheets: [{ name: "Month", columns: ["Item", "Planned", "Actual"], rows: 3, formulas: ["=SUM(B2:B4)"] }] },
-        },
+        body: { kind: payload.kind, extension, file_base64: "UEsDBA==", attempts: 2, model: "qwen3:4b", seconds: 41.6, review },
       };
     },
     stage_office_file: () => "a".repeat(64),

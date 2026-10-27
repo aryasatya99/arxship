@@ -15,7 +15,7 @@ from typing import Callable
 from app.services.ai_providers import AIProvider
 from app.services.ai_security import model_input_text, safe_label
 
-from . import spreadsheet
+from . import document, presentation, spreadsheet
 
 FRIENDLY_FAILURE = "The template could not be made. Try a more specific request."
 MAX_RETRIES = 2
@@ -48,6 +48,24 @@ KINDS: dict[str, Kind] = {
         build=spreadsheet.build_xlsx,
         review=spreadsheet.review,
         error=spreadsheet.SpecError,
+    ),
+    "document": Kind(
+        extension="docx",
+        instructions=document.INSTRUCTIONS,
+        schema=document.JSON_SCHEMA,
+        parse=document.parse_spec,
+        build=document.build_docx,
+        review=document.review,
+        error=document.SpecError,
+    ),
+    "presentation": Kind(
+        extension="pptx",
+        instructions=presentation.INSTRUCTIONS,
+        schema=presentation.JSON_SCHEMA,
+        parse=presentation.parse_spec,
+        build=presentation.build_pptx,
+        review=presentation.review,
+        error=presentation.SpecError,
     ),
 }
 

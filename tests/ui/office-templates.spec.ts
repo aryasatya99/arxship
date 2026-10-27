@@ -68,3 +68,25 @@ test("a failed draft says so kindly, and a bad name is refused before anything r
   await expect(panel(page).locator("#template-message")).toHaveText("The template could not be made. Try a more specific request.");
   await expect(panel(page).getByRole("button", { name: "Propose for Review" })).toBeDisabled();
 });
+
+test("documents and presentations get their own extension and review", async ({ page }) => {
+  await start(page);
+  await openPanel(page);
+  await panel(page).locator("#template-kind").selectOption("presentation");
+  await panel(page).locator("#template-name").fill("Launch");
+  await panel(page).locator("#template-prompt").fill("A five slide launch plan");
+  await panel(page).getByRole("button", { name: "Draft" }).click();
+  await expect(panel(page).locator("#template-review")).toContainText("Slide 1: Goals (3 points)");
+  await expect(panel(page).locator("#template-review")).toContainText("Slide 2: Next steps (1 point)");
+  await panel(page).getByRole("button", { name: "Propose for Review" }).click();
+  expect((await calls(page, "stage_office_file"))[0].relativePath).toBe("Launch.pptx");
+
+  await openPanel(page);
+  await panel(page).locator("#template-kind").selectOption("document");
+  await panel(page).locator("#template-name").fill("Leave");
+  await panel(page).locator("#template-prompt").fill("A formal leave request letter");
+  await panel(page).getByRole("button", { name: "Draft" }).click();
+  await expect(panel(page).locator("#template-review")).toContainText("Section: Details");
+  await panel(page).getByRole("button", { name: "Propose for Review" }).click();
+  expect((await calls(page, "stage_office_file"))[1].relativePath).toBe("Leave.docx");
+});

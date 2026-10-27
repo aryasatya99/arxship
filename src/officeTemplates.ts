@@ -9,6 +9,8 @@ export type TemplateKind = "spreadsheet" | "document" | "presentation";
 
 export const TEMPLATE_KINDS: readonly { id: TemplateKind; label: string; extension: string }[] = [
   { id: "spreadsheet", label: "Spreadsheet (.xlsx)", extension: "xlsx" },
+  { id: "document", label: "Document (.docx)", extension: "docx" },
+  { id: "presentation", label: "Presentation (.pptx)", extension: "pptx" },
 ];
 
 export type SheetReview = { name: string; columns: string[]; rows: number; formulas: string[] };
