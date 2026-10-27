@@ -57,3 +57,16 @@ test("a version leaves the window as a read-only copy", async ({ page }) => {
   await expect.poll(() => calls(page, "start_drag_out")).toEqual([{ relativePath: "readme.txt", versionId: "v_older" }]);
   await expect(page.locator("#status")).toHaveText("Dragged a read-only copy of a version of “readme.txt”.");
 });
+
+test("an item in Trash does not drag out", async ({ page }) => {
+  await start(page);
+  await row(page, "readme.txt").click({ button: "right" });
+  await page.locator("#context-menu").getByText("Move to Trash", { exact: true }).click();
+  await page.locator(".modal").getByRole("button", { name: "Move to Trash" }).click();
+  await expect(row(page, "readme.txt")).toHaveCount(0);
+  await page.click('.sidebar-item[data-location="trash"]');
+  await expect(page.locator("#document-list .document-item").first()).toBeVisible();
+  await dragOutOf(page, "#document-list .document-item");
+  await page.waitForTimeout(200);
+  expect(await calls(page, "start_drag_out")).toEqual([]);
+});
