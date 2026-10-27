@@ -100,7 +100,17 @@ import {
 } from "./tags.ts";
 import { changeStatusText, changesTouchView, type DriveChange } from "./driveChanges.ts";
 import { appIconSrc, onlineAppConfirmText, openedWithText, shareConfirmText, type AppChoice } from "./openWith.ts";
-import { addPrompt, deleteSetMessage, itemAppLabel, itemStatusLabel, type LaunchItem, type LaunchSet } from "./launchSets.ts";
+import {
+  addPrompt,
+  deleteSetMessage,
+  itemAppLabel,
+  itemStatusLabel,
+  notInstalledMessage,
+  openAllSummary,
+  type LaunchItem,
+  type LaunchSet,
+  type OpenAllResult,
+} from "./launchSets.ts";
 import {
   EMPTY_SELECTION,
   MAX_BULK_TAG_ITEMS,
@@ -2980,6 +2990,8 @@ function buildDialog(options: {
   inputValue?: string;
   placeholder?: string;
   confirmLabel: string;
+  /** Label of the button that dismisses ("Cancel" when not given). */
+  cancelLabel?: string;
   showInput: boolean;
   /** Focus Cancel and do not confirm on Enter. */
   safeDefault?: boolean;
@@ -3023,7 +3035,7 @@ function buildDialog(options: {
 
     const cancelButton = document.createElement("button");
     cancelButton.className = "secondary-button";
-    cancelButton.textContent = "Cancel";
+    cancelButton.textContent = options.cancelLabel ?? "Cancel";
 
     const confirmButton = document.createElement("button");
     confirmButton.className = "primary-button";
@@ -5336,6 +5348,9 @@ function renderLaunchSets() {
         }),
       );
     }
+    const openAll = launchSetButton("Open All", () => void openLaunchSet(set));
+    openAll.disabled = set.items.length === 0;
+    header.appendChild(openAll);
     header.appendChild(launchSetButton("Rename…", () => void renameLaunchSet(set)));
     header.appendChild(launchSetButton("Delete…", () => void deleteLaunchSet(set)));
     section.appendChild(header);
@@ -5388,6 +5403,82 @@ async function chooseLaunchItemApp(set: LaunchSet, item: LaunchItem) {
       bundleId: app?.bundle_id ?? "",
     });
   });
+}
+
+/**
+ * Open every item of a set, one after another, through the same path as
+ * Open With (policy, version first, watching). An item in Trash or gone is
+ * skipped; a missing app offers the default app; an AI or cloud app asks
+ * first. One item's failure never stops the rest; a summary ends it. No
+ * windows are arranged.
+ */
+async function openLaunchSet(set: LaunchSet) {
+  const result: OpenAllResult = { opened: 0, skipped: [], failed: [] };
+  launchSetsMessage(`Opening “${set.name}”…`);
+  for (const item of set.items) {
+    const status = itemStatusLabel(item);
+    if (status) {
+      result.skipped.push(`${item.name} (${status})`);
+      continue;
+    }
+    let bundleId = item.bundle_id;
+    let appName = item.app_name;
+    let online = item.app_uploads_online;
+    if (bundleId && !item.app_installed) {
+      const choice = await buildDialog({
+        title: "App not installed",
+        message: notInstalledMessage(item.name),
+        confirmLabel: "Open with Default",
+        cancelLabel: "Skip",
+        showInput: false,
+        safeDefault: true,
+      });
+      if (choice === null) {
+        result.skipped.push(`${item.name} (not installed)`);
+        continue;
+      }
+      bundleId = "";
+    }
+    if (!bundleId) {
+      let apps: AppChoice[];
+      try {
+        apps = await privateInvoke<AppChoice[]>("open_with_apps", { location: "drive", relativePath: item.relative_path });
+      } catch (error) {
+        result.failed.push(`${item.name}: ${errorText(error).replace(/\.$/, "")}`);
+        continue;
+      }
+      const fallback = apps.find((app) => app.is_default) ?? apps[0];
+      if (!fallback) {
+        result.failed.push(`${item.name}: no app on this Mac can open it`);
+        continue;
+      }
+      bundleId = fallback.bundle_id;
+      appName = fallback.name;
+      online = fallback.uploads_online;
+    }
+    if (online) {
+      const confirmed = await buildDialog({
+        title: `Open in ${appName}?`,
+        message: onlineAppConfirmText(item.name, appName),
+        confirmLabel: "Open Anyway",
+        showInput: false,
+        safeDefault: true,
+      });
+      if (confirmed === null) {
+        result.skipped.push(`${item.name} (not opened in ${appName})`);
+        continue;
+      }
+    }
+    try {
+      await invoke<OpenResult>("open_item_with_app", { location: "drive", relativePath: item.relative_path, bundleId });
+      result.opened += 1;
+    } catch (error) {
+      result.failed.push(`${item.name}: ${errorText(error).replace(/\.$/, "")}`);
+    }
+  }
+  const summary = openAllSummary(result);
+  launchSetsMessage(summary);
+  if (statusEl) statusEl.textContent = summary;
 }
 
 async function newLaunchSet() {

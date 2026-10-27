@@ -94,3 +94,47 @@ test("add the selection to a set, choose an app per item, remove an item", async
   await expect(rows).toHaveCount(3);
   expect(await calls(page, "remove_launch_items")).toEqual([{ id: "ls_0000000000000009", relativePaths: ["Old/gone.txt"] }]);
 });
+
+test("Open All opens each item in order, asks about a missing app and an AI app, and sums up", async ({ page }) => {
+  await start(page);
+  await page.evaluate(() => {
+    const mock = (window as any).__mock;
+    mock.state.drive.Projects.push({ name: "deck.key", kind: "file", size_bytes: 5 });
+    mock.state.launchSets.push({
+      id: "ls_0000000000000009", name: "Morning", items: [
+        { relative_path: "readme.txt", bundle_id: "", status: "available", kind: "file" },
+        { relative_path: "Projects", bundle_id: "com.microsoft.VSCode", status: "available", kind: "folder" },
+        { relative_path: "Old/trashed.txt", bundle_id: "", status: "in_trash", kind: "" },
+        { relative_path: "Projects/brief.txt", bundle_id: "com.example.Gone", status: "available", kind: "file" },
+        { relative_path: "Projects/plan.md", bundle_id: "com.example.cloudai", status: "available", kind: "file" },
+        { relative_path: "Projects/deck.key", bundle_id: "com.apple.Preview", status: "available", kind: "file" },
+      ],
+    });
+  });
+  await openPanel(page);
+  const set = sets(page).first();
+  await expect(set.locator(".launch-item").nth(3).locator(".launch-item-app")).toHaveText("Not installed");
+  // The last item will be refused by Rust.
+  await page.evaluate(() => {
+    (window as any).__mock.state.failNextAfter = 3;
+  });
+  await set.getByRole("button", { name: "Open All" }).click();
+
+  // An app that is not installed: open with the default app instead.
+  await expect(dialog(page)).toContainText("The app chosen for “brief.txt” is not installed on this Mac.");
+  await dialog(page).getByRole("button", { name: "Open with Default" }).click();
+  // An AI app: the warning, then Skip.
+  await expect(dialog(page)).toContainText("This app may upload the file to an online service.");
+  await dialog(page).getByRole("button", { name: "Cancel" }).click();
+
+  await expect(panel(page).locator("#launch-sets-message")).toHaveText(
+    "Opened 3 of 6 items. Skipped 2: trashed.txt (In Trash), plan.md (not opened in Cloud Helper). Could not open 1: deck.key: ARXSHIP does not open this item in that app. Open it from Finder if you trust it.",
+  );
+  const opened = await calls(page, "open_item_with_app");
+  expect(opened.map((call: any) => [call.relativePath, call.bundleId])).toEqual([
+    ["readme.txt", "com.apple.Preview"],
+    ["Projects", "com.microsoft.VSCode"],
+    ["Projects/brief.txt", "com.apple.Preview"],
+    ["Projects/deck.key", "com.apple.Preview"],
+  ]);
+});

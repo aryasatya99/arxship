@@ -28,6 +28,8 @@ pub struct LaunchItemView {
     pub bundle_id: String,
     pub app_name: String,
     pub app_installed: bool,
+    /// A known AI or cloud app: warn before opening there.
+    pub app_uploads_online: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -139,6 +141,7 @@ impl DriveService {
                         LaunchItemView {
                             name: item.relative_path.rsplit('/').next().unwrap_or(&item.relative_path).to_string(),
                             app_installed: item.bundle_id.is_empty() || app.is_some(),
+                            app_uploads_online: crate::apps::uploads_online(&item.bundle_id),
                             app_name: app.map(|app| app.name).unwrap_or_default(),
                             relative_path: item.relative_path,
                             kind: item.kind,

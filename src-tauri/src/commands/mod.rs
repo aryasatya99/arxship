@@ -2708,6 +2708,9 @@ mod tests {
         assert_eq!((items[0].name.as_str(), items[0].kind.as_str(), items[0].status.as_str()), ("plan.txt", "file", "available"));
         assert_eq!((items[0].app_name.as_str(), items[0].app_installed), ("Visual Studio Code", true));
         assert_eq!((items[1].app_name.as_str(), items[1].app_installed), ("", false));
+        assert!(!items[0].app_uploads_online);
+        drive.backend().set_launch_item_app(&set, "Plans", "com.anthropic.claudefordesktop").unwrap();
+        assert!(finder::launch_sets(&drive, &owner, &catalog).unwrap()[0].items[1].app_uploads_online);
         let json = serde_json::to_string(&sets).unwrap();
         assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
         assert!(finder::launch_sets(&drive, "not-a-session", &catalog).is_err());

@@ -13,7 +13,23 @@ export type LaunchItem = {
   bundle_id: string;
   app_name: string;
   app_installed: boolean;
+  app_uploads_online: boolean;
 };
+
+/** What "Open All" did, item by item ("name (reason)" / "name: error"). */
+export type OpenAllResult = { opened: number; skipped: string[]; failed: string[] };
+
+export function openAllSummary(result: OpenAllResult): string {
+  const total = result.opened + result.skipped.length + result.failed.length;
+  const parts = [`Opened ${result.opened} of ${total} ${total === 1 ? "item" : "items"}.`];
+  if (result.skipped.length) parts.push(`Skipped ${result.skipped.length}: ${result.skipped.join(", ")}.`);
+  if (result.failed.length) parts.push(`Could not open ${result.failed.length}: ${result.failed.join("; ")}.`);
+  return parts.join(" ");
+}
+
+export function notInstalledMessage(itemName: string): string {
+  return `The app chosen for “${itemName}” is not installed on this Mac. Open it with the default app instead, or skip it?`;
+}
 
 export type LaunchSet = { id: string; name: string; items: LaunchItem[] };
 

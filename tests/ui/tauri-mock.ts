@@ -71,10 +71,15 @@ export function installTauriMock(): void {
       files: 3, versions: 7, bytes: 2_400_000, removable_versions: 2, removable_blobs: 2, removable_bytes: 600_000,
       blocked: "", auto_cleanup: false, auto_since_unix: 0, max_versions: 50, max_age_days: 30,
     },
+    failNextAfter: null as number | null,
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
     launchSets: [] as { id: string; name: string; items: { relative_path: string; bundle_id: string; status: string; kind: string }[] }[],
     /** Apps installed for Launch Sets, by bundle id. */
-    installedApps: { "com.apple.Preview": "Preview", "com.microsoft.VSCode": "Visual Studio Code" } as Record<string, string>,
+    installedApps: {
+      "com.apple.Preview": "Preview",
+      "com.microsoft.VSCode": "Visual Studio Code",
+      "com.example.cloudai": "Cloud Helper",
+    } as Record<string, string>,
     /** Drive tags by path, as `drive_tag_map` answers. */
     tags: {} as Record<string, string[]>,
     /** Group By per folder view, keyed "location:path". */
@@ -246,6 +251,7 @@ export function installTauriMock(): void {
           name: item.relative_path.split("/").pop(),
           app_name: state.installedApps[item.bundle_id] ?? "",
           app_installed: item.bundle_id === "" || item.bundle_id in state.installedApps,
+          app_uploads_online: item.bundle_id === "com.example.cloudai",
         })),
       })),
     create_launch_set: (args) => {
@@ -290,6 +296,14 @@ export function installTauriMock(): void {
     ],
     open_item_with_app: (args) => {
       failing("open_item_with_app");
+      // Refuse the call after this many more (Open All tests).
+      if (typeof state.failNextAfter === "number") {
+        if (state.failNextAfter === 0) {
+          state.failNextAfter = null;
+          throw { code: "unsupported", message: "ARXSHIP does not open this item in that app. Open it from Finder if you trust it." };
+        }
+        state.failNextAfter -= 1;
+      }
       const path = String(args.relativePath ?? "");
       const entry = findEntry(path);
       if (!entry) throw { code: "not_found", message: "Item not found" };
