@@ -124,6 +124,14 @@ pub(crate) mod finder {
         body
     }
 
+    /// A Drive change ARXSHIP noticed rather than made (an app saved a file
+    /// it opened): one audit line, actor `external_app`, so it is a block in
+    /// the audit chain like every other Drive change.
+    pub(crate) fn external_change_line(fields: Fields) -> Option<String> {
+        let op = operation_id().ok()?;
+        Some(line(&op, "external_app", "external_change", "drive", "success", &fields))
+    }
+
     /// Records a refusal when there is no signed-in principal. The actor is
     /// `unknown`, as for failed sign-ins; nothing changed.
     pub(crate) fn authorize(
@@ -590,6 +598,16 @@ pub(crate) mod finder {
         change: impl FnOnce() -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         audited(drive, token, "ai_provider_key", "drive", vec![("provider", quoted(provider))], change, |_| Vec::new())
+    }
+
+    /// The audit chain (B3): read-only, so not audited; a session is needed
+    /// because events name Drive paths.
+    pub fn chain_view(drive: &DriveService, token: &str, path: Option<&str>) -> Result<Vec<crate::storage::ChainEntry>, StorageError> {
+        private_read(drive, token, || drive.backend().chain_view(path))
+    }
+
+    pub fn verify_chain(drive: &DriveService, token: &str) -> Result<crate::storage::ChainReport, StorageError> {
+        private_read(drive, token, || drive.backend().verify_chain())
     }
 
     /// The Claude limits, model and this month's spending (Settings).
@@ -1366,6 +1384,24 @@ pub fn clear_provider_key(provider: String) -> Result<crate::provider_keys::KeyS
     })
 }
 
+/// B3: the audit chain of the Drive, or of one Drive item.
+#[tauri::command]
+pub async fn chain_view(relative_path: Option<String>) -> Result<Vec<crate::storage::ChainEntry>, StorageError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| finder::chain_view(&DriveService::local()?, token, relative_path.as_deref()))
+    })
+    .await
+    .map_err(|_| StorageError::io("The audit chain cannot be read"))?
+}
+
+/// B3: check every block's link, hash, signature and event, and the audit log.
+#[tauri::command]
+pub async fn verify_chain() -> Result<crate::storage::ChainReport, StorageError> {
+    tauri::async_runtime::spawn_blocking(|| authorized(|token| finder::verify_chain(&DriveService::local()?, token)))
+        .await
+        .map_err(|_| StorageError::io("The audit chain cannot be read"))?
+}
+
 /// F4-M2: the Claude limits, model and this month's spending.
 #[tauri::command]
 pub fn ai_budget_status() -> Result<crate::storage::AiBudget, StorageError> {
@@ -2005,8 +2041,9 @@ mod tests {
             for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
                 let path = entry.path();
                 let name = path.strip_prefix(root).unwrap().to_string_lossy().to_string();
-                // Drive state only: sign-in and logout legitimately change identity records.
-                if name.starts_with("metadata/identity") {
+                // Drive state only: sign-in and logout legitimately change identity
+                // records, and refusals are recorded in the audit log and its chain.
+                if name.starts_with("metadata/identity") || name.starts_with("metadata/chain") {
                     continue;
                 }
                 if path.is_dir() {
@@ -2871,6 +2908,24 @@ mod tests {
         let json = serde_json::to_string(&sets).unwrap();
         assert!(!json.contains("/Applications") && !json.contains(base.to_str().unwrap()), "no host paths");
         assert!(finder::launch_sets(&drive, "not-a-session", &catalog).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn drive_changes_form_a_chain_that_is_shown_and_verified_only_in_a_session() {
+        let (base, drive, owner) = phase3_fixture();
+        finder::create_folder(&drive, &owner, "drive", "", "ChainTest").unwrap();
+        finder::rename(&drive, &owner, "drive", "ChainTest", "ChainDone").unwrap();
+        let all = finder::chain_view(&drive, &owner, None).unwrap();
+        let mutations: Vec<&str> = all.iter().map(|entry| entry.mutation.as_str()).collect();
+        assert!(mutations.starts_with(&["rename", "create_folder"]), "{mutations:?}");
+        assert!(all.iter().all(|entry| entry.anchor == "Local only"));
+        let folder = finder::chain_view(&drive, &owner, Some("ChainDone")).unwrap();
+        assert_eq!(folder.iter().map(|entry| entry.mutation.as_str()).collect::<Vec<_>>(), vec!["rename", "create_folder"]);
+        let report = finder::verify_chain(&drive, &owner).unwrap();
+        assert!(report.ok, "{report:?}");
+        assert!(finder::chain_view(&drive, "not-a-session", None).is_err());
+        assert!(finder::verify_chain(&drive, "not-a-session").is_err());
         let _ = fs::remove_dir_all(&base);
     }
 

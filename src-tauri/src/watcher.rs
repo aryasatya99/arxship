@@ -312,6 +312,14 @@ pub fn record_changes(backend: &dyn crate::storage::StorageBackend, paths: &[Pat
         } else {
             String::new()
         };
+        if !version_id.is_empty() {
+            use crate::commands::finder::quoted;
+            let fields = vec![("path", quoted(&relative_path)), ("version", quoted(&version_id))];
+            if let Some(line) = crate::commands::finder::external_change_line(fields) {
+                // The version is kept either way; a missing line shows in Verify Chain.
+                let _ = backend.audit_drive_mutation(&line);
+            }
+        }
         changes.push(DriveChange { relative_path, version_id });
     }
     changes
@@ -488,6 +496,10 @@ mod tests {
         let again = record_changes(&backend, &watch.take_ready());
         assert!(again.iter().all(|change| change.version_id.is_empty()), "{again:?}");
         assert_eq!(backend.list_versions("drive", "Plans/report.docx").unwrap().len(), 2);
+        // The change an app made is a Drive event: audited, and a block in the chain.
+        let chain = backend.chain_view(Some("Plans/report.docx")).unwrap();
+        assert_eq!(chain.iter().map(|entry| entry.mutation.as_str()).collect::<Vec<_>>(), vec!["external_change"], "{chain:?}");
+        assert!(backend.verify_chain().unwrap().ok);
         watch.stop();
         let _ = fs::remove_dir_all(&root);
     }

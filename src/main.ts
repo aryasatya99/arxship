@@ -280,6 +280,7 @@ import {
   type ProviderId,
   type ProviderStatus,
 } from "./providers.ts";
+import { chainRows, verifyText, type ChainEntry, type ChainReport } from "./chainView.ts";
 import {
   CLAUDE_MODELS,
   PRICES_CHECKED,
@@ -3587,6 +3588,7 @@ function showContextMenu(x: number, y: number) {
 
   if (resultLocation(item) === "drive") {
     addMenuItem(menu, "Add to Launch Set…", () => void openLaunchSetsPanel([item.relative_path]));
+    addMenuItem(menu, "Show Chain…", () => void openChainPanel(item));
   }
 
   if (item.kind === "file" && resultLocation(item) === "drive" && fillableExtension(item.name)) {
@@ -5623,6 +5625,54 @@ async function openLaunchSetsPanel(adding: string[] | null = null) {
   await refreshLaunchSets();
 }
 
+/** B3: the audit chain of the Drive (no path) or of one Drive item. */
+async function openChainPanel(item: FileSystemItem | null = null) {
+  document.querySelector("#chain-panel")?.classList.add("visible");
+  settingsTextIn("#chain-message", "");
+  settingsTextIn(
+    "#chain-scope",
+    item ? `Changes to “${item.name}”, newest first.` : "All Drive changes, newest first.",
+  );
+  const list = document.querySelector<HTMLElement>("#chain-list");
+  if (list) list.replaceChildren();
+  try {
+    const entries = await privateInvoke<ChainEntry[]>("chain_view", { relativePath: item ? item.relative_path : null });
+    const rows = chainRows(entries, (iso) => new Date(iso).toLocaleString(undefined, {
+      year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+    }));
+    for (const row of rows) {
+      const element = document.createElement("div");
+      element.className = "chain-row";
+      element.setAttribute("role", "listitem");
+      const cells: [string, string][] = [
+        ["chain-block", row.block],
+        ["chain-event", `${row.event} · ${row.time}`],
+        ["chain-status", row.status],
+        ["chain-hash", row.hash],
+      ];
+      for (const [name, text] of cells) {
+        const cell = document.createElement("span");
+        cell.className = name;
+        cell.textContent = text;
+        element.appendChild(cell);
+      }
+      list?.appendChild(element);
+    }
+    if (rows.length === 0) settingsTextIn("#chain-message", item ? "No blocks for this item yet." : "No blocks yet: the chain starts with the first Drive change.");
+  } catch (error) {
+    settingsTextIn("#chain-message", errorText(error));
+  }
+}
+
+async function verifyChain() {
+  settingsTextIn("#chain-message", "Checking every block…");
+  try {
+    settingsTextIn("#chain-message", verifyText(await privateInvoke<ChainReport>("verify_chain")));
+  } catch (error) {
+    settingsTextIn("#chain-message", errorText(error));
+  }
+}
+
 function closeLaunchSetsPanel() {
   launchSetAdding = null;
   document.querySelector("#launch-sets-panel")?.classList.remove("visible");
@@ -5921,6 +5971,9 @@ function setupShell() {
   document.querySelector("#template-draft")?.addEventListener("click", () => void draftTemplate());
   document.querySelector("#template-propose")?.addEventListener("click", () => void proposeTemplate());
   document.querySelector("#close-launch-sets")?.addEventListener("click", closeLaunchSetsPanel);
+  document.querySelector("#more-chain")?.addEventListener("click", () => void openChainPanel());
+  document.querySelector("#close-chain")?.addEventListener("click", () => document.querySelector("#chain-panel")?.classList.remove("visible"));
+  document.querySelector("#chain-verify")?.addEventListener("click", () => void verifyChain());
   document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 

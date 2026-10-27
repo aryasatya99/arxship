@@ -2,7 +2,20 @@
 
 Status 2026-10-27: **desain dan urutan disetujui** (B3 lokal → OTS → B2 → B1 →
 drag dari Private → B4), dengan tambahan di bagian "Tambahan saat
-persetujuan". B3 tahap 1 (rantai lokal) sedang dikerjakan. Brief di
+persetujuan".
+
+**B3 tahap 1 (rantai lokal) selesai 2026-10-27.** Isinya:
+- `src-tauri/src/chain.rs`: blok di `metadata/chain/blocks.jsonl`, teks
+  peristiwa di `events.jsonl`.
+- Pintunya `write_drive_audit`. Watcher F2 ikut mencatat `external_change`.
+- `src-tauri/src/keychain.rs`: helper Keychain bersama.
+- More → Audit Chain…, Show Chain…, dan Verify Chain.
+- Tes manipulasi: blok diubah (juga dengan hash dihitung ulang), dihapus,
+  disisipi, blok terakhir dibuang, peristiwa atau baris audit diubah, dan
+  kunci hilang.
+
+Yang belum: OTS, Export proof, dan penambatan saat backup (tahap
+berikutnya). Brief di
 bawah disalin apa adanya dari Naufal agar tidak hilang lagi. Usulan desainnya
 menyusul setelah brief.
 

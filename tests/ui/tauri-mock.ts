@@ -75,6 +75,16 @@ export function installTauriMock(): void {
     officeFails: false,
     /** The Claude key Rust would hold in the keychain ("" = none). */
     claudeKey: "",
+    /** The audit chain Rust keeps (B3), newest first, and its check. */
+    chain: [
+      { n: 2, time: "2026-10-27T10:05:00Z", hash: "a1b2c3d4e5f6", mutation: "rename", result: "success", anchor: "Local only", path: "readme.txt" },
+      { n: 1, time: "2026-10-27T10:04:00Z", hash: "0f0f0f0f0f0f", mutation: "create_folder", result: "success", anchor: "Local only", path: "Projects" },
+      { n: 0, time: "2026-10-27T10:00:00Z", hash: "ffffffffffff", mutation: "chain_genesis", result: "", anchor: "Local only", path: "" },
+    ],
+    chainReport: {
+      ok: true, blocks: 3, head: "ab".repeat(32), problem: null as null | { block: number; reason: string }, key_changes: [] as number[],
+      message: "Chain verified: 3 blocks, every signature and link checked, the audit log matches.",
+    },
     /** The Claude limits and this month's spending Rust keeps in the vault. */
     aiBudget: { per_request_usd: 0.5, monthly_usd: 10, model: "claude-sonnet-5-5", month: "2026-10", spent_usd: 1.25 },
     /** Launch Sets: items hold path, bundle id, and status ("available", "in_trash", "missing"). */
@@ -270,6 +280,13 @@ export function installTauriMock(): void {
       state.claudeKey = key;
       return { provider: "claude", configured: true, last4: key.slice(-4) };
     },
+    chain_view: (args) => {
+      const path = args.relativePath as string | null;
+      return state.chain
+        .filter((entry) => path === null || entry.path === path)
+        .map(({ path: _path, ...entry }) => entry);
+    },
+    verify_chain: () => ({ ...state.chainReport }),
     ai_budget_status: () => ({ ...state.aiBudget }),
     set_ai_budget: (args) => {
       state.aiBudget = { ...state.aiBudget, per_request_usd: Number(args.perRequestUsd), monthly_usd: Number(args.monthlyUsd), model: String(args.model) };

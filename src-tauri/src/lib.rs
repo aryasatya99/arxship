@@ -16,6 +16,7 @@ mod storage;
 mod watcher;
 mod apps;
 mod office;
+mod keychain;
 mod provider_keys;
 
 use tauri::Manager;
@@ -89,6 +90,8 @@ pub fn run() {
             commands::clear_provider_key,
             commands::ai_budget_status,
             commands::set_ai_budget,
+            commands::chain_view,
+            commands::verify_chain,
             commands::office_fill_draft,
             commands::stage_office_file,
             commands::get_item_metadata,

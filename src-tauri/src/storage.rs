@@ -21,6 +21,9 @@ mod launch_sets;
 #[path = "ai_budget.rs"]
 mod ai_budget;
 pub use ai_budget::AiBudget;
+#[path = "chain.rs"]
+mod chain;
+pub use chain::{ChainEntry, ChainReport};
 pub use launch_sets::{LaunchItem, LaunchSet};
 // Vault backup and restore; Settings → Backup (commands/backup.rs).
 #[path = "backup.rs"]
@@ -1046,6 +1049,13 @@ pub trait StorageBackend: Send + Sync {
     /// Claude spending limits, model, and this month's spending (F4-M2).
     fn ai_budget(&self) -> Result<AiBudget, StorageError> {
         Err(StorageError::unsupported("AI limits are local"))
+    }
+    /// The audit chain (B3), newest first; with a Drive path, its own blocks.
+    fn chain_view(&self, _path: Option<&str>) -> Result<Vec<ChainEntry>, StorageError> {
+        Err(StorageError::unsupported("The audit chain is local"))
+    }
+    fn verify_chain(&self) -> Result<ChainReport, StorageError> {
+        Err(StorageError::unsupported("The audit chain is local"))
     }
     fn set_ai_budget(&self, _per_request: f64, _monthly: f64, _model: &str) -> Result<(), StorageError> {
         Err(StorageError::unsupported("AI limits are local"))
@@ -9778,6 +9788,14 @@ impl StorageBackend for LocalStorageBackend {
 
     fn ai_budget(&self) -> Result<AiBudget, StorageError> {
         self.ai_budget_inner()
+    }
+
+    fn chain_view(&self, path: Option<&str>) -> Result<Vec<ChainEntry>, StorageError> {
+        self.chain_view_inner(path)
+    }
+
+    fn verify_chain(&self) -> Result<ChainReport, StorageError> {
+        self.verify_chain_inner()
     }
 
     fn set_ai_budget(&self, per_request: f64, monthly: f64, model: &str) -> Result<(), StorageError> {

@@ -2591,3 +2591,36 @@ body.dragging * {
   font-size: 12px;
   color: var(--text-secondary);
 }
+
+/* B3 audit chain */
+.chain-list {
+  max-height: 340px;
+  overflow-y: auto;
+  margin: 8px 0;
+}
+
+.chain-row {
+  display: grid;
+  grid-template-columns: 3.5em 1fr auto;
+  gap: 2px 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border, rgba(0, 0, 0, 0.08));
+  font-size: 12px;
+}
+
+.chain-row .chain-block {
+  font-weight: 600;
+}
+
+.chain-row .chain-hash {
+  grid-column: 2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-secondary);
+}
+
+.chain-row .chain-status {
+  grid-column: 3;
+  grid-row: 1 / span 2;
+  align-self: center;
+  color: var(--text-secondary);
+}

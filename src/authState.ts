@@ -69,6 +69,8 @@ export const SESSION_READ_COMMANDS = [
   "workspace_merge_preflight",
   "workspace_change_diff",
   "read_fork_item",
+  "chain_view",
+  "verify_chain",
 ] as const;
 
 export type GuardedReadCommand =

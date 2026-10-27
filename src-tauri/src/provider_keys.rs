@@ -141,88 +141,20 @@ pub(crate) fn use_scratch_budget_vault(tag: &str) -> crate::storage::LocalStorag
     backend
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+/// The keychain under this module's service name.
 mod store {
     use super::{Zeroizing, SERVICE};
 
-    fn security(args: &[&str], stdin: Option<&str>) -> Option<Zeroizing<Vec<u8>>> {
-        use std::io::{Read, Write};
-        use std::process::{Command, Stdio};
-        use std::time::{Duration, Instant};
-
-        let mut child = Command::new("/usr/bin/security")
-            .args(args)
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        if let Some(input) = stdin {
-            let mut pipe = child.stdin.take()?;
-            if pipe.write_all(input.as_bytes()).is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-        // A keychain prompt never holds the app: past the deadline it is abandoned.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let mut output = Zeroizing::new(Vec::new());
-                    if let Some(mut stdout) = child.stdout.take() {
-                        let _ = stdout.read_to_end(&mut output);
-                    }
-                    return status.success().then_some(output);
-                }
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-    }
-
     pub fn save(account: &str, key: &str) -> bool {
-        let command = Zeroizing::new(format!("add-generic-password -U -s \"{SERVICE}\" -a {account} -w {key}\n"));
-        security(&["-i"], Some(command.as_str())).is_some() && load(account).as_deref().map(String::as_str) == Some(key)
+        crate::keychain::save(SERVICE, account, key)
     }
 
     pub fn load(account: &str) -> Option<Zeroizing<String>> {
-        let output = security(&["find-generic-password", "-s", SERVICE, "-a", account, "-w"], None)?;
-        Some(Zeroizing::new(std::str::from_utf8(&output).ok()?.trim().to_string()))
+        crate::keychain::load(SERVICE, account)
     }
 
     pub fn clear(account: &str) {
-        let _ = security(&["delete-generic-password", "-s", SERVICE, "-a", account], None);
-    }
-}
-
-/// Tests (and other systems): an in-memory store, never the real keychain.
-#[cfg(any(test, not(target_os = "macos")))]
-mod store {
-    use super::Zeroizing;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-
-    static KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
-
-    pub fn save(account: &str, key: &str) -> bool {
-        KEYS.lock().unwrap().get_or_insert_with(HashMap::new).insert(account.to_string(), key.to_string());
-        true
-    }
-
-    pub fn load(account: &str) -> Option<Zeroizing<String>> {
-        KEYS.lock().unwrap().as_ref()?.get(account).cloned().map(Zeroizing::new)
-    }
-
-    pub fn clear(account: &str) {
-        if let Some(keys) = KEYS.lock().unwrap().as_mut() {
-            keys.remove(account);
-        }
+        crate::keychain::clear(SERVICE, account)
     }
 }
 

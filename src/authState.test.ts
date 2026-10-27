@@ -99,6 +99,9 @@ await check("private reads are listed for phases 3–4 and carry no session (pha
   for (const command of [...PRIVATE_READ_COMMANDS, ...SESSION_READ_COMMANDS]) {
     assert(isGuardedRead(command), `${command} is guarded`);
   }
+  for (const command of ["chain_view", "verify_chain"]) {
+    assert(isGuardedRead(command), `${command} (the audit chain names Drive changes) is guarded`);
+  }
   for (const command of ["login", "resume_session", "initialize_vault", "create_folder", "logout"]) {
     assert(!isGuardedRead(command), `${command} is not a private read`);
   }

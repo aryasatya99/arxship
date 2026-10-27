@@ -43,6 +43,8 @@ ureq = "2"
 zeroize = "1.9"
 age = { version = "=0.12.1", default-features = false }
 tar = { version = "=0.4.46", default-features = false }
+# Audit chain (B3): device signatures. 2.x shares curve25519-dalek 4 with age.
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "zeroize", "fast"] }
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]

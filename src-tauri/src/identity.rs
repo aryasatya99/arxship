@@ -1732,10 +1732,16 @@ impl LocalStorageBackend {
     /// flushed to disk before returning.
     pub(super) fn write_drive_audit(&self, body: &str) -> Result<(), StorageError> {
         let line = format!("{} drive_mutation {}\n", Self::auth_now(), Self::audit_safe_body(body));
+        // B3: the chain starts (genesis) before the first line it covers.
+        let chain = self.chain_prepare();
         let mut file = self.open_audit_log()?;
         file.write_all(line.as_bytes())
             .and_then(|_| file.sync_data())
-            .map_err(|_| StorageError::new("audit_failed", super::AUDIT_FAILED))
+            .map_err(|_| StorageError::new("audit_failed", super::AUDIT_FAILED))?;
+        // The audit line is the record; a block that cannot be added is a gap
+        // Verify Chain reports, never a reason to undo or hide the change.
+        self.chain_record(chain, line.trim_end_matches('\n'));
+        Ok(())
     }
 
     /// An identity event that must reach disk (account rescue). Flushed;
