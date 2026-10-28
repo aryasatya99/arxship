@@ -127,6 +127,23 @@ impl LocalStorageBackend {
         std::fs::rename(&temporary, &path).map_err(|_| failed())
     }
 
+    /// L1-6: after restoring on another Mac, the phrase (and passphrase)
+    /// gives this Mac its keys again: checked against the keyring's verifier,
+    /// the data keys are unwrapped into the keychain, and the audit chain
+    /// signs with the phrase's key.
+    pub(crate) fn install_keys_from_phrase(&self, words: &str, passphrase: &str) -> Result<(), StorageError> {
+        let keyring = self.keyring()?.ok_or_else(|| StorageError::invalid_name("This vault has no recovery phrase."))?;
+        let phrase = crate::seed::Phrase::parse(words).map_err(|error| StorageError::invalid_name(&error.0))?;
+        let root = Root::derive(&phrase, passphrase).map_err(|error| StorageError::io(&error.0))?;
+        if root.verifier() != keyring.verifier {
+            return Err(StorageError::invalid_name("That is not the recovery phrase of this vault."));
+        }
+        let unwrap = |wrapped: &Wrapped| root.unwrap(wrapped).map_err(|error| StorageError::io(&error.0));
+        let keys = DataKeys { private_vault: unwrap(&keyring.private_vault)?, blocks: unwrap(&keyring.blocks)? };
+        self.store_data_keys(&keys)?;
+        self.install_chain_key(&root.chain_signing_key())
+    }
+
     /// This Mac's data keys, from the keychain.
     pub(crate) fn data_keys(&self) -> Option<DataKeys> {
         let stored = crate::keychain::load(KEYCHAIN_SERVICE, &self.keys_account().ok()?)?;

@@ -283,7 +283,18 @@ pub async fn start_vault_restore(
         let progress = Progress::new(&report, &cancel);
         let drive = DriveService::local()?;
         finder::audited_vault(&drive, &session, "restore", vec![("file", finder::quoted(&file_label(&source)))], || {
-            LocalStorageBackend::new()?.restore_backup_key_with(&source, &opening_key(password, phrase, passphrase)?, &progress)
+            let typed = phrase.clone().filter(|words| !words.trim().is_empty()).map(zeroize::Zeroizing::new);
+            let pass = zeroize::Zeroizing::new(passphrase.clone().unwrap_or_default());
+            let restored = LocalStorageBackend::new()?.restore_backup_key_with(&source, &opening_key(password, phrase, passphrase)?, &progress)?;
+            // L1-6: restored with the phrase: this Mac gets its keys back
+            // (data keys, and the chain signs with the phrase's key again).
+            if let Some(words) = typed {
+                let vault = LocalStorageBackend::new()?;
+                if vault.keyring()?.is_some() {
+                    vault.install_keys_from_phrase(&words, &pass)?;
+                }
+            }
+            Ok(restored)
         })
     })
     .await
@@ -388,6 +399,9 @@ mod tests {
                 assert!(!code.contains(forbidden), "{name} uses {forbidden}");
             }
         }
+        // L1-6: a restore with the phrase gives this Mac its keys again.
+        let restore = body("start_vault_restore");
+        assert!(restore.contains("install_keys_from_phrase"), "a phrase restore installs the keys");
         assert!(body("verify_backup_file").contains("verify_backup_with_key(&source, &opening_key(password, phrase, passphrase)?)"));
     }
 }

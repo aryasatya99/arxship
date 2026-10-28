@@ -1,6 +1,26 @@
 # L1: recovery phrase (seed): design, not approved yet
 
-Status 2026-10-27: **design only, no code.** Order: B2 ✓ → **L1** → B1 →
+Status 2026-10-28: **approved with changes and built (L1-1 … L1-6),
+tested with test phrases only.** The ceremony on a real vault is done by
+its owner. Changes from the approval:
+
+- **Envelope encryption.** Data keys (Private Vault, blocks) are random and
+  wrapped with KEKs from the phrase, so a new phrase re-wraps them.
+  Backups use age, whose file key is random per backup, for the backup
+  KEK's X25519 identity.
+- **Warning first:** never a crypto wallet's phrase here, never this phrase
+  in a wallet. The UI text is English like the rest of the app.
+- **A passphrase** (at least 12 characters) adds Argon2id: 64 MiB, 3
+  passes, 1 lane, frozen.
+- **Backups go to the phrase by default.** Passwords stay optional, and old
+  password backups open as before.
+- **Frozen vectors:** `src-tauri/tests/fixtures/l1/l1-vectors.json`,
+  reproduced by Rust (`seed.rs`) and by an independent Python
+  implementation (`backend/test_l1_vectors.py`).
+
+Not built yet: "Replace phrase" and "Check recovery phrase" (later).
+
+Original status: design only, no code. Order: B2 ✓ → **L1** → B1 →
 drag from Private → B4 → L4 (own node network) → L5 (open source,
 reproducible build).
 
@@ -19,11 +39,11 @@ reproducible build).
     24 words (BIP39, 256-bit entropy + checksum)  [+ optional passphrase]
       → BIP39 seed: PBKDF2-HMAC-SHA512, 2048 rounds, salt "mnemonic"+passphrase (64 bytes)
       → HKDF-SHA256(ikm = seed, salt = "ARXSHIP L1 v1"), then one expand per purpose:
-          "arxship/v1/private-vault"   32 B   wraps the Private Vault master key (B1)
-          "arxship/v1/blocks"          32 B   block store and backup repository key (B4)
-          "arxship/v1/backup-age"      32 B   age X25519 identity for .arxbackup
-          "arxship/v1/chain-sign"      32 B   Ed25519 seed for the audit chain
-          "arxship/v1/node-id"         32 B   Ed25519 identity for the own-node network (L4)
+          "arxship/v1/kek/private-vault" 32 B  wraps the Private Vault data key (B1)
+          "arxship/v1/kek/blocks"      32 B   wraps the block store data key (B4)
+          "arxship/v1/kek/backup"      32 B   age X25519 identity for .arxbackup
+          "arxship/v1/sign/chain"      32 B   Ed25519 seed for the audit chain
+          "arxship/v1/sign/node"       32 B   Ed25519 identity for the own-node network (L4)
           "arxship/v1/account-recovery" 32 B  replaces the recovery key (Argon2-hashed as today)
           "arxship/v1/check"           32 B   verifier: SHA-256 of it is stored, to recognise the right phrase
 

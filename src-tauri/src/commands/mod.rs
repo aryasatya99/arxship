@@ -3387,6 +3387,54 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn a_new_mac_recovers_everything_from_the_phrase_alone() {
+        use crate::storage::{BackupKey, StorageBackend};
+        // Mac A: an account, a phrase (with a passphrase), some work, a backup to the phrase.
+        let (base, drive) = scratch();
+        drive.register_account("traveller", "Vx12#Harbor-Quill-12").unwrap();
+        let owner = drive.login("traveller", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let vault_a = LocalStorageBackend::with_root(base.join("vault"));
+        let words = finder::begin_recovery_phrase(&drive, &vault_a, &owner).unwrap();
+        let quiz = finder::recovery_quiz(&vault_a).unwrap();
+        let answers: Vec<String> = quiz.iter().map(|n| words[n - 1].clone()).collect();
+        let passphrase = "correct horse battery staple 2026";
+        finder::confirm_recovery_phrase(&drive, &vault_a, &owner, &answers, passphrase).unwrap();
+        finder::create_folder(&drive, &owner, "drive", "", "Travel").unwrap();
+        let keys_a = vault_a.data_keys().unwrap();
+        let chain_a = vault_a.verify_chain().unwrap();
+        let backup = base.join("phrase.arxbackup");
+        vault_a.create_backup_to(&backup, &BackupKey::phrase(&vault_a).unwrap()).unwrap();
+
+        // Mac B: another vault path (so another keychain entry), nothing but the backup and the words.
+        let other = std::env::temp_dir().join(format!("arxship-newmac-{}-{}", std::process::id(), chain_a.blocks));
+        let vault_b = LocalStorageBackend::with_root(other.join("vault"));
+        vault_b.initialize().unwrap();
+        let phrase = words.join(" ");
+        assert!(vault_b.restore_backup_to(&backup, &BackupKey::typed_phrase(&phrase, "wrong passphrase!!").unwrap()).is_err());
+        vault_b.restore_backup_to(&backup, &BackupKey::typed_phrase(&phrase, passphrase).unwrap()).unwrap();
+        assert!(vault_b.install_keys_from_phrase(&phrase, "not the passphrase").is_err(), "the verifier refuses a wrong passphrase");
+        vault_b.install_keys_from_phrase(&phrase, passphrase).unwrap();
+
+        // The same data keys and the same chain key: the chain continues, no new key.
+        let keys_b = vault_b.data_keys().unwrap();
+        assert_eq!((*keys_b.private_vault, *keys_b.blocks), (*keys_a.private_vault, *keys_a.blocks));
+        let drive_b = DriveService::new(Box::new(LocalStorageBackend::with_root(other.join("vault"))));
+        let session_b = drive_b.login("traveller", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        finder::create_folder(&drive_b, &session_b, "drive", "", "Arrived").unwrap();
+        let chain_b = vault_b.verify_chain().unwrap();
+        assert!(chain_b.ok, "{chain_b:?}");
+        assert_eq!(chain_b.key_changes, chain_a.key_changes, "no new device key on the new Mac");
+        assert!(chain_b.blocks > chain_a.blocks);
+        // The account recovers with the phrase on the new Mac, and new backups go to the same phrase.
+        assert!(drive_b.recover_with_phrase("traveller", &phrase, passphrase, "Nw34#Lantern-Ridge-34").unwrap().phrase);
+        let again = other.join("again.arxbackup");
+        vault_b.create_backup_to(&again, &BackupKey::phrase(&vault_b).unwrap()).unwrap();
+        assert!(crate::storage::verify_backup_with_key(&again, &BackupKey::typed_phrase(&phrase, passphrase).unwrap()).is_ok());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&other);
+    }
+
     fn walk(root: &std::path::Path) -> Vec<PathBuf> {
         let mut found = Vec::new();
         let mut stack = vec![root.to_path_buf()];

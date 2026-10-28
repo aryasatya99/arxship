@@ -301,6 +301,31 @@ impl LocalStorageBackend {
         Ok(())
     }
 
+    /// L1-6: on a new Mac, sign with the recovery phrase's key again. When
+    /// the chain's newest block already uses it (the usual case), nothing is
+    /// added; otherwise the change is recorded as a new device key (the old
+    /// key is not on this Mac to co-sign it).
+    pub(crate) fn install_chain_key(&self, key: &SigningKey) -> Result<(), StorageError> {
+        let failed = || StorageError::io("The audit chain key could not be installed");
+        let _guard = CHAIN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = self.chain_dir()?;
+        let id = key_id(&key.verifying_key());
+        if let Some(line) = last_line(&dir.join("blocks.jsonl")) {
+            let last: Block = serde_json::from_str(&line).map_err(|_| failed())?;
+            if last.key != id {
+                let public = hex(key.verifying_key().as_bytes());
+                self.add_block(&dir, key, &format!("{} device_key public_key={public}", now()))?;
+            }
+        }
+        let root = self.vault_root()?;
+        let seed = Zeroizing::new(key.to_bytes());
+        if !crate::keychain::save(KEYCHAIN_SERVICE, &self.chain_key_account()?, &Zeroizing::new(hex(seed.as_ref()))) {
+            return Err(failed());
+        }
+        KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new).insert(root, seed);
+        Ok(())
+    }
+
     pub(super) fn add_block(&self, dir: &Path, key: &SigningKey, text: &str) -> Result<(), StorageError> {
         let failed = || StorageError::io("The audit chain cannot be written");
         let (n, prev) = match last_line(&dir.join("blocks.jsonl")) {
