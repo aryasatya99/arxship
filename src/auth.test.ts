@@ -267,7 +267,7 @@ test("the rescue form never inherits the sign-in name and confirms before macOS"
   const clear = source.slice(source.indexOf("function clearAccountSecrets"), source.indexOf("function rescueMessage"));
   assert(clear.includes('"#rescue-name"') && clear.includes("pendingRescue = null"), "target cleared with the secrets");
   const review = source.slice(source.indexOf("function reviewRescue"), source.indexOf("async function submitRescue"));
-  assert(/rescueRequest\(name\.value, password\.value, confirm\.value, selectedRecoveryMethod\(\), key\.value\)/.test(review), "target comes from the typed field");
+  assert(/rescueRequest\(name\.value, password\.value, confirm\.value, selectedRecoveryMethod\(\), key\.value, phrase, passphrase\)/.test(review), "target comes from the typed field");
   assert(review.includes('querySelector("#rescue-name")'), "the rescue field, not the sign-in field");
   assert(!review.includes("invoke("), "reviewing does not reset anything");
   assert(review.includes('showAccountView("confirm")') && review.includes("textContent = shown.target"), "confirmation names the exact target");
@@ -276,6 +276,17 @@ test("the rescue form never inherits the sign-in name and confirms before macOS"
   const handlers = source.slice(source.indexOf('querySelector("#account-rescue-form")'), source.indexOf('querySelector("#recovery-saved")'));
   assert(handlers.includes("reviewRescue()") && handlers.indexOf("reviewRescue()") < handlers.indexOf("submitRescue()"), "form submit only reviews; the confirm button resets");
   assert((source.match(/invoke<AccountRescued>/g) ?? []).length === 1, "one rescue call site");
+});
+
+test("L1-5: a reset with the recovery phrase sends the words, never a key", () => {
+  const phrase = "abandon ".repeat(23) + "art";
+  const missing = rescueRequest("alpha-tester", NEW_PW, NEW_PW, "phrase", "", "", "");
+  assert("error" in missing && missing.error === "Enter your 24-word recovery phrase.", JSON.stringify(missing));
+  const ok = rescueRequest("alpha-tester", NEW_PW, NEW_PW, "phrase", "", ` ${phrase} `, "a long passphrase here");
+  assert(!("error" in ok) && ok.command === "recover_with_phrase", JSON.stringify(ok));
+  if (!("error" in ok)) {
+    assert(JSON.stringify(rescueArgs(ok)) === JSON.stringify({ username: "alpha-tester", phrase, passphrase: "a long passphrase here", newPassword: NEW_PW }), JSON.stringify(rescueArgs(ok)));
+  }
 });
 
 console.log(`\n${passed} auth tests passed`);

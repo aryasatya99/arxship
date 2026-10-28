@@ -168,9 +168,15 @@ impl Root {
         encoded.parse::<age::x25519::Identity>().map_err(|_| error("The backup key could not be made"))
     }
 
-    /// The account recovery secret (it replaces the random recovery key).
-    pub fn account_recovery_secret(&self) -> Zeroizing<String> {
-        Zeroizing::new(hex(self.key(LABEL_ACCOUNT_RECOVERY).as_ref()))
+    /// L1-5: the account recovery key derived from the phrase, as an ARXK
+    /// key (shown form, canonical form): it replaces the random one.
+    pub fn account_recovery_key(&self) -> (Zeroizing<String>, Zeroizing<String>) {
+        let key = self.key(LABEL_ACCOUNT_RECOVERY);
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&key[..16]);
+        let (shown, canonical) = crate::storage::LocalStorageBackend::recovery_key_from_bytes(bytes);
+        bytes.zeroize();
+        (Zeroizing::new(shown), Zeroizing::new(canonical))
     }
 
     /// Wrap a random data key for one purpose.

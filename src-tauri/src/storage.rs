@@ -1596,6 +1596,10 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<AccountRescued, StorageError> {
         Err(StorageError::unsupported("Account recovery is local"))
     }
+    /// L1-5: the session's account recovers with the recovery phrase's key.
+    fn use_phrase_recovery(&self, _session_token: &str, _canonical: &str) -> Result<(), StorageError> {
+        Err(StorageError::unsupported("Account recovery is local"))
+    }
     /// Append one Finder/Drive mutation audit line. Remote storage audits on
     /// its server, so the default records nothing locally.
     fn audit_drive_mutation(&self, _body: &str) -> Result<(), StorageError> {
@@ -9649,6 +9653,10 @@ impl StorageBackend for LocalStorageBackend {
         new_password: &str,
     ) -> Result<AccountRescued, StorageError> {
         self.auth_recover_with_key(username, recovery_key, new_password)
+    }
+
+    fn use_phrase_recovery(&self, session_token: &str, canonical: &str) -> Result<(), StorageError> {
+        self.auth_use_phrase_recovery(session_token, canonical)
     }
 
     fn audit_log_available(&self) -> Result<(), StorageError> {

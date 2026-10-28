@@ -46,6 +46,10 @@ pub struct AccountRescued {
     pub sessions_revoked: usize,
     /// False only if the reset happened but its audit line could not be written.
     pub audited: bool,
+    /// L1-5: recovered with the recovery phrase, which keeps working (no new
+    /// key is made, and `recovery_key` is empty).
+    #[serde(default)]
+    pub phrase: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -70,6 +74,9 @@ pub(super) struct UserRecord {
     pub(super) recovery_hash: Option<String>,
     #[serde(default)]
     pub(super) recovery_created_unix: u64,
+    /// L1-5: the recovery key is the one derived from the recovery phrase.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) recovery_from_phrase: bool,
     /// Raised on every credential reset. A session issued under an older
     /// epoch is refused even if its record was not deleted (e.g. a crash).
     #[serde(default)]
@@ -204,6 +211,23 @@ impl LocalStorageBackend {
         }
     }
 
+    /// L1-5: the signed-in account's recovery key becomes the one derived
+    /// from the recovery phrase; the previous key stops working.
+    pub(super) fn auth_use_phrase_recovery(&self, session_token: &str, canonical: &str) -> Result<(), StorageError> {
+        let view = self.session_view_unlocked(session_token).map_err(|_| StorageError::unauthorized(SESSION_INVALID))?;
+        let canonical = canonical.to_string();
+        self.with_identity(|backend| {
+            let mut user = backend.read_user_record(&view.user_id)?;
+            user.recovery_hash = Some(Self::hash_password(&canonical)?);
+            user.recovery_created_unix = Self::auth_now();
+            user.recovery_from_phrase = true;
+            let json = serde_json::to_vec_pretty(&user).map_err(|_| StorageError::io("Failed to store account"))?;
+            let users = backend.identity_dir("users", false)?;
+            backend.write_identity_replace(&users, &format!("{}.json", user.user_id), &json)?;
+            backend.write_identity_audit(&format!("recovery_key_from_phrase {}", user.user_id))
+        })
+    }
+
     pub(super) fn auth_claim_legacy(
         &self,
         session_token: &str,
@@ -289,6 +313,7 @@ impl LocalStorageBackend {
                 password_hash: password_hash.to_string(),
                 created_unix,
                 recovery_hash: Some(recovery_hash.to_string()),
+                recovery_from_phrase: false,
                 recovery_created_unix: created_unix,
                 credential_epoch: 0,
             };
@@ -499,7 +524,7 @@ impl LocalStorageBackend {
             return Err(StorageError::new("password_reused", PASSWORD_REUSED));
         }
 
-        self.reset_credentials_locked(user, username, new_password, "account_rescued")
+        self.reset_credentials_locked(user, username, new_password, "account_rescued", None)
     }
 
     /// Reset a lost password with the account's recovery key. The key is
@@ -606,7 +631,9 @@ impl LocalStorageBackend {
             return Err(StorageError::new("password_reused", PASSWORD_REUSED));
         }
 
-        self.reset_credentials_locked(user, username, new_password, "account_recovered")
+        // Recovered with the phrase's key: it stays this account's key.
+        let keep = if user.recovery_from_phrase { Self::canonical_recovery_key(recovery_key) } else { None };
+        self.reset_credentials_locked(user, username, new_password, "account_recovered", keep)
     }
 
     /// The shared end of a rescue and a recovery: new password, new recovery
@@ -618,9 +645,15 @@ impl LocalStorageBackend {
         username: &str,
         new_password: &str,
         event: &str,
+        keep_phrase_key: Option<String>,
     ) -> Result<AccountRescued, StorageError> {
         let user_id = user.user_id.clone();
-        let (recovery_key, canonical) = Self::new_recovery_key()?;
+        let phrase = keep_phrase_key.is_some();
+        let (recovery_key, canonical) = match keep_phrase_key {
+            Some(canonical) => (String::new(), canonical),
+            None => Self::new_recovery_key()?,
+        };
+        user.recovery_from_phrase = phrase;
         user.password_hash = Self::hash_password(new_password)?;
         user.recovery_hash = Some(Self::hash_password(&canonical)?);
         user.recovery_created_unix = Self::auth_now();
@@ -648,6 +681,7 @@ impl LocalStorageBackend {
             recovery_key,
             sessions_revoked: revoked.len(),
             audited,
+            phrase,
         })
     }
 
@@ -1415,6 +1449,7 @@ impl LocalStorageBackend {
             created_unix: 1,
             recovery_hash: None,
             recovery_created_unix: 0,
+            recovery_from_phrase: false,
             credential_epoch: 0,
         };
         let principal = PrincipalRecord {
@@ -1863,7 +1898,13 @@ impl LocalStorageBackend {
     /// plus one check symbol. Returns (shown form, canonical form). Only a
     /// hash of the canonical form is ever stored.
     pub(super) fn new_recovery_key() -> Result<(String, String), StorageError> {
-        let value = u128::from_be_bytes(Self::random_bytes::<16>()?);
+        Ok(Self::recovery_key_from_bytes(Self::random_bytes::<16>()?))
+    }
+
+    /// An ARXK recovery key (shown form, canonical form) from 16 bytes: random
+    /// for a new key, or derived from the recovery phrase (L1-5).
+    pub(crate) fn recovery_key_from_bytes(bytes: [u8; 16]) -> (String, String) {
+        let value = u128::from_be_bytes(bytes);
         let mut canonical = String::with_capacity(27);
 
         // 26 symbols carry 130 bits; the top two are zero.
@@ -1872,7 +1913,7 @@ impl LocalStorageBackend {
         }
 
         canonical.push(Self::recovery_check_symbol(&canonical));
-        Ok((Self::display_recovery_key(&canonical), canonical))
+        (Self::display_recovery_key(&canonical), canonical)
     }
 
     fn recovery_check_symbol(data: &str) -> char {

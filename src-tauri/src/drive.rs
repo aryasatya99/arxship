@@ -1036,6 +1036,21 @@ impl DriveService {
         self.backend.recover_with_key(username, recovery_key, new_password)
     }
 
+    /// L1-5: reset a lost password with the recovery phrase: its derived
+    /// ARXK key goes through the same checks, limits and audit as a key.
+    pub fn recover_with_phrase(
+        &self,
+        username: &str,
+        words: &str,
+        passphrase: &str,
+        new_password: &str,
+    ) -> Result<crate::storage::AccountRescued, StorageError> {
+        let phrase = crate::seed::Phrase::parse(words).map_err(|error| StorageError::invalid_name(&error.0))?;
+        let root = crate::seed::Root::derive(&phrase, passphrase).map_err(|error| StorageError::io(&error.0))?;
+        let (shown, _) = root.account_recovery_key();
+        self.recover_with_key(username, &shown, new_password)
+    }
+
     pub fn audit_log_available(&self) -> Result<(), StorageError> {
         self.backend.audit_log_available()
     }

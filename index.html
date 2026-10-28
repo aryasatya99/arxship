@@ -450,6 +450,10 @@
                   Recovery key
                 </label>
                 <label class="recovery-option">
+                  <input type="radio" name="rescue-method" id="rescue-method-phrase" value="phrase" />
+                  Recovery phrase (24 words)
+                </label>
+                <label class="recovery-option">
                   <input type="radio" name="rescue-method" id="rescue-method-mac" value="mac" />
                   This Mac's owner (Touch ID or Mac password)
                 </label>
@@ -458,6 +462,10 @@
                 Recovery key
                 <input id="rescue-key" type="password" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="64" placeholder="ARXK-…" />
               </label>
+              <div id="rescue-phrase-field" hidden>
+                <textarea id="rescue-phrase" class="settings-input" rows="3" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Recovery phrase, 24 words"></textarea>
+                <input id="rescue-passphrase" class="settings-input" type="password" autocomplete="off" placeholder="Passphrase (only if you set one)" aria-label="Passphrase" />
+              </div>
               <p id="rescue-mac-note" class="version-empty" hidden>
                 macOS will ask for Touch ID or your Mac login password. ARXSHIP never sees it.
               </p>

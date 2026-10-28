@@ -106,6 +106,7 @@ pub fn run() {
             commands::anchor_now,
             commands::export_chain_proof,
             commands::start_drag_out,
+            commands::recover_with_phrase,
             commands::recovery_phrase_status,
             commands::begin_recovery_phrase,
             commands::recovery_phrase_quiz,

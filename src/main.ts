@@ -6423,7 +6423,7 @@ function setupEvents() {
   for (const selector of ["#rescue-name", "#rescue-key", "#rescue-password", "#rescue-confirm"]) {
     document.querySelector(selector)?.addEventListener("input", () => renderPasswordHelp("rescue"));
   }
-  for (const selector of ["#rescue-method-key", "#rescue-method-mac"]) {
+  for (const selector of ["#rescue-method-key", "#rescue-method-phrase", "#rescue-method-mac"]) {
     document.querySelector(selector)?.addEventListener("change", showRecoveryMethod);
   }
   document.querySelector("#account-rescue-form")?.addEventListener("submit", (event) => {
@@ -6894,6 +6894,10 @@ function clearAccountSecrets(): void {
     const input = document.querySelector(selector);
     if (input instanceof HTMLInputElement) input.value = "";
   }
+  const phraseInput = document.querySelector("#rescue-phrase");
+  if (phraseInput instanceof HTMLTextAreaElement) phraseInput.value = "";
+  const passphraseInput = document.querySelector("#rescue-passphrase");
+  if (passphraseInput instanceof HTMLInputElement) passphraseInput.value = "";
   const methodKey = document.querySelector("#rescue-method-key");
   if (methodKey instanceof HTMLInputElement) methodKey.checked = true;
   const key = document.querySelector("#recovery-key-value");
@@ -6963,20 +6967,29 @@ function inputValue(selector: string): string {
 }
 
 function selectedRecoveryMethod(): RecoveryMethod {
-  const mac = document.querySelector("#rescue-method-mac");
-  return mac instanceof HTMLInputElement && mac.checked ? "mac" : "key";
+  const checked = (id: string) => (document.querySelector(id) as HTMLInputElement | null)?.checked === true;
+  if (checked("#rescue-method-mac")) return "mac";
+  return checked("#rescue-method-phrase") ? "phrase" : "key";
 }
 
 function showRecoveryMethod(): void {
-  const byKey = selectedRecoveryMethod() === "key";
+  const method = selectedRecoveryMethod();
   const keyField = document.querySelector("#rescue-key-field");
-  if (keyField instanceof HTMLElement) keyField.hidden = !byKey;
+  if (keyField instanceof HTMLElement) keyField.hidden = method !== "key";
+  const phraseField = document.querySelector("#rescue-phrase-field");
+  if (phraseField instanceof HTMLElement) phraseField.hidden = method !== "phrase";
   const macNote = document.querySelector("#rescue-mac-note");
-  if (macNote instanceof HTMLElement) macNote.hidden = byKey;
-  if (!byKey) {
-    // A key typed before switching to the Mac method is not kept.
+  if (macNote instanceof HTMLElement) macNote.hidden = method !== "mac";
+  // A key or phrase typed before switching method is not kept.
+  if (method !== "key") {
     const key = document.querySelector("#rescue-key");
     if (key instanceof HTMLInputElement) key.value = "";
+  }
+  if (method !== "phrase") {
+    for (const id of ["#rescue-phrase", "#rescue-passphrase"]) {
+      const field = document.querySelector(id) as HTMLInputElement | HTMLTextAreaElement | null;
+      if (field) field.value = "";
+    }
   }
   renderPasswordHelp("rescue");
 }
@@ -7024,7 +7037,7 @@ function renderPasswordHelp(form: "create" | "rescue"): void {
   }
 }
 
-type AccountRescued = { username: string; recovery_key: string; sessions_revoked: number; audited: boolean };
+type AccountRescued = { username: string; recovery_key: string; sessions_revoked: number; audited: boolean; phrase?: boolean };
 type AccountCreated = { recovery_key: string };
 
 /** Shows a recovery key once, until the user confirms they saved it. */
@@ -7050,7 +7063,9 @@ function reviewRescue(): void {
     !(confirm instanceof HTMLInputElement)
   ) return;
 
-  const request = rescueRequest(name.value, password.value, confirm.value, selectedRecoveryMethod(), key.value);
+  const phrase = (document.querySelector("#rescue-phrase") as HTMLTextAreaElement | null)?.value ?? "";
+  const passphrase = (document.querySelector("#rescue-passphrase") as HTMLInputElement | null)?.value ?? "";
+  const request = rescueRequest(name.value, password.value, confirm.value, selectedRecoveryMethod(), key.value, phrase, passphrase);
   if ("error" in request) {
     pendingRescue = null;
     rescueMessage(request.error);
@@ -7067,9 +7082,11 @@ function reviewRescue(): void {
   if (method) {
     method.textContent = request.command === "recover_with_key"
       ? "Your recovery key is checked first. It can be used only once."
-      : "macOS will name this account when it asks for Touch ID or your Mac password.";
+      : request.command === "recover_with_phrase"
+        ? "Your recovery phrase is checked first. It keeps working afterwards."
+        : "macOS will name this account when it asks for Touch ID or your Mac password.";
   }
-  if (go) go.textContent = request.command === "recover_with_key" ? "Reset Account" : "Verify with Mac & Reset";
+  if (go) go.textContent = request.command === "rescue_account" ? "Verify with Mac & Reset" : "Reset Account";
   pendingRescue = request;
   rescueMessage("");
   showAccountView("confirm");
@@ -7088,7 +7105,9 @@ async function submitRescue(): Promise<void> {
   if (go instanceof HTMLButtonElement) go.disabled = true;
   const note = document.querySelector("#rescue-confirm-note");
   if (note) {
-    note.textContent = request.command === "recover_with_key"
+    note.textContent = request.command === "recover_with_phrase"
+      ? "Checking the recovery phrase…"
+      : request.command === "recover_with_key"
       ? "Checking the recovery key…"
       : "Waiting for macOS to verify the Mac owner…";
   }
@@ -7096,6 +7115,18 @@ async function submitRescue(): Promise<void> {
   try {
     const rescued = await invoke<AccountRescued>(request.command, rescueArgs(request));
     clearAccountSecrets();
+
+    if (rescued.phrase) {
+      // The phrase still recovers this account: there is no new key to show.
+      showAccountView("signin");
+      accountMessage(
+        rescued.audited
+          ? `The password for ${rescued.username} was reset and it was signed out everywhere. Your recovery phrase still recovers this account. Sign in with your new password.`
+          : `The password for ${rescued.username} was reset, but it could not be recorded in the audit log. Sign in with your new password.`,
+      );
+      if (recoveryEndsSession(auth, rescued.username)) endSession("locked");
+      return;
+    }
 
     if (!RECOVERY_KEY.test(rescued.recovery_key)) {
       showAccountView("rescue");

@@ -704,6 +704,9 @@ pub(crate) mod finder {
                 vault.save_keyring(&keyring)?;
                 // L1-3: the audit chain continues with the phrase's key (cross-signed).
                 vault.switch_chain_key(&root.chain_signing_key())?;
+                // L1-5: this account now recovers with the phrase (the old key stops working).
+                let (_, canonical) = root.account_recovery_key();
+                drive.backend().use_phrase_recovery(token, &canonical)?;
                 // The ceremony is over: the phrase is dropped (and wiped) here.
                 pending.remove(&root_path);
                 Ok(keyring.status())
@@ -1857,6 +1860,25 @@ pub async fn recover_with_key(
 ) -> Result<crate::storage::AccountRescued, StorageError> {
     tauri::async_runtime::spawn_blocking(move || {
         DriveService::local()?.recover_with_key(&username, &recovery_key, &new_password)
+    })
+    .await
+    .map_err(|_| StorageError::io("Account recovery did not finish"))?
+}
+
+/// L1-5: reset a lost password with the recovery phrase (+ passphrase).
+/// Same limits and generic refusals as a recovery key; the phrase keeps
+/// working afterwards. Off the main thread (Argon2id is slow on purpose).
+#[tauri::command]
+pub async fn recover_with_phrase(
+    username: String,
+    phrase: String,
+    passphrase: String,
+    new_password: String,
+) -> Result<crate::storage::AccountRescued, StorageError> {
+    let phrase = zeroize::Zeroizing::new(phrase);
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        DriveService::local()?.recover_with_phrase(&username, &phrase, &passphrase, &new_password)
     })
     .await
     .map_err(|_| StorageError::io("Account recovery did not finish"))?
@@ -3332,6 +3354,36 @@ mod tests {
         assert!(audit.contains("mutation=recovery_phrase") && audit.contains(&format!("verifier=\"{}\"", &root.verifier()[..8])), "{audit}");
         assert!(finder::recovery_quiz(&vault).is_err(), "the ceremony is over: nothing pending");
         assert!(finder::begin_recovery_phrase(&drive, &vault, &owner).unwrap_err().message.contains("already"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_recovery_phrase_recovers_the_account_and_retires_the_old_key() {
+        let (base, drive) = scratch();
+        let created = drive.register_account("phrase-owner", "Vx12#Harbor-Quill-12").unwrap();
+        let owner = drive.login("phrase-owner", "Vx12#Harbor-Quill-12").unwrap().session_id;
+        let vault = LocalStorageBackend::with_root(base.join("vault"));
+        let words = finder::begin_recovery_phrase(&drive, &vault, &owner).unwrap();
+        let quiz = finder::recovery_quiz(&vault).unwrap();
+        let answers: Vec<String> = quiz.iter().map(|n| words[n - 1].clone()).collect();
+        finder::confirm_recovery_phrase(&drive, &vault, &owner, &answers, "").unwrap();
+        let phrase = words.join(" ");
+
+        // The random recovery key shown at creation no longer works.
+        assert!(drive.recover_with_key("phrase-owner", &created.recovery_key, "Nw34#Lantern-Ridge-34").is_err());
+        // A wrong phrase gets the same generic refusal.
+        let other = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
+        assert!(drive.recover_with_phrase("phrase-owner", other, "", "Nw34#Lantern-Ridge-34").is_err());
+
+        let rescued = drive.recover_with_phrase("phrase-owner", &phrase, "", "Nw34#Lantern-Ridge-34").unwrap();
+        assert!(rescued.phrase && rescued.recovery_key.is_empty(), "no new key to show: the phrase still recovers");
+        assert!(drive.login("phrase-owner", "Nw34#Lantern-Ridge-34").is_ok());
+        // And again: the phrase was not used up.
+        assert!(drive.recover_with_phrase("phrase-owner", &format!("  {}  ", phrase.to_uppercase()), "", "Ab56#Meadow-Signal-56").is_ok());
+        assert!(drive.login("phrase-owner", "Ab56#Meadow-Signal-56").is_ok());
+        let audit = fs::read_to_string(base.join("vault/metadata/identity/audit.log")).unwrap();
+        assert!(audit.contains("recovery_key_from_phrase"), "{audit}");
+        assert!(!audit.contains(&words[3..6].join(" ")));
         let _ = fs::remove_dir_all(&base);
     }
 
