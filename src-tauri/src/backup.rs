@@ -196,6 +196,50 @@ impl<'a> Progress<'a> {
     }
 }
 
+/// How a backup is encrypted, or opened (L1-4). Age gives every backup its
+/// own random file key; this is what that key is wrapped to.
+pub enum BackupKey {
+    /// A password (scrypt), as before the recovery phrase.
+    Password(zeroize::Zeroizing<String>),
+    /// A new backup to the recovery phrase: the public recipient from the
+    /// keyring (nothing secret is needed to make a backup).
+    Recipient(age::x25519::Recipient),
+    /// Opening a phrase backup: the identity from the typed phrase.
+    Identity(age::x25519::Identity),
+}
+
+impl std::fmt::Debug for BackupKey {
+    /// The kind only: never a password or a key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BackupKey::Password(_) => "BackupKey::Password",
+            BackupKey::Recipient(_) => "BackupKey::Recipient",
+            BackupKey::Identity(_) => "BackupKey::Identity",
+        })
+    }
+}
+
+impl BackupKey {
+    /// This vault's recovery phrase recipient.
+    pub fn phrase(vault: &LocalStorageBackend) -> Result<Self, StorageError> {
+        let keyring = vault
+            .keyring()?
+            .ok_or_else(|| StorageError::invalid_name("Create a recovery phrase first (Settings → Recovery Phrase), or use a password."))?;
+        keyring
+            .backup_recipient
+            .parse::<age::x25519::Recipient>()
+            .map(BackupKey::Recipient)
+            .map_err(|_| StorageError::io("The recovery keyring is damaged"))
+    }
+
+    /// The identity of a typed phrase (+ passphrase).
+    pub fn typed_phrase(words: &str, passphrase: &str) -> Result<Self, StorageError> {
+        let phrase = crate::seed::Phrase::parse(words).map_err(|error| StorageError::invalid_name(&error.0))?;
+        let root = crate::seed::Root::derive(&phrase, passphrase).map_err(|error| StorageError::io(&error.0))?;
+        root.backup_identity().map(BackupKey::Identity).map_err(|error| StorageError::io(&error.0))
+    }
+}
+
 /// The backup password: the account password policy, and never a recovery key.
 pub fn check_backup_password(password: &str) -> Result<(), StorageError> {
     crate::password_policy::check(password, "")?;
@@ -227,7 +271,20 @@ impl LocalStorageBackend {
     }
 
     pub fn create_backup_with(&self, destination: &Path, password: &str, progress: &Progress) -> Result<BackupSummary, StorageError> {
-        check_backup_password(password)?;
+        self.create_backup_key_with(destination, &BackupKey::Password(zeroize::Zeroizing::new(password.to_string())), progress)
+    }
+
+    pub fn create_backup_to(&self, destination: &Path, key: &BackupKey) -> Result<BackupSummary, StorageError> {
+        let cancel = AtomicBool::new(false);
+        self.create_backup_key_with(destination, key, &Progress::new(&|_| {}, &cancel))
+    }
+
+    pub fn create_backup_key_with(&self, destination: &Path, key: &BackupKey, progress: &Progress) -> Result<BackupSummary, StorageError> {
+        match key {
+            BackupKey::Password(password) => check_backup_password(password)?,
+            BackupKey::Recipient(_) => {}
+            BackupKey::Identity(_) => return Err(StorageError::invalid_name("A backup is made to a recipient, not an identity")),
+        }
         let vault = self.vault_root()?;
         let destination = new_destination(destination, &vault)?;
         let place = Place::of(&vault)?;
@@ -256,13 +313,53 @@ impl LocalStorageBackend {
             entries,
         };
         let (files, bytes) = totals(&manifest.entries);
-        if let Err(err) = write_archive_with(&destination, password, &snapshot_root, &manifest, progress) {
+        if let Err(err) = write_archive_with(&destination, key, &snapshot_root, &manifest, progress) {
             let _ = fs::remove_file(&destination);
             return Err(err);
         }
         let file_name = destination.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_string();
         write_backup_state(&vault, &BackupState { last_backup_utc: manifest.created_utc.clone(), file_name });
         Ok(BackupSummary { files, bytes, lock_wait_us, lock_held_us, snapshot, skipped_outside_links })
+    }
+
+    /// "Export age identity…": the phrase's backup identity as an age key
+    /// file, so a phrase backup opens with the age CLI alone
+    /// (`age -d -i <file> backup.arxbackup | tar x`). Only for this vault's
+    /// phrase (checked against the keyring's verifier), never into the
+    /// vault, never over an existing file, readable by its owner only.
+    pub fn export_backup_identity(&self, destination: &Path, words: &str, passphrase: &str) -> Result<PathBuf, StorageError> {
+        use age::secrecy::ExposeSecret;
+        let keyring = self.keyring()?.ok_or_else(|| StorageError::invalid_name("This vault has no recovery phrase yet."))?;
+        let phrase = crate::seed::Phrase::parse(words).map_err(|error| StorageError::invalid_name(&error.0))?;
+        let root = crate::seed::Root::derive(&phrase, passphrase).map_err(|error| StorageError::io(&error.0))?;
+        if root.verifier() != keyring.verifier {
+            return Err(StorageError::invalid_name("That is not the recovery phrase of this vault."));
+        }
+        let destination = destination.canonicalize().map_err(|_| StorageError::invalid_path("Choose an existing folder"))?;
+        let vault = self.vault_root()?.canonicalize().map_err(|_| StorageError::io("The vault cannot be read"))?;
+        if destination.starts_with(&vault) {
+            return Err(StorageError::invalid_path("Save the identity outside the vault"));
+        }
+        let identity = root.backup_identity().map_err(|error| StorageError::io(&error.0))?;
+        let path = destination.join("arxship-backup-identity.txt");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path).map_err(|err| match err.kind() {
+            io::ErrorKind::AlreadyExists => StorageError::already_exists("An identity file is already there"),
+            _ => StorageError::io("The identity could not be saved"),
+        })?;
+        let secret = identity.to_string();
+        let text = zeroize::Zeroizing::new(format!(
+            "# ARXSHIP backup identity (age X25519). It opens this vault's recovery-phrase backups:\n\
+             #   age -d -i arxship-backup-identity.txt backup.arxbackup | tar x\n\
+             # Keep it like the phrase itself. Public key: {}\n{}\n",
+            identity.to_public(),
+            secret.expose_secret()
+        ));
+        file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|_| StorageError::io("The identity could not be saved"))?;
+        Ok(path)
     }
 
     /// Hold every vault lock only for the clone (or, off macOS, the copy).
@@ -297,8 +394,17 @@ impl LocalStorageBackend {
     }
 
     pub fn restore_backup_with(&self, archive: &Path, password: &str, progress: &Progress) -> Result<RestoreSummary, StorageError> {
+        self.restore_backup_key_with(archive, &BackupKey::Password(zeroize::Zeroizing::new(password.to_string())), progress)
+    }
+
+    pub fn restore_backup_to(&self, archive: &Path, key: &BackupKey) -> Result<RestoreSummary, StorageError> {
+        let cancel = AtomicBool::new(false);
+        self.restore_backup_key_with(archive, key, &Progress::new(&|_| {}, &cancel))
+    }
+
+    pub fn restore_backup_key_with(&self, archive: &Path, key: &BackupKey, progress: &Progress) -> Result<RestoreSummary, StorageError> {
         progress.stage("restore", "verifying", 0, 0);
-        let verified = read_archive_with(archive, password, None, progress, "verifying")?;
+        let verified = read_archive_with(archive, key, None, progress, "verifying")?;
         let place = Place::of(&self.vault_root)?;
         let vault = place.vault();
         if fs::symlink_metadata(&vault).is_ok() {
@@ -314,7 +420,7 @@ impl LocalStorageBackend {
         progress.check()?;
 
         let mut staging = Staging::create(&place, "restore")?;
-        read_archive_with(archive, password, Some(&staging.path), progress, "extracting")?;
+        read_archive_with(archive, key, Some(&staging.path), progress, "extracting")?;
         // Every file was handed to the disk; one full sync makes them durable
         // before the swap can make them the vault.
         File::open(&staging.path)
@@ -488,7 +594,11 @@ impl LocalStorageBackend {
 /// and every entry's kind, size, and hash. Nothing is written. Settings →
 /// Verify backup… (commands/backup.rs) uses it as is.
 pub fn verify_backup(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
-    read_archive(path, password, None)
+    verify_backup_with_key(path, &BackupKey::Password(zeroize::Zeroizing::new(password.to_string())))
+}
+
+pub fn verify_backup_with_key(path: &Path, key: &BackupKey) -> Result<VerifiedBackup, StorageError> {
+    read_archive(path, key, None)
 }
 
 fn corrupt() -> StorageError {
@@ -947,12 +1057,13 @@ fn recipient(password: &str) -> age::scrypt::Recipient {
 #[cfg(test)]
 fn write_archive(destination: &Path, password: &str, snapshot: &Path, manifest: &BackupManifest) -> Result<(), StorageError> {
     let cancel = AtomicBool::new(false);
-    write_archive_with(destination, password, snapshot, manifest, &Progress::new(&|_| {}, &cancel))
+    let key = BackupKey::Password(zeroize::Zeroizing::new(password.to_string()));
+    write_archive_with(destination, &key, snapshot, manifest, &Progress::new(&|_| {}, &cancel))
 }
 
 fn write_archive_with(
     destination: &Path,
-    password: &str,
+    key: &BackupKey,
     snapshot: &Path,
     manifest: &BackupManifest,
     progress: &Progress,
@@ -969,8 +1080,16 @@ fn write_archive_with(
         _ => StorageError::io("Failed to write the backup"),
     })?;
 
-    let recipient = recipient(password);
-    let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+    let scrypt;
+    let recipient: &dyn age::Recipient = match key {
+        BackupKey::Password(password) => {
+            scrypt = recipient(password);
+            &scrypt
+        }
+        BackupKey::Recipient(recipient) => recipient,
+        BackupKey::Identity(_) => return Err(StorageError::invalid_name("A backup is made to a recipient, not an identity")),
+    };
+    let encryptor = age::Encryptor::with_recipients(std::iter::once(recipient))
         .map_err(|_| StorageError::io("Failed to encrypt the backup"))?;
     let encrypted = encryptor.wrap_output(BufWriter::new(file)).map_err(failed)?;
     let mut tar = tar::Builder::new(encrypted);
@@ -1045,19 +1164,19 @@ fn checked_manifest(manifest: &BackupManifest) -> Result<BTreeMap<&str, &Manifes
 /// Decrypt and check an archive. With `unpack_to` (an empty private folder),
 /// the vault entries are also written there, never through a link, and the
 /// result is compared with the manifest once more.
-fn read_archive(path: &Path, password: &str, unpack_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
+fn read_archive(path: &Path, key: &BackupKey, unpack_to: Option<&Path>) -> Result<VerifiedBackup, StorageError> {
     let cancel = AtomicBool::new(false);
-    read_archive_with(path, password, unpack_to, &Progress::new(&|_| {}, &cancel), "verifying")
+    read_archive_with(path, key, unpack_to, &Progress::new(&|_| {}, &cancel), "verifying")
 }
 
 fn read_archive_with(
     path: &Path,
-    password: &str,
+    key: &BackupKey,
     unpack_to: Option<&Path>,
     progress: &Progress,
     stage: &'static str,
 ) -> Result<VerifiedBackup, StorageError> {
-    let mut archive = tar::Archive::new(decrypt(path, password)?);
+    let mut archive = tar::Archive::new(decrypt(path, key)?);
     let mut entries = archive.entries().map_err(|_| corrupt())?;
     let manifest = parse_manifest(entries.next())?;
 
@@ -1144,7 +1263,7 @@ fn read_archive_with(
 }
 
 /// The decrypted stream of an archive, or why it does not open.
-fn decrypt(path: &Path, password: &str) -> Result<age::stream::StreamReader<BufReader<File>>, StorageError> {
+fn decrypt(path: &Path, key: &BackupKey) -> Result<age::stream::StreamReader<BufReader<File>>, StorageError> {
     let file = File::open(path).map_err(|_| StorageError::not_found("The backup file does not exist"))?;
     let decryptor = age::Decryptor::new(BufReader::new(file)).map_err(|err| match err {
         age::DecryptError::Io(_) | age::DecryptError::InvalidHeader | age::DecryptError::UnknownFormat => {
@@ -1152,16 +1271,28 @@ fn decrypt(path: &Path, password: &str) -> Result<age::stream::StreamReader<BufR
         }
         _ => corrupt(),
     })?;
-    if !decryptor.is_scrypt() {
-        return Err(StorageError::new("backup_corrupt", "This is not an ARXSHIP backup."));
-    }
-    let identity = age::scrypt::Identity::new(SecretString::from(password.to_string()));
+    let scrypt;
+    let (identity, wrong): (&dyn age::Identity, StorageError) = match (decryptor.is_scrypt(), key) {
+        (true, BackupKey::Password(password)) => {
+            scrypt = age::scrypt::Identity::new(SecretString::from(password.to_string()));
+            (&scrypt, StorageError::new("wrong_password", "The password does not open this backup."))
+        }
+        (false, BackupKey::Identity(identity)) => {
+            (identity, StorageError::new("wrong_phrase", "This recovery phrase does not open this backup."))
+        }
+        (true, _) => {
+            return Err(StorageError::new("wrong_kind", "This backup was made with a password. Open it with that password."));
+        }
+        (false, _) => {
+            return Err(StorageError::new("wrong_kind", "This backup was made with the recovery phrase. Open it with the phrase."));
+        }
+    };
     decryptor
-        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .decrypt(std::iter::once(identity))
         .map_err(|err| match err {
             age::DecryptError::DecryptionFailed
             | age::DecryptError::KeyDecryptionFailed
-            | age::DecryptError::NoMatchingKeys => StorageError::new("wrong_password", "The password does not open this backup."),
+            | age::DecryptError::NoMatchingKeys => wrong,
             age::DecryptError::ExcessiveWork { .. } => StorageError::new("backup_corrupt", "The backup asks for too much work to open."),
             _ => corrupt(),
         })
@@ -1210,7 +1341,11 @@ fn summary_of(manifest: BackupManifest) -> VerifiedBackup {
 /// For the Restore preview: the password opens the archive and its manifest
 /// reads. Restore still verifies every entry before it changes anything.
 pub fn read_backup_summary(path: &Path, password: &str) -> Result<VerifiedBackup, StorageError> {
-    let mut archive = tar::Archive::new(decrypt(path, password)?);
+    read_backup_summary_with_key(path, &BackupKey::Password(zeroize::Zeroizing::new(password.to_string())))
+}
+
+pub fn read_backup_summary_with_key(path: &Path, key: &BackupKey) -> Result<VerifiedBackup, StorageError> {
+    let mut archive = tar::Archive::new(decrypt(path, key)?);
     let mut entries = archive.entries().map_err(|_| corrupt())?;
     Ok(summary_of(parse_manifest(entries.next())?))
 }

@@ -40,6 +40,8 @@ export function installTauriMock(): void {
   const progress = (operation: string, stage: string, done: number, total: number) =>
     emit("vault-backup-progress", { operation, stage, done, total, can_cancel: stage !== "replacing" });
 
+  /** L1: the only phrase the mock accepts (a public BIP39 test vector). */
+  const TEST_PHRASE = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
   const state = {
     status: {
       last_backup_utc: new Date(now - 10 * day).toISOString(),
@@ -200,17 +202,17 @@ export function installTauriMock(): void {
     verify_backup_file: async (args) => {
       await sleep(60);
       if (state.verifyCorrupt) throw { code: "backup_corrupt", message: "The backup is damaged, incomplete, or not safe to open." };
-      if (args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
+      if (args.phrase ? args.phrase !== TEST_PHRASE : args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
       return { format_version: 1, app_version: "0.1.0", created_utc: "2026-10-23T00:30:00Z", embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000, skipped_outside_links: state.skippedLinks };
     },
     inspect_backup: (args) => {
-      if (args.password !== state.restorePassword) {
+      if (args.phrase ? args.phrase !== TEST_PHRASE : args.password !== state.restorePassword) {
         throw { code: "wrong_password", message: "The password does not open this backup." };
       }
       return { format_version: 1, app_version: "0.1.0", created_utc: "2026-10-20T09:30:00Z", embedding_model: "nomic-embed-text", files: 3000, bytes: 300_000_000 };
     },
     start_vault_restore: async (args) => {
-      if (args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
+      if (args.phrase ? args.phrase !== TEST_PHRASE : args.password !== state.restorePassword) throw { code: "wrong_password", message: "The password does not open this backup." };
       for (const stage of ["verifying", "extracting", "checking"]) {
         progress("restore", stage, stage === "checking" ? 0 : 150_000_000, stage === "checking" ? 0 : 300_000_000);
         await sleep(60);
@@ -310,6 +312,10 @@ export function installTauriMock(): void {
     export_chain_proof: () => "ARXSHIP-chain-proof-20261027-120000",
     start_drag_out: (args) => (args.versionId ? "version" : "file"),
     recovery_phrase_status: () => ({ ...state.recovery }),
+    export_backup_identity: (args) => {
+      if (args.phrase !== TEST_PHRASE) throw { code: "invalid_name", message: "That is not the recovery phrase of this vault." };
+      return "arxship-backup-identity.txt";
+    },
     begin_recovery_phrase: () => ["abandon", ...Array.from({ length: 22 }, (_, index) => `word${index + 2}`), "art"],
     recovery_phrase_quiz: () => [2, 9, 15, 23],
     cancel_recovery_phrase: () => null,

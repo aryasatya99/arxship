@@ -34,8 +34,8 @@ pub use launch_sets::{LaunchItem, LaunchSet};
 #[path = "backup.rs"]
 mod backup;
 pub use backup::{
-    read_backup_summary, verify_backup, BackupSummary, PreviousVault, Progress, ProgressEvent, RestoreSummary,
-    VerifiedBackup,
+    read_backup_summary, read_backup_summary_with_key, verify_backup, verify_backup_with_key, BackupKey, BackupSummary,
+    PreviousVault, Progress, ProgressEvent, RestoreSummary, VerifiedBackup,
 };
 pub use tags::TAGS_ONLY_DRIVE;
 pub use identity::{AccountCreated, AccountRescued, AuthSession};

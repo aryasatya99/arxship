@@ -546,6 +546,14 @@
               <p class="version-empty">24 words that recover this vault's keys on another Mac: its backups, and later the Private Vault. ARXSHIP never stores the words.</p>
               <p id="recovery-status" class="version-empty" role="status"></p>
               <button id="recovery-create" class="secondary-button" type="button">Create Recovery Phrase…</button>
+              <button id="identity-export-open" class="secondary-button" type="button">Export Backup Identity…</button>
+              <div id="identity-export-form" hidden>
+                <p class="version-empty">Saves an age key file that opens your recovery-phrase backups with the age command alone. Type the phrase to prove it is yours; the file is as secret as the phrase.</p>
+                <textarea id="identity-phrase" class="settings-input" rows="3" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Recovery phrase, 24 words"></textarea>
+                <input id="identity-passphrase" class="settings-input" type="password" autocomplete="off" placeholder="Passphrase (only if you set one)" aria-label="Passphrase" />
+                <button id="identity-export" class="secondary-button" type="button">Export…</button>
+              </div>
+              <p id="identity-message" class="version-empty" role="status"></p>
               <h3 class="settings-heading">Audit Chain</h3>
               <label class="settings-check"><input id="anchor-enabled" type="checkbox" /> Anchor to Bitcoin (OpenTimestamps)</label>
               <p id="anchor-explainer" class="version-empty">Off unless you turn it on. Then ARXSHIP sends only a 32-byte hash of the audit chain's newest block (never file contents, file names, or who you are) to the OpenTimestamps calendars below: once a day while ARXSHIP runs, after each backup, and when you choose Anchor Now. The calendars can see this Mac's IP address. Bitcoin confirms an anchor within hours; ARXSHIP then checks the block with two explorers, so without your own Bitcoin node that check relies on them.</p>
@@ -572,6 +580,12 @@
             <form id="backup-form" data-settings-view="backup" hidden>
               <p class="version-empty">Save to <strong id="backup-file-name"></strong></p>
               <p id="backup-same-volume" class="backup-warning" role="alert" hidden></p>
+              <fieldset id="backup-key-choice" class="backup-key-choice" hidden>
+                <legend>Encrypt with</legend>
+                <label class="settings-check"><input id="backup-key-phrase" type="radio" name="backup-key" value="phrase" checked /> Recovery phrase (no password to remember; the 24 words open it)</label>
+                <label class="settings-check"><input id="backup-key-password" type="radio" name="backup-key" value="password" /> A password</label>
+              </fieldset>
+              <div id="backup-password-fields">
               <label>
                 Backup password
                 <input id="backup-password" type="password" autocomplete="new-password" maxlength="1024" aria-describedby="backup-checklist backup-strength" />
@@ -591,6 +605,7 @@
                 <input id="backup-acknowledge" type="checkbox" />
                 I understand this password cannot be recovered.
               </label>
+              </div>
               <p id="backup-form-message" class="version-empty" role="status"></p>
               <button id="backup-submit" class="secondary-button" type="submit" disabled>Back Up</button>
               <button id="backup-cancel-form" class="secondary-button" type="button">Cancel</button>
@@ -602,6 +617,11 @@
                 Backup password
                 <input id="restore-password" type="password" autocomplete="off" maxlength="1024" />
               </label>
+              <details class="phrase-open">
+                <summary>Open with the recovery phrase instead</summary>
+                <textarea id="restore-phrase" class="settings-input" rows="3" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Recovery phrase, 24 words"></textarea>
+                <input id="restore-passphrase" class="settings-input" type="password" autocomplete="off" placeholder="Passphrase (only if you set one)" aria-label="Passphrase" />
+              </details>
               <p id="restore-form-message" class="version-empty" role="status"></p>
               <button id="restore-open" class="secondary-button" type="submit">Open Backup</button>
               <button id="restore-cancel-form" class="secondary-button" type="button">Cancel</button>
@@ -613,6 +633,11 @@
                 Backup password
                 <input id="verify-password" type="password" autocomplete="off" maxlength="1024" />
               </label>
+              <details class="phrase-open">
+                <summary>Open with the recovery phrase instead</summary>
+                <textarea id="verify-phrase" class="settings-input" rows="3" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Recovery phrase, 24 words"></textarea>
+                <input id="verify-passphrase" class="settings-input" type="password" autocomplete="off" placeholder="Passphrase (only if you set one)" aria-label="Passphrase" />
+              </details>
               <p id="verify-message" class="version-empty" role="status"></p>
               <div id="verify-result" class="backup-preview" hidden></div>
               <button id="verify-submit" class="secondary-button" type="submit">Verify</button>

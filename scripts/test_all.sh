@@ -131,8 +131,9 @@ for suite in $SUITES; do
             grep -E '^test .* \.\.\. ignored' "$LOGS/cargo.log" 2>/dev/null | sed -E 's/^test (.*) \.\.\. ignored,? ?(.*)$/  SKIPPED \1: \2/'
             # The backup opens with the age CLI: run that check when it is installed.
             if command -v age >/dev/null && command -v age-plugin-batchpass >/dev/null; then
-                AGE_TEST=storage::backup::tests::the_age_cli_opens_a_backup
-                DETAIL="age CLI membuka .arxbackup" run_simple age-cli "$ROOT/src-tauri" cargo test --lib "$AGE_TEST" -- --ignored --exact
+                # Both: a password backup (batchpass) and a recovery phrase backup (-i).
+                AGE_TEST=storage::backup::tests::the_age_cli_opens_a
+                DETAIL="age CLI membuka .arxbackup (password dan recovery phrase)" run_simple age-cli "$ROOT/src-tauri" cargo test --lib "$AGE_TEST" -- --ignored
             else
                 echo "  SKIPPED age-cli: butuh CLI age dengan age-plugin-batchpass (brew install age)"
             fi ;;

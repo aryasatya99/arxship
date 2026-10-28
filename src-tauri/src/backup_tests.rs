@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 const PASSWORD: &str = "violet-Anchor-7391-drift";
+
+fn pw(password: &str) -> BackupKey {
+    BackupKey::Password(zeroize::Zeroizing::new(password.to_string()))
+}
 const ACCOUNT_PASSWORD: &str = "quiet-Harbor-5826-lamp";
 
 fn scratch(tag: &str) -> PathBuf {
@@ -110,7 +114,7 @@ fn tree(root: &Path) -> BTreeMap<String, Node> {
 
 fn unpack(archive: &Path, password: &str) -> (PathBuf, VerifiedBackup) {
     let staging = scratch("staging");
-    let verified = read_archive(archive, password, Some(&staging)).unwrap();
+    let verified = read_archive(archive, &pw(password), Some(&staging)).unwrap();
     (staging, verified)
 }
 
@@ -275,7 +279,7 @@ fn a_wrong_password_and_damaged_archives_fail_closed() {
         let path = damaged(&format!("cut-{keep}"), &bytes[..keep]);
         assert_eq!(code(verify_backup(&path, PASSWORD)), "backup_corrupt", "cut to {keep}");
         let staging = scratch("cut");
-        assert!(read_archive(&path, PASSWORD, Some(&staging)).is_err());
+        assert!(read_archive(&path, &pw(PASSWORD), Some(&staging)).is_err());
         let _ = fs::remove_dir_all(&staging);
     }
     assert_eq!(code(verify_backup(&damaged("not-age", b"plain text, not a backup"), PASSWORD)), "backup_corrupt");
@@ -664,7 +668,7 @@ fn hostile_archives_fail_closed_and_write_nothing_outside() {
 
         // The unpack step alone, as a second line of defence.
         let staging = scratch("hostile");
-        assert!(read_archive(&archive, PASSWORD, Some(&staging)).is_err(), "{name}: unpack");
+        assert!(read_archive(&archive, &pw(PASSWORD), Some(&staging)).is_err(), "{name}: unpack");
         for place in [&parent, staging.parent().unwrap(), Path::new("/tmp")] {
             assert!(fs::symlink_metadata(place.join(&evil)).is_err(), "{name}: wrote outside into {place:?}");
         }
@@ -997,4 +1001,98 @@ fn the_restore_preview_reads_the_manifest_and_checks_the_password() {
     let not_a_backup = fx.out.join("x.arxbackup");
     fs::write(&not_a_backup, b"nope").unwrap();
     assert_eq!(code(read_backup_summary(&not_a_backup, PASSWORD)), "backup_corrupt");
+}
+
+// ---- L1-4: backups to the recovery phrase ----
+
+const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+const OTHER_PHRASE: &str = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
+
+fn phrase_root(text: &str) -> crate::seed::Root {
+    crate::seed::Root::derive(&crate::seed::Phrase::parse(text).unwrap(), "").unwrap()
+}
+
+fn with_keyring(fx: &Fixture) -> crate::seed::Root {
+    let root = phrase_root(PHRASE);
+    let (keyring, _) = crate::storage::Keyring::create(&root, false, 1_800_000_000).unwrap();
+    fx.backend.save_keyring(&keyring).unwrap();
+    root
+}
+
+#[test]
+fn a_backup_to_the_recovery_phrase_opens_with_that_phrase_only() {
+    let fx = Fixture::new();
+    let root = with_keyring(&fx);
+    let archive = fx.archive("phrase");
+    let summary = fx.backend.create_backup_to(&archive, &BackupKey::phrase(&fx.backend).unwrap()).unwrap();
+    assert!(summary.files > 0);
+    let identity = BackupKey::Identity(root.backup_identity().unwrap());
+    assert_eq!(verify_backup_with_key(&archive, &identity).unwrap().files, summary.files);
+    assert!(read_backup_summary_with_key(&archive, &identity).is_ok());
+
+    let wrong = verify_backup_with_key(&archive, &BackupKey::Identity(phrase_root(OTHER_PHRASE).backup_identity().unwrap())).unwrap_err();
+    assert_eq!((wrong.code, wrong.message.as_str()), ("wrong_phrase", "This recovery phrase does not open this backup."));
+    let password = verify_backup_with_key(&archive, &BackupKey::Password(zeroize::Zeroizing::new(PASSWORD.to_string()))).unwrap_err();
+    assert_eq!(password.message, "This backup was made with the recovery phrase. Open it with the phrase.");
+
+    // Restore with the phrase brings the vault back.
+    fs::write(fx.root.join("documents/Projects/a.txt"), b"changed after the backup").unwrap();
+    fx.backend.restore_backup_to(&archive, &identity).unwrap();
+    assert_eq!(fs::read(fx.root.join("documents/Projects/a.txt")).unwrap(), b"Alpha notes, edited\n");
+}
+
+#[test]
+fn a_password_backup_still_opens_with_its_password_and_says_so_to_a_phrase() {
+    let fx = Fixture::new();
+    let root = with_keyring(&fx);
+    let archive = fx.archive("password");
+    fx.backend.create_backup(&archive, PASSWORD).unwrap();
+    assert!(verify_backup(&archive, PASSWORD).is_ok());
+    let refused = verify_backup_with_key(&archive, &BackupKey::Identity(root.backup_identity().unwrap())).unwrap_err();
+    assert_eq!(refused.message, "This backup was made with a password. Open it with that password.");
+    // Without a recovery phrase there is no phrase backup to make.
+    let bare = Fixture::new();
+    assert!(BackupKey::phrase(&bare.backend).unwrap_err().message.contains("Create a recovery phrase first"));
+}
+
+#[test]
+fn the_age_identity_is_exported_only_for_this_vaults_phrase() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let root = with_keyring(&fx);
+    let file = fx.backend.export_backup_identity(&fx.out, PHRASE, "").unwrap();
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(&root.backup_identity().unwrap().to_public().to_string()), "names its recipient");
+    assert!(text.lines().any(|line| line.starts_with("AGE-SECRET-KEY-1")));
+    let refused = fx.backend.export_backup_identity(&fx.out, OTHER_PHRASE, "").unwrap_err();
+    assert_eq!(refused.message, "That is not the recovery phrase of this vault.");
+    assert!(fx.backend.export_backup_identity(&fx.root.join("documents"), PHRASE, "").is_err(), "never into the vault");
+    assert!(fx.backend.export_backup_identity(&fx.out, PHRASE, "").unwrap_err().message.contains("already"), "never overwritten");
+}
+
+/// The age CLI opens a phrase backup with the exported identity (plain age,
+/// no plugin). Run by scripts/test_all.sh with the other age CLI test.
+#[test]
+#[ignore = "SKIPPED: butuh CLI age dengan age-plugin-batchpass (brew install age)"]
+fn the_age_cli_opens_a_phrase_backup() {
+    let fx = Fixture::new();
+    with_keyring(&fx);
+    let archive = fx.archive("cli-phrase");
+    fx.backend.create_backup_to(&archive, &BackupKey::phrase(&fx.backend).unwrap()).unwrap();
+    let identity = fx.backend.export_backup_identity(&fx.out, PHRASE, "").unwrap();
+    let tar_path = fx.out.join("cli-phrase.tar");
+    let status = std::process::Command::new("age")
+        .args(["-d", "-i"])
+        .arg(&identity)
+        .arg("-o")
+        .arg(&tar_path)
+        .arg(&archive)
+        .status()
+        .expect("the age CLI is not installed");
+    assert!(status.success(), "age -d -i failed");
+    let unpacked = scratch("cli-phrase-unpacked");
+    assert!(std::process::Command::new("tar").arg("-xf").arg(&tar_path).arg("-C").arg(&unpacked).status().unwrap().success());
+    assert!(unpacked.join(MANIFEST_NAME).is_file());
+    let _ = fs::remove_dir_all(&unpacked);
 }

@@ -64,7 +64,7 @@ test("Back Up: status, password rules, same-disk warning, progress, and Cancel",
   await expect(page.locator("#backup-result-message")).toContainText("Backup saved as ARXSHIP-2026-10-22.arxbackup: 3000 files, 300 MB.");
   await expect(page.locator("#backup-result-message")).toContainText("also keep a copy elsewhere");
   await expect(page.locator("#backup-result-warning")).toBeHidden();
-  expect((await calls(page, "start_vault_backup"))[0]).toEqual({ password: STRONG });
+  expect((await calls(page, "start_vault_backup"))[0]).toEqual({ password: STRONG, usePhrase: false });
   // The typed password is gone from the form.
   await expect(page.locator("#backup-password")).toHaveValue("");
 

@@ -4871,6 +4871,27 @@ async function confirmRecoveryPhrase() {
   }
 }
 
+async function exportBackupIdentity() {
+  const phrase = document.querySelector<HTMLTextAreaElement>("#identity-phrase");
+  const passphrase = document.querySelector<HTMLInputElement>("#identity-passphrase");
+  const args = { phrase: phrase?.value.trim() ?? "", passphrase: passphrase?.value ?? "" };
+  if (phrase) phrase.value = "";
+  if (passphrase) passphrase.value = "";
+  if (!args.phrase) return;
+  settingsText("#identity-message", "Checking the phrase…");
+  try {
+    const name = await invoke<string | null>("export_backup_identity", args);
+    settingsText(
+      "#identity-message",
+      name ? `Saved ${name}. It opens your recovery-phrase backups with age; keep it as safe as the phrase.` : "",
+    );
+    const form = document.querySelector<HTMLElement>("#identity-export-form");
+    if (form && name) form.hidden = true;
+  } catch (error) {
+    settingsText("#identity-message", errorText(error));
+  }
+}
+
 async function cancelRecoveryPhrase() {
   forgetRecoveryWords();
   document.querySelector("#recovery-panel")?.classList.remove("visible");
@@ -6235,6 +6256,14 @@ function setupShell() {
   document.querySelector("#recovery-written")?.addEventListener("click", () => void startRecoveryQuiz());
   document.querySelector("#recovery-confirm")?.addEventListener("click", () => void confirmRecoveryPhrase());
   document.querySelector("#recovery-cancel")?.addEventListener("click", () => void cancelRecoveryPhrase());
+  document.querySelector("#identity-export-open")?.addEventListener("click", () => {
+    const form = document.querySelector<HTMLElement>("#identity-export-form");
+    if (form) form.hidden = !form.hidden;
+  });
+  document.querySelector("#identity-export")?.addEventListener("click", () => void exportBackupIdentity());
+  for (const id of ["#backup-key-phrase", "#backup-key-password"]) {
+    document.querySelector(id)?.addEventListener("change", () => renderBackupForm());
+  }
   document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 
@@ -7221,6 +7250,8 @@ let backupStatus: BackupStatus | null = null;
 let backupTarget: BackupTarget | null = null;
 /** Held only between Open Backup and Replace Vault, then cleared. */
 let restorePassword = "";
+/** L1-4: the phrase a restore was opened with, until it runs. */
+let restorePhrase: { phrase: string; passphrase: string } | null = null;
 let backupOperationRunning = false;
 let offerIndexCleanupAfterSignIn = false;
 let stopBackupProgress: UnlistenFn | null = null;
@@ -7487,12 +7518,30 @@ async function beginBackup(): Promise<void> {
   clearBackupSecrets();
   settingsText("#backup-file-name", backupTarget.file_name);
   settingsText("#backup-form-message", "");
+  // L1-4: with a recovery phrase, backups go to it by default.
+  const phraseReady = await invoke<RecoveryStatus>("recovery_phrase_status")
+    .then((status) => status.configured)
+    .catch(() => false);
+  const choice = document.querySelector<HTMLElement>("#backup-key-choice");
+  if (choice) choice.hidden = !phraseReady;
+  const usePhrase = document.querySelector<HTMLInputElement>("#backup-key-phrase");
+  if (usePhrase) usePhrase.checked = phraseReady;
+  const usePassword = document.querySelector<HTMLInputElement>("#backup-key-password");
+  if (usePassword) usePassword.checked = !phraseReady;
   showSettingsView("backup");
   renderBackupForm();
   document.querySelector<HTMLInputElement>("#backup-password")?.focus();
 }
 
+/** L1-4: the backup goes to the recovery phrase (chosen and available). */
+function backupUsesPhrase(): boolean {
+  const choice = document.querySelector<HTMLElement>("#backup-key-choice");
+  return Boolean(choice && !choice.hidden && document.querySelector<HTMLInputElement>("#backup-key-phrase")?.checked);
+}
+
 function renderBackupForm(): void {
+  const fields = document.querySelector<HTMLElement>("#backup-password-fields");
+  if (fields) fields.hidden = backupUsesPhrase();
   const password = inputValue("#backup-password");
   const confirm = inputValue("#backup-confirm");
   const acknowledged = document.querySelector<HTMLInputElement>("#backup-acknowledge")?.checked ?? false;
@@ -7530,9 +7579,11 @@ function renderBackupForm(): void {
     warning.hidden = view.warning === null;
     warning.textContent = view.warning ?? "";
   }
-  settingsText("#backup-form-message", view.error ?? "");
+  const phrase = backupUsesPhrase();
+  settingsText("#backup-form-message", phrase ? "" : (view.error ?? ""));
   const submit = document.querySelector<HTMLButtonElement>("#backup-submit");
-  if (submit) submit.disabled = !view.canStart;
+  // To the recovery phrase: nothing to type.
+  if (submit) submit.disabled = phrase ? false : !view.canStart;
 }
 
 function setSettingsClosable(closable: boolean): void {
@@ -7588,14 +7639,15 @@ function showBackupWarning(text: string | null): void {
 }
 
 async function runBackup(): Promise<void> {
-  const password = inputValue("#backup-password");
+  const usePhrase = backupUsesPhrase();
+  const password = usePhrase ? "" : inputValue("#backup-password");
   const target = backupTarget;
   clearBackupSecrets();
   if (!target) return;
   await watchBackupProgress("backup");
   showBackupWarning(null);
   try {
-    const summary = await invoke<{ files: number; bytes: number; skipped_outside_links?: number }>("start_vault_backup", { password });
+    const summary = await invoke<{ files: number; bytes: number; skipped_outside_links?: number }>("start_vault_backup", { password, usePhrase });
     const saved = `Backup saved as ${target.file_name}: ${summary.files} files, ${formatBackupBytes(summary.bytes)}.`;
     showBackupResult(target.same_volume ? `${saved} It is on this Mac's disk: also keep a copy elsewhere.` : saved);
     showBackupWarning(skippedLinksWarning(summary.skipped_outside_links));
@@ -7646,9 +7698,20 @@ async function beginVerify(): Promise<void> {
   document.querySelector<HTMLInputElement>("#verify-password")?.focus();
 }
 
+/** L1-4: the typed recovery phrase (and passphrase) of a form, cleared at once. */
+function takePhrase(prefix: string): { phrase: string; passphrase: string } {
+  const phraseInput = document.querySelector<HTMLTextAreaElement>(`#${prefix}-phrase`);
+  const passInput = document.querySelector<HTMLInputElement>(`#${prefix}-passphrase`);
+  const taken = { phrase: phraseInput?.value.trim() ?? "", passphrase: passInput?.value ?? "" };
+  if (phraseInput) phraseInput.value = "";
+  if (passInput) passInput.value = "";
+  return taken;
+}
+
 async function runVerify(): Promise<void> {
-  const password = inputValue("#verify-password");
-  if (password.length === 0) return;
+  const { phrase, passphrase } = takePhrase("verify");
+  const password = phrase ? "" : inputValue("#verify-password");
+  if (!phrase && password.length === 0) return;
   const input = document.querySelector<HTMLInputElement>("#verify-password");
   if (input) input.value = "";
   const submit = document.querySelector<HTMLButtonElement>("#verify-submit");
@@ -7657,7 +7720,7 @@ async function runVerify(): Promise<void> {
   if (result) result.hidden = true;
   settingsText("#verify-message", VERIFY_RUNNING);
   try {
-    const verified = await invoke<BackupPreview>("verify_backup_file", { password });
+    const verified = await invoke<BackupPreview>("verify_backup_file", phrase ? { password, phrase, passphrase } : { password });
     settingsText("#verify-message", VERIFY_OK);
     if (result) {
       result.replaceChildren(
@@ -7682,12 +7745,14 @@ async function runVerify(): Promise<void> {
 }
 
 async function openBackupForRestore(): Promise<void> {
-  const password = inputValue("#restore-password");
-  if (password.length === 0) return;
+  const { phrase, passphrase } = takePhrase("restore");
+  const password = phrase ? "" : inputValue("#restore-password");
+  if (!phrase && password.length === 0) return;
   settingsText("#restore-form-message", "Opening the backup…");
   try {
-    const preview = await invoke<BackupPreview>("inspect_backup", { password });
+    const preview = await invoke<BackupPreview>("inspect_backup", phrase ? { password, phrase, passphrase } : { password });
     restorePassword = password;
+    restorePhrase = phrase ? { phrase, passphrase } : null;
     const input = document.querySelector<HTMLInputElement>("#restore-password");
     if (input) input.value = "";
     const box = document.querySelector("#restore-preview");
@@ -7705,10 +7770,12 @@ async function openBackupForRestore(): Promise<void> {
 
 async function runRestore(): Promise<void> {
   const password = restorePassword;
+  const phrase = restorePhrase;
+  restorePhrase = null;
   clearBackupSecrets();
   await watchBackupProgress("restore");
   try {
-    await invoke("start_vault_restore", { password });
+    await invoke("start_vault_restore", phrase ? { password, ...phrase } : { password });
     endBackupProgress();
     closeSettingsPanel();
     // The restored vault has no sessions: back to sign-in.

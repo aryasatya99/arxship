@@ -14,8 +14,8 @@ use super::finder;
 use crate::drive::DriveService;
 use crate::native_session;
 use crate::storage::{
-    read_backup_summary, verify_backup, BackupSummary, LocalStorageBackend, PreviousVault, Progress, ProgressEvent,
-    RestoreSummary, StorageError, VerifiedBackup,
+    read_backup_summary_with_key, verify_backup_with_key, BackupKey, BackupSummary, LocalStorageBackend, PreviousVault,
+    Progress, ProgressEvent, RestoreSummary, StorageError, VerifiedBackup,
 };
 
 pub const PROGRESS_EVENT: &str = "vault-backup-progress";
@@ -95,6 +95,7 @@ pub async fn start_vault_backup(
     app: tauri::AppHandle,
     targets: tauri::State<'_, BackupTargets>,
     password: String,
+    use_phrase: Option<bool>,
 ) -> Result<BackupSummary, StorageError> {
     let token = native_session::ACTIVE.token()?;
     let destination = targets
@@ -113,8 +114,16 @@ pub async fn start_vault_backup(
         };
         let progress = Progress::new(&report, &cancel);
         let drive = DriveService::local()?;
-        finder::audited_vault(&drive, &token, "backup", vec![("file", finder::quoted(&file_label(&destination)))], || {
-            LocalStorageBackend::new()?.create_backup_with(&destination, &password, &progress)
+        // L1-4: to the recovery phrase (its public recipient), or a password.
+        let phrase = use_phrase.unwrap_or(false);
+        let fields = vec![
+            ("file", finder::quoted(&file_label(&destination))),
+            ("key", if phrase { "phrase" } else { "password" }.to_string()),
+        ];
+        finder::audited_vault(&drive, &token, "backup", fields, || {
+            let vault = LocalStorageBackend::new()?;
+            let key = if phrase { BackupKey::phrase(&vault)? } else { BackupKey::Password(zeroize::Zeroizing::new(password)) };
+            vault.create_backup_key_with(&destination, &key, &progress)
         })
     })
     .await
@@ -177,13 +186,26 @@ pub async fn choose_verify_file(
 pub async fn verify_backup_file(
     targets: tauri::State<'_, BackupTargets>,
     password: String,
+    phrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<VerifiedBackup, StorageError> {
     let token = native_session::ACTIVE.token()?;
     finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
     let source = chosen_for_verify(&targets)?;
-    tauri::async_runtime::spawn_blocking(move || verify_backup(&source, &password))
+    tauri::async_runtime::spawn_blocking(move || verify_backup_with_key(&source, &opening_key(password, phrase, passphrase)?))
         .await
         .map_err(|_| StorageError::io("The backup could not be read"))?
+}
+
+/// L1-4: the key a backup is opened with: the typed recovery phrase (and
+/// passphrase) when given, otherwise the password. Wiped after use.
+fn opening_key(password: String, phrase: Option<String>, passphrase: Option<String>) -> Result<BackupKey, StorageError> {
+    let password = zeroize::Zeroizing::new(password);
+    let passphrase = zeroize::Zeroizing::new(passphrase.unwrap_or_default());
+    match phrase.map(zeroize::Zeroizing::new) {
+        Some(words) if !words.trim().is_empty() => BackupKey::typed_phrase(&words, &passphrase),
+        _ => Ok(BackupKey::Password(password)),
+    }
 }
 
 fn chosen_for_verify(targets: &BackupTargets) -> Result<PathBuf, StorageError> {
@@ -196,13 +218,47 @@ fn chosen_for_verify(targets: &BackupTargets) -> Result<PathBuf, StorageError> {
 pub async fn inspect_backup(
     targets: tauri::State<'_, BackupTargets>,
     password: String,
+    phrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<VerifiedBackup, StorageError> {
     let token = native_session::ACTIVE.token()?;
     finder::authorize(&DriveService::local()?, &token, "restore", "drive", Vec::new())?;
     let source = targets.source.lock().unwrap().clone().ok_or_else(|| StorageError::invalid_path("Choose a backup first"))?;
-    tauri::async_runtime::spawn_blocking(move || read_backup_summary(&source, &password))
+    tauri::async_runtime::spawn_blocking(move || read_backup_summary_with_key(&source, &opening_key(password, phrase, passphrase)?))
         .await
         .map_err(|_| StorageError::io("The backup could not be read"))?
+}
+
+/// L1-4: "Export Backup Identity…": the folder is picked here (the window
+/// never sees the path); the phrase must be this vault's. Audited, without
+/// the location.
+#[tauri::command]
+pub async fn export_backup_identity(
+    app: tauri::AppHandle,
+    phrase: String,
+    passphrase: String,
+) -> Result<Option<String>, StorageError> {
+    let phrase = zeroize::Zeroizing::new(phrase);
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    let token = native_session::ACTIVE.token()?;
+    finder::authorize(&DriveService::local()?, &token, "backup_identity_export", "drive", Vec::new())?;
+    let mut dialog = app.dialog().file().set_title("Save the backup identity to…");
+    if let Some(folder) = dirs::document_dir() {
+        dialog = dialog.set_directory(folder);
+    }
+    let Some(picked) = dialog.blocking_pick_folder() else {
+        return Ok(None);
+    };
+    let destination = picked.into_path().map_err(|_| StorageError::invalid_path("Choose a folder on this Mac"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let drive = DriveService::local()?;
+        finder::audited_vault(&drive, &token, "backup_identity_export", Vec::new(), || {
+            LocalStorageBackend::new()?.export_backup_identity(&destination, &phrase, &passphrase)
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The identity could not be saved"))?
+    .map(|path| path.file_name().map(|name| name.to_string_lossy().to_string()))
 }
 
 /// Replace the vault with the chosen backup. On success this window is
@@ -212,6 +268,8 @@ pub async fn start_vault_restore(
     app: tauri::AppHandle,
     targets: tauri::State<'_, BackupTargets>,
     password: String,
+    phrase: Option<String>,
+    passphrase: Option<String>,
 ) -> Result<RestoreSummary, StorageError> {
     let token = native_session::ACTIVE.token()?;
     let source = targets.source.lock().unwrap().take().ok_or_else(|| StorageError::invalid_path("Choose a backup first"))?;
@@ -225,7 +283,7 @@ pub async fn start_vault_restore(
         let progress = Progress::new(&report, &cancel);
         let drive = DriveService::local()?;
         finder::audited_vault(&drive, &session, "restore", vec![("file", finder::quoted(&file_label(&source)))], || {
-            LocalStorageBackend::new()?.restore_backup_with(&source, &password, &progress)
+            LocalStorageBackend::new()?.restore_backup_key_with(&source, &opening_key(password, phrase, passphrase)?, &progress)
         })
     })
     .await
@@ -330,6 +388,6 @@ mod tests {
                 assert!(!code.contains(forbidden), "{name} uses {forbidden}");
             }
         }
-        assert!(body("verify_backup_file").contains("verify_backup(&source, &password)"));
+        assert!(body("verify_backup_file").contains("verify_backup_with_key(&source, &opening_key(password, phrase, passphrase)?)"));
     }
 }
