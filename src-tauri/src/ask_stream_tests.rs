@@ -68,7 +68,11 @@ fn last_chunk(stream: &mut TcpStream) {
 
 /// Waits until the client closes the connection; true if it did in time.
 fn closed_by_client(stream: &mut TcpStream, within: Duration) -> bool {
-    stream.set_read_timeout(Some(within)).unwrap();
+    // macOS refuses a timeout (EINVAL) on a socket the client already closed:
+    // that is the answer this waits for.
+    if stream.set_read_timeout(Some(within)).is_err() {
+        return true;
+    }
     let mut buf = [0u8; 64];
     loop {
         match stream.read(&mut buf) {
