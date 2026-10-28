@@ -17,6 +17,14 @@ const calls = (page: Page, cmd: string) =>
   page.evaluate((name) => (window as any).__mock.calls.filter((call: any) => call.cmd === name).map((call: any) => call.args), cmd);
 const panel = (page: Page) => page.locator("#recovery-panel");
 
+test("before the words are shown, the × closes without asking", async ({ page }) => {
+  await start(page);
+  await page.click("#recovery-create");
+  await page.click("#recovery-cancel");
+  await expect(panel(page)).not.toHaveClass(/visible/);
+  await expect(page.locator(".modal")).toHaveCount(0);
+});
+
 test("a phrase is made after the warnings, shown once, and confirmed with four words", async ({ page }) => {
   await start(page);
   await expect(page.locator("#recovery-status")).toHaveText("Not set up. Create one to recover this vault on another Mac.");
@@ -62,13 +70,23 @@ test("a phrase is made after the warnings, shown once, and confirmed with four w
   await expect(page.locator("#recovery-create")).toBeDisabled();
 });
 
-test("cancelling forgets the words", async ({ page }) => {
+test("cancelling asks first once the words are shown, then forgets them", async ({ page }) => {
   await start(page);
   await page.click("#recovery-create");
   await page.check("#recovery-understand");
   await page.click("#recovery-show");
   await expect(panel(page).locator("#recovery-words .recovery-word")).toHaveCount(24);
+  // The × is not a quiet "close": it asks, and keeping on is the default.
   await page.click("#recovery-cancel");
+  const ask = page.locator(".modal");
+  await expect(ask).toContainText("Cancel the recovery phrase? The words you wrote down will not be used");
+  await ask.getByRole("button", { name: "Keep Going" }).click();
+  await expect(panel(page)).toHaveClass(/visible/);
+  await expect(panel(page).locator("#recovery-words .recovery-word")).toHaveCount(24);
+  expect(await calls(page, "cancel_recovery_phrase")).toHaveLength(0);
+  await page.click("#recovery-written");
+  await page.click("#recovery-cancel");
+  await page.locator(".modal").getByRole("button", { name: "Cancel Phrase" }).click();
   await expect(panel(page)).not.toHaveClass(/visible/);
   expect(await calls(page, "cancel_recovery_phrase")).toHaveLength(1);
   expect(await page.content()).not.toContain("word17");

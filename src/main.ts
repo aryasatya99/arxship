@@ -4893,6 +4893,20 @@ async function exportBackupIdentity() {
 }
 
 async function cancelRecoveryPhrase() {
+  // Once the words are shown, the × asks first: they may be on paper already.
+  const shown = ["#recovery-step-words", "#recovery-step-quiz"].some(
+    (id) => document.querySelector<HTMLElement>(id)?.hidden === false,
+  );
+  if (shown) {
+    const choice = await buildDialog({
+      title: "Cancel the recovery phrase? The words you wrote down will not be used, and a new phrase will have new words.",
+      confirmLabel: "Cancel Phrase",
+      cancelLabel: "Keep Going",
+      showInput: false,
+      safeDefault: true,
+    });
+    if (choice === null) return;
+  }
   forgetRecoveryWords();
   document.querySelector("#recovery-panel")?.classList.remove("visible");
   try {
