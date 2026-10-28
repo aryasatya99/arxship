@@ -25,6 +25,9 @@ pub use ai_budget::AiBudget;
 mod chain;
 #[path = "anchor.rs"]
 pub(crate) mod anchor;
+#[path = "keyring.rs"]
+mod keyring;
+pub use keyring::{DataKeys, Keyring, RecoveryStatus};
 pub use chain::{ChainEntry, ChainReport};
 pub use launch_sets::{LaunchItem, LaunchSet};
 // Vault backup and restore; Settings → Backup (commands/backup.rs).

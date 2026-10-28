@@ -619,6 +619,107 @@ pub(crate) mod finder {
         )
     }
 
+    /// L1: the recovery phrase ceremony. The phrase lives only in this
+    /// process while it is being created (per vault), and is wiped when the
+    /// ceremony ends or is cancelled. Only the result is kept: the keyring
+    /// (verifier, wrapped data keys, public keys) and this Mac's data keys
+    /// in the keychain. The audit line names the verifier's first 8 digits.
+    pub fn recovery_status(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+    ) -> Result<crate::storage::RecoveryStatus, StorageError> {
+        private_read(drive, token, || {
+            Ok(vault.keyring()?.map(|keyring| keyring.status()).unwrap_or_else(crate::storage::RecoveryStatus::none))
+        })
+    }
+
+    pub fn begin_recovery_phrase(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        signed_in(drive, token)?;
+        if vault.keyring()?.is_some() {
+            return Err(StorageError::conflict("This vault already has a recovery phrase."));
+        }
+        let phrase = crate::seed::Phrase::generate().map_err(|error| StorageError::io(&error.0))?;
+        let words = phrase.words();
+        let mut positions: Vec<usize> = Vec::new();
+        while positions.len() < 4 {
+            let mut byte = [0u8; 1];
+            getrandom::fill(&mut byte).map_err(|_| StorageError::io("No randomness is available"))?;
+            let position = usize::from(byte[0] % 24) + 1;
+            if !positions.contains(&position) {
+                positions.push(position);
+            }
+        }
+        positions.sort_unstable();
+        pending_phrases().insert(vault.ceremony_vault()?, PendingPhrase { phrase, positions });
+        Ok(words)
+    }
+
+    /// The word numbers to type back (1-based, ascending).
+    pub fn recovery_quiz(vault: &crate::storage::LocalStorageBackend) -> Result<Vec<usize>, StorageError> {
+        pending_phrases()
+            .get(&vault.ceremony_vault()?)
+            .map(|pending| pending.positions.clone())
+            .ok_or_else(|| StorageError::not_found("No recovery phrase is being created."))
+    }
+
+    pub fn cancel_recovery_phrase(vault: &crate::storage::LocalStorageBackend) {
+        if let Ok(root) = vault.ceremony_vault() {
+            pending_phrases().remove(&root);
+        }
+    }
+
+    pub fn confirm_recovery_phrase(
+        drive: &DriveService,
+        vault: &crate::storage::LocalStorageBackend,
+        token: &str,
+        answers: &[String],
+        passphrase: &str,
+    ) -> Result<crate::storage::RecoveryStatus, StorageError> {
+        audited(
+            drive, token, "recovery_phrase", "drive", Vec::new(),
+            || {
+                let root_path = vault.ceremony_vault()?;
+                let mut pending = pending_phrases();
+                let current = pending.get(&root_path).ok_or_else(|| StorageError::not_found("No recovery phrase is being created."))?;
+                let words = current.phrase.words();
+                if answers.len() != current.positions.len() {
+                    return Err(StorageError::invalid_name("Type each of the asked words."));
+                }
+                for (position, answer) in current.positions.iter().zip(answers) {
+                    if answer.trim().to_lowercase() != words[position - 1] {
+                        return Err(StorageError::invalid_name(&format!("Word {position} does not match. Look at your paper again.")));
+                    }
+                }
+                if !passphrase.is_empty() && passphrase.chars().count() < 12 {
+                    return Err(StorageError::invalid_name("A passphrase needs at least 12 characters (leave it empty for none)."));
+                }
+                let root = crate::seed::Root::derive(&current.phrase, passphrase).map_err(|error| StorageError::io(&error.0))?;
+                let (keyring, keys) = crate::storage::Keyring::create(&root, !passphrase.is_empty(), chrono::Utc::now().timestamp())?;
+                vault.store_data_keys(&keys)?;
+                vault.save_keyring(&keyring)?;
+                // The ceremony is over: the phrase is dropped (and wiped) here.
+                pending.remove(&root_path);
+                Ok(keyring.status())
+            },
+            |status| vec![("verifier", quoted(&status.verifier))],
+        )
+    }
+
+    struct PendingPhrase {
+        phrase: crate::seed::Phrase,
+        positions: Vec<usize>,
+    }
+
+    fn pending_phrases() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, PendingPhrase>> {
+        static PENDING: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, PendingPhrase>>> = std::sync::OnceLock::new();
+        PENDING.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// B3 stage 2: anchoring in Bitcoin. Reading needs a session; turning
     /// it on or off and exporting are audited (no host paths).
     pub fn anchor_status(
@@ -1502,6 +1603,60 @@ fn drag_out_cache() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("com.naufalaryasatya.arxship")
         .join("drag-out")
+}
+
+/// L1: whether this vault has a recovery phrase (never the phrase).
+#[tauri::command]
+pub async fn recovery_phrase_status() -> Result<crate::storage::RecoveryStatus, StorageError> {
+    tauri::async_runtime::spawn_blocking(|| {
+        authorized(|token| finder::recovery_status(&DriveService::local()?, &LocalStorageBackend::new()?, token))
+    })
+    .await
+    .map_err(|_| StorageError::io("The recovery phrase status cannot be read"))?
+}
+
+/// L1: make a phrase and show its words once. While they are on screen the
+/// window is left out of screenshots and screen recording.
+#[tauri::command]
+pub fn begin_recovery_phrase(window: tauri::WebviewWindow) -> Result<Vec<String>, StorageError> {
+    let _ = window.set_content_protected(true);
+    let result = authorized(|token| finder::begin_recovery_phrase(&DriveService::local()?, &LocalStorageBackend::new()?, token));
+    if result.is_err() {
+        let _ = window.set_content_protected(false);
+    }
+    result
+}
+
+#[tauri::command]
+pub fn recovery_phrase_quiz() -> Result<Vec<usize>, StorageError> {
+    finder::recovery_quiz(&LocalStorageBackend::new()?)
+}
+
+#[tauri::command]
+pub async fn confirm_recovery_phrase(
+    window: tauri::WebviewWindow,
+    answers: Vec<String>,
+    passphrase: String,
+) -> Result<crate::storage::RecoveryStatus, StorageError> {
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    let answers = zeroize::Zeroizing::new(answers);
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        authorized(|token| {
+            finder::confirm_recovery_phrase(&DriveService::local()?, &LocalStorageBackend::new()?, token, &answers, &passphrase)
+        })
+    })
+    .await
+    .map_err(|_| StorageError::io("The recovery phrase could not be confirmed"))??;
+    let _ = window.set_content_protected(false);
+    Ok(status)
+}
+
+#[tauri::command]
+pub fn cancel_recovery_phrase(window: tauri::WebviewWindow) {
+    if let Ok(vault) = LocalStorageBackend::new() {
+        finder::cancel_recovery_phrase(&vault);
+    }
+    let _ = window.set_content_protected(false);
 }
 
 /// B3 stage 2: anchoring status for Settings and the chain panel.
@@ -3124,6 +3279,65 @@ mod tests {
         assert!(finder::chain_view(&drive, "not-a-session", None).is_err());
         assert!(finder::verify_chain(&drive, "not-a-session").is_err());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_recovery_phrase_ceremony_stores_keys_but_never_the_words() {
+        let (base, drive, owner) = phase3_fixture();
+        let vault = LocalStorageBackend::with_root(base.join("vault"));
+        assert!(!finder::recovery_status(&drive, &vault, &owner).unwrap().configured);
+        assert!(finder::begin_recovery_phrase(&drive, &vault, "not-a-session").is_err());
+
+        let words = finder::begin_recovery_phrase(&drive, &vault, &owner).unwrap();
+        assert_eq!(words.len(), 24);
+        let quiz = finder::recovery_quiz(&vault).unwrap();
+        assert_eq!(quiz.len(), 4);
+        assert!(quiz.windows(2).all(|pair| pair[0] < pair[1]) && quiz.iter().all(|n| (1..=24).contains(n)), "{quiz:?}");
+        let right: Vec<String> = quiz.iter().map(|n| words[n - 1].clone()).collect();
+
+        // A wrong word, or a weak passphrase, changes nothing.
+        let mut wrong = right.clone();
+        wrong[2] = if wrong[2] == "zoo" { "abandon".into() } else { "zoo".into() };
+        let refused = finder::confirm_recovery_phrase(&drive, &vault, &owner, &wrong, "").unwrap_err();
+        assert!(refused.message.contains(&format!("Word {}", quiz[2])), "{}", refused.message);
+        assert!(finder::confirm_recovery_phrase(&drive, &vault, &owner, &right, "short").unwrap_err().message.contains("12"));
+        assert!(!finder::recovery_status(&drive, &vault, &owner).unwrap().configured);
+
+        let status = finder::confirm_recovery_phrase(&drive, &vault, &owner, &right, "").unwrap();
+        assert!(status.configured && !status.passphrase);
+        // The stored verifier and wrapped keys belong to exactly this phrase.
+        let root = crate::seed::Root::derive(&crate::seed::Phrase::parse(&words.join(" ")).unwrap(), "").unwrap();
+        let keyring = vault.keyring().unwrap().unwrap();
+        assert_eq!(keyring.verifier, root.verifier());
+        assert_eq!(keyring.backup_recipient, root.backup_identity().unwrap().to_public().to_string());
+        let private = root.unwrap(&keyring.private_vault).unwrap();
+        let blocks = root.unwrap(&keyring.blocks).unwrap();
+        assert_ne!(*private, *blocks, "independent random data keys");
+        assert_eq!(*vault.data_keys().unwrap().private_vault, *private, "this Mac keeps the data keys in the keychain");
+
+        // Nowhere in the vault: not the phrase, not three words in a row.
+        let three = words[5..8].join(" ");
+        for entry in walk(&base.join("vault")) {
+            let text = String::from_utf8_lossy(&fs::read(&entry).unwrap_or_default()).to_string();
+            assert!(!text.contains(&words.join(" ")) && !text.contains(&three), "{entry:?} holds the phrase");
+        }
+        let audit = fs::read_to_string(base.join("vault/metadata/identity/audit.log")).unwrap();
+        assert!(audit.contains("mutation=recovery_phrase") && audit.contains(&format!("verifier=\"{}\"", &root.verifier()[..8])), "{audit}");
+        assert!(finder::recovery_quiz(&vault).is_err(), "the ceremony is over: nothing pending");
+        assert!(finder::begin_recovery_phrase(&drive, &vault, &owner).unwrap_err().message.contains("already"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn walk(root: &std::path::Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() { stack.push(path) } else { found.push(path) }
+            }
+        }
+        found
     }
 
     #[test]

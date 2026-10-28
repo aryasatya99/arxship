@@ -284,6 +284,7 @@ import {
 } from "./providers.ts";
 import { chainRows, verifyText, type ChainEntry, type ChainReport } from "./chainView.ts";
 import { anchorStatusText, exportedText, hostsText, type AnchorReport } from "./anchoring.ts";
+import { PASSPHRASE_NOTE, RECOVERY_WARNINGS, checkPassphrase, quizLabel, recoveryStatusText, type RecoveryStatus } from "./recoveryPhrase.ts";
 import {
   CLAUDE_MODELS,
   PRICES_CHECKED,
@@ -4753,6 +4754,133 @@ let dragOutActive = false;
 /** B2: a version row pressed in Version History, until it leaves the window. */
 let versionDrag: { relativePath: string; name: string; versionId: string; pointerId: number; startX: number; startY: number } | null = null;
 
+/** L1: the passphrase chosen for the ceremony in progress (forgotten after). */
+let recoveryPassphrase = "";
+
+function recoveryStep(step: "warn" | "words" | "quiz") {
+  for (const name of ["warn", "words", "quiz"]) {
+    const element = document.querySelector<HTMLElement>(`#recovery-step-${name}`);
+    if (element) element.hidden = name !== step;
+  }
+}
+
+/** Remove the words and typed answers from the page. */
+function forgetRecoveryWords() {
+  document.querySelector("#recovery-words")?.replaceChildren();
+  document.querySelector("#recovery-quiz")?.replaceChildren();
+  for (const id of ["#recovery-passphrase", "#recovery-passphrase-again"]) {
+    const input = document.querySelector<HTMLInputElement>(id);
+    if (input) input.value = "";
+  }
+  recoveryPassphrase = "";
+}
+
+async function refreshRecoveryStatus() {
+  try {
+    const status = await invoke<RecoveryStatus>("recovery_phrase_status");
+    settingsText("#recovery-status", recoveryStatusText(status));
+    const create = document.querySelector<HTMLButtonElement>("#recovery-create");
+    if (create) create.disabled = status.configured;
+  } catch (error) {
+    settingsText("#recovery-status", errorText(error));
+  }
+}
+
+function openRecoveryPanel() {
+  forgetRecoveryWords();
+  const list = document.querySelector("#recovery-warnings");
+  list?.replaceChildren(...RECOVERY_WARNINGS.map((text) => {
+    const item = document.createElement("li");
+    item.textContent = text;
+    return item;
+  }));
+  settingsTextIn("#recovery-passphrase-note", PASSPHRASE_NOTE);
+  settingsTextIn("#recovery-message", "");
+  const understand = document.querySelector<HTMLInputElement>("#recovery-understand");
+  if (understand) understand.checked = false;
+  const show = document.querySelector<HTMLButtonElement>("#recovery-show");
+  if (show) show.disabled = true;
+  recoveryStep("warn");
+  document.querySelector("#recovery-panel")?.classList.add("visible");
+}
+
+async function showRecoveryWords() {
+  const first = document.querySelector<HTMLInputElement>("#recovery-passphrase")?.value ?? "";
+  const second = document.querySelector<HTMLInputElement>("#recovery-passphrase-again")?.value ?? "";
+  const problem = checkPassphrase(first, second);
+  if (problem) {
+    settingsTextIn("#recovery-message", problem);
+    return;
+  }
+  settingsTextIn("#recovery-message", "");
+  try {
+    // Rust also hides this window from screenshots and screen recording.
+    const words = await invoke<string[]>("begin_recovery_phrase");
+    recoveryPassphrase = first;
+    const list = document.querySelector("#recovery-words");
+    list?.replaceChildren(...words.map((word, index) => {
+      const item = document.createElement("li");
+      item.className = "recovery-word";
+      const number = document.createElement("span");
+      number.textContent = String(index + 1);
+      item.append(number, word);
+      return item;
+    }));
+    recoveryStep("words");
+  } catch (error) {
+    settingsTextIn("#recovery-message", errorText(error));
+  }
+}
+
+async function startRecoveryQuiz() {
+  document.querySelector("#recovery-words")?.replaceChildren();
+  try {
+    const positions = await invoke<number[]>("recovery_phrase_quiz");
+    const quiz = document.querySelector("#recovery-quiz");
+    quiz?.replaceChildren(...positions.flatMap((position) => {
+      const label = document.createElement("label");
+      label.textContent = quizLabel(position);
+      label.htmlFor = `recovery-quiz-${position}`;
+      const input = document.createElement("input");
+      input.id = `recovery-quiz-${position}`;
+      input.className = "settings-input";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("autocapitalize", "off");
+      input.setAttribute("autocorrect", "off");
+      return [label, input];
+    }));
+    recoveryStep("quiz");
+  } catch (error) {
+    settingsTextIn("#recovery-message", errorText(error));
+  }
+}
+
+async function confirmRecoveryPhrase() {
+  const answers = [...document.querySelectorAll<HTMLInputElement>("#recovery-quiz input")].map((input) => input.value);
+  settingsTextIn("#recovery-message", recoveryPassphrase ? "Checking and making the keys (a passphrase takes a moment)…" : "Checking…");
+  try {
+    const status = await invoke<RecoveryStatus>("confirm_recovery_phrase", { answers, passphrase: recoveryPassphrase });
+    forgetRecoveryWords();
+    document.querySelector("#recovery-panel")?.classList.remove("visible");
+    settingsText("#recovery-status", recoveryStatusText(status));
+    const create = document.querySelector<HTMLButtonElement>("#recovery-create");
+    if (create) create.disabled = true;
+  } catch (error) {
+    settingsTextIn("#recovery-message", errorText(error));
+  }
+}
+
+async function cancelRecoveryPhrase() {
+  forgetRecoveryWords();
+  document.querySelector("#recovery-panel")?.classList.remove("visible");
+  try {
+    await invoke("cancel_recovery_phrase");
+  } catch {
+    // Nothing was pending.
+  }
+}
+
 /** B2: the drag left the window; Rust continues it as a native drag out. */
 async function startDragOut(relativePath: string, name: string, versionId: string | null) {
   dragOutActive = true;
@@ -6098,6 +6226,15 @@ function setupShell() {
     void setAnchoring((event.target as HTMLInputElement).checked);
   });
   document.querySelector("#anchor-now")?.addEventListener("click", () => void anchorNow());
+  document.querySelector("#recovery-create")?.addEventListener("click", openRecoveryPanel);
+  document.querySelector<HTMLInputElement>("#recovery-understand")?.addEventListener("change", (event) => {
+    const show = document.querySelector<HTMLButtonElement>("#recovery-show");
+    if (show) show.disabled = !(event.target as HTMLInputElement).checked;
+  });
+  document.querySelector("#recovery-show")?.addEventListener("click", () => void showRecoveryWords());
+  document.querySelector("#recovery-written")?.addEventListener("click", () => void startRecoveryQuiz());
+  document.querySelector("#recovery-confirm")?.addEventListener("click", () => void confirmRecoveryPhrase());
+  document.querySelector("#recovery-cancel")?.addEventListener("click", () => void cancelRecoveryPhrase());
   document.querySelector("#launch-set-new")?.addEventListener("click", () => void newLaunchSet());
   document.querySelector("#open-with-cancel")?.addEventListener("click", closeOpenWithPanel);
 
@@ -7148,6 +7285,7 @@ async function refreshBackupStatus(): Promise<void> {
   await refreshClaudeKey();
   await refreshClaudeBudget();
   await refreshAnchoring();
+  await refreshRecoveryStatus();
 }
 
 type KeyStatus = { provider: string; configured: boolean; last4: string };

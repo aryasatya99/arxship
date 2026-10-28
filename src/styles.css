@@ -2624,3 +2624,47 @@ body.dragging * {
   align-self: center;
   color: var(--text-secondary);
 }
+
+/* L1 recovery phrase */
+.recovery-warnings {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.recovery-warnings li:first-child {
+  font-weight: 600;
+}
+
+.recovery-words {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px 14px;
+  margin: 10px 0;
+  padding: 0;
+  list-style: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.recovery-word span {
+  display: inline-block;
+  width: 2.2em;
+  color: var(--text-secondary);
+}
+
+.recovery-quiz {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 10px;
+  align-items: center;
+  margin: 10px 0;
+}
+
+/* Opened from Settings: above it. */
+#recovery-panel {
+  z-index: 190;
+}

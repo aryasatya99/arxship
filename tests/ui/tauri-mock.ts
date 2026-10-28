@@ -85,6 +85,8 @@ export function installTauriMock(): void {
       ok: true, blocks: 3, head: "ab".repeat(32), problem: null as null | { block: number; reason: string }, key_changes: [] as number[],
       message: "Chain verified: 3 blocks, every signature and link checked, the audit log matches.",
     },
+    /** L1: the recovery phrase (a TEST phrase; nothing real). */
+    recovery: { configured: false, passphrase: false, created: 0, verifier: "" },
     /** Anchoring in Bitcoin (B3 stage 2): off until turned on. */
     anchoring: {
       enabled: false,
@@ -307,6 +309,18 @@ export function installTauriMock(): void {
     },
     export_chain_proof: () => "ARXSHIP-chain-proof-20261027-120000",
     start_drag_out: (args) => (args.versionId ? "version" : "file"),
+    recovery_phrase_status: () => ({ ...state.recovery }),
+    begin_recovery_phrase: () => ["abandon", ...Array.from({ length: 22 }, (_, index) => `word${index + 2}`), "art"],
+    recovery_phrase_quiz: () => [2, 9, 15, 23],
+    cancel_recovery_phrase: () => null,
+    confirm_recovery_phrase: (args) => {
+      const answers = args.answers as string[];
+      const expected = ["word2", "word9", "word15", "word23"];
+      const wrong = answers.findIndex((answer, index) => answer.trim().toLowerCase() !== expected[index]);
+      if (wrong >= 0) throw { code: "invalid_name", message: `Word ${[2, 9, 15, 23][wrong]} does not match. Look at your paper again.` };
+      state.recovery = { configured: true, passphrase: Boolean(args.passphrase), created: 1_800_000_000, verifier: "012dd1a3" };
+      return { ...state.recovery };
+    },
     list_file_versions: () => [
       { id: "v_newer", sha256: "b".repeat(64), size_bytes: 120, created_unix: 1_800_000_500 },
       { id: "v_older", sha256: "a".repeat(64), size_bytes: 100, created_unix: 1_800_000_000 },

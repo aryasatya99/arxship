@@ -308,6 +308,37 @@
         </section>
       </div>
 
+      <div id="recovery-panel" class="version-overlay">
+        <section class="version-sheet" role="dialog" aria-label="Recovery Phrase">
+          <div class="version-sheet-header">
+            <span>Recovery Phrase</span>
+            <button id="recovery-cancel" class="inspector-close" type="button" aria-label="Cancel and forget the phrase">×</button>
+          </div>
+          <div class="version-sheet-body">
+            <div id="recovery-step-warn">
+              <ul id="recovery-warnings" class="recovery-warnings"></ul>
+              <label class="settings-label" for="recovery-passphrase">Passphrase (optional)</label>
+              <input id="recovery-passphrase" class="settings-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              <input id="recovery-passphrase-again" class="settings-input" type="password" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="Passphrase again" placeholder="Passphrase again" />
+              <p id="recovery-passphrase-note" class="version-empty"></p>
+              <label class="settings-check"><input id="recovery-understand" type="checkbox" /> I have read this, I have paper and a pen, and screen sharing is off.</label>
+              <button id="recovery-show" class="primary-button" type="button" disabled>Show My 24 Words</button>
+            </div>
+            <div id="recovery-step-words" hidden>
+              <p class="version-empty">Write each word with its number. They are shown only now.</p>
+              <ol id="recovery-words" class="recovery-words"></ol>
+              <button id="recovery-written" class="primary-button" type="button">I Wrote All 24 Words</button>
+            </div>
+            <div id="recovery-step-quiz" hidden>
+              <p class="version-empty">From your paper, type these words.</p>
+              <div id="recovery-quiz" class="recovery-quiz"></div>
+              <button id="recovery-confirm" class="primary-button" type="button">Confirm</button>
+            </div>
+            <p id="recovery-message" class="version-empty" role="status"></p>
+          </div>
+        </section>
+      </div>
+
       <div id="chain-panel" class="version-overlay">
         <section class="version-sheet" role="dialog" aria-label="Audit Chain">
           <div class="version-sheet-header">
@@ -511,6 +542,10 @@
               <p id="claude-budget-message" class="version-empty" role="status"></p>
               <p id="claude-spent" class="version-empty" role="status"></p>
               <p id="claude-prices" class="version-empty"></p>
+              <h3 class="settings-heading">Recovery Phrase</h3>
+              <p class="version-empty">24 words that recover this vault's keys on another Mac: its backups, and later the Private Vault. ARXSHIP never stores the words.</p>
+              <p id="recovery-status" class="version-empty" role="status"></p>
+              <button id="recovery-create" class="secondary-button" type="button">Create Recovery Phrase…</button>
               <h3 class="settings-heading">Audit Chain</h3>
               <label class="settings-check"><input id="anchor-enabled" type="checkbox" /> Anchor to Bitcoin (OpenTimestamps)</label>
               <p id="anchor-explainer" class="version-empty">Off unless you turn it on. Then ARXSHIP sends only a 32-byte hash of the audit chain's newest block (never file contents, file names, or who you are) to the OpenTimestamps calendars below: once a day while ARXSHIP runs, after each backup, and when you choose Anchor Now. The calendars can see this Mac's IP address. Bitcoin confirms an anchor within hours; ARXSHIP then checks the block with two explorers, so without your own Bitcoin node that check relies on them.</p>
