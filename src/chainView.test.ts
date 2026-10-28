@@ -20,7 +20,8 @@ assert(rows[3].event === "Chain started", rows[3].event);
 assert(mutationLabel("trash") === "Move to Trash" && mutationLabel("device_key") === "New device key", "labels");
 
 const ok: ChainReport = { ok: true, blocks: 4, head: "ab".repeat(32), problem: null, key_changes: [], cross_signed: [], message: "Chain verified: 4 blocks, every signature and link checked, the audit log matches." };
-assert(verifyText(ok) === "✓ Chain verified: 4 blocks, every signature and link checked, the audit log matches. Head abababababab. Not yet anchored in Bitcoin.", verifyText(ok));
+// Anchoring is shown per block (Local only, Pending, Anchored…), never assumed here.
+assert(verifyText(ok) === "✓ Chain verified: 4 blocks, every signature and link checked, the audit log matches. Head abababababab.", verifyText(ok));
 const rotated: ChainReport = { ...ok, key_changes: [4, 9] };
 assert(verifyText(rotated).includes("The device key changed at block #4 and #9."), verifyText(rotated));
 const switched: ChainReport = { ...ok, key_changes: [4, 9], cross_signed: [9] };

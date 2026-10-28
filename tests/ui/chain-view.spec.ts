@@ -32,7 +32,7 @@ test("the Drive's chain lists its blocks and verifies", async ({ page }) => {
 
   await panel(page).getByRole("button", { name: "Verify Chain" }).click();
   await expect(panel(page).locator("#chain-message")).toHaveText(
-    "✓ Chain verified: 3 blocks, every signature and link checked, the audit log matches. Head abababababab. Not yet anchored in Bitcoin.",
+    "✓ Chain verified: 3 blocks, every signature and link checked, the audit log matches. Head abababababab.",
   );
 
   await page.evaluate(() => {

@@ -4,6 +4,7 @@ Changes in behavior that a person using ARXSHIP can notice. Newest first.
 
 ## Unreleased (2026-10-23)
 
+- **Verify Chain no longer says "Not yet anchored in Bitcoin" when blocks are anchored.** The sentence was fixed text; each block's anchoring status is shown in the list (Local only, Pending Bitcoin, Pending verification, Anchored in Bitcoin block #N).
 - **The recovery phrase panel's × asks before throwing a phrase away.** Once the 24 words are shown (or the 4-word check is open), × asks "Cancel the recovery phrase? The words you wrote down will not be used…", with Keep Going as the default; before that it closes as before. Found in the first real-vault run, where × closed the panel after the words were written down.
 - **A new Mac from the recovery phrase alone.** Restoring a phrase backup with the phrase (and passphrase) also gives this Mac its keys back: the phrase is checked against the vault's verifier, the data keys are unwrapped into the keychain, and the Audit Chain signs with the same key, so it continues without a new device key. The account recovers with the phrase there too.
 - **Recover an account with the recovery phrase.** Creating a recovery phrase makes it the signed-in account's recovery key (the earlier ARXK key stops working). "Forgot password?" offers "Recovery phrase (24 words)": the same checks, attempt limits and audit as a recovery key, and the phrase keeps working afterwards (no new key to write down). A reset by the Mac's owner (Touch ID) still issues a new random key, as before.

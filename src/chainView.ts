@@ -72,5 +72,5 @@ export function verifyText(report: ChainReport): string {
   const keys = report.key_changes.length
     ? ` The device key changed at block ${report.key_changes.map((n) => `#${n}`).join(" and ")}${signedNote}.`
     : "";
-  return `✓ ${report.message} Head ${report.head.slice(0, 12)}.${keys} Not yet anchored in Bitcoin.`;
+  return `✓ ${report.message} Head ${report.head.slice(0, 12)}.${keys}`;
 }
