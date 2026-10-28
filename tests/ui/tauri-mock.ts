@@ -82,7 +82,7 @@ export function installTauriMock(): void {
       { n: 0, time: "2026-10-27T10:00:00Z", hash: "ffffffffffff", mutation: "chain_genesis", result: "", anchor: "Local only", path: "" },
     ],
     chainReport: {
-      ok: true, blocks: 3, head: "ab".repeat(32), problem: null as null | { block: number; reason: string }, key_changes: [] as number[],
+      ok: true, blocks: 3, head: "ab".repeat(32), problem: null as null | { block: number; reason: string }, key_changes: [] as number[], cross_signed: [] as number[],
       message: "Chain verified: 3 blocks, every signature and link checked, the audit log matches.",
     },
     /** L1: the recovery phrase (a TEST phrase; nothing real). */

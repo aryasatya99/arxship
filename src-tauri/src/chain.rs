@@ -81,6 +81,9 @@ pub struct ChainReport {
     pub problem: Option<ChainProblem>,
     /// Blocks that start a new device key.
     pub key_changes: Vec<u64>,
+    /// Of those, the ones the previous key signed too (a deliberate switch,
+    /// such as to the recovery phrase key); the others follow a lost key.
+    pub cross_signed: Vec<u64>,
     pub message: String,
 }
 
@@ -114,6 +117,11 @@ fn key_id(key: &VerifyingKey) -> String {
 /// is over): `ots verify` checks this text as a file.
 pub fn block_preimage(block: &Block) -> String {
     format!("{VERSION}\n{}\n{}\n{}\n{}\n{}", block.n, block.time, block.event, block.prev, block.key)
+}
+
+/// What the previous key signs when the chain switches to `new_public` (hex).
+pub fn switch_message(new_public: &str) -> String {
+    format!("arxship-chain-v1 key switch\n{new_public}")
 }
 
 pub fn block_hash(block: &Block) -> String {
@@ -261,7 +269,39 @@ impl LocalStorageBackend {
         crate::keychain::clear(KEYCHAIN_SERVICE, &self.chain_key_account().unwrap());
     }
 
-    fn add_block(&self, dir: &Path, key: &SigningKey, text: &str) -> Result<(), StorageError> {
+    /// L1-3: continue the chain with `new_key` (the recovery phrase key).
+    /// The switch is a `device_key` block signed by the new key that also
+    /// carries the previous key's signature over the new public key, so the
+    /// earlier chain stays verifiable and the change is proven.
+    pub(crate) fn switch_chain_key(&self, new_key: &SigningKey) -> Result<(), StorageError> {
+        let failed = || StorageError::io("The audit chain key could not be switched");
+        let _guard = CHAIN_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = self.chain_dir()?;
+        let new_public = hex(new_key.verifying_key().as_bytes());
+        if last_line(&dir.join("blocks.jsonl")).is_some() {
+            let (old, _) = self.chain_key().ok_or_else(failed)?;
+            if old.verifying_key() == new_key.verifying_key() {
+                return Ok(());
+            }
+            let signature = hex(&old.sign(switch_message(&new_public).as_bytes()).to_bytes());
+            let text = format!(
+                "{} device_key public_key={new_public} previous_key={} previous_signature={signature}",
+                now(),
+                key_id(&old.verifying_key())
+            );
+            self.add_block(&dir, new_key, &text)?;
+        }
+        // From now on this Mac signs with the new key.
+        let root = self.vault_root()?;
+        let seed = Zeroizing::new(new_key.to_bytes());
+        if !crate::keychain::save(KEYCHAIN_SERVICE, &self.chain_key_account()?, &Zeroizing::new(hex(seed.as_ref()))) {
+            return Err(failed());
+        }
+        KEYS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new).insert(root, seed);
+        Ok(())
+    }
+
+    pub(super) fn add_block(&self, dir: &Path, key: &SigningKey, text: &str) -> Result<(), StorageError> {
         let failed = || StorageError::io("The audit chain cannot be written");
         let (n, prev) = match last_line(&dir.join("blocks.jsonl")) {
             Some(line) => {
@@ -372,11 +412,13 @@ impl LocalStorageBackend {
                 head: String::new(),
                 problem: None,
                 key_changes: Vec::new(),
+                cross_signed: Vec::new(),
                 message: "No blocks yet: the chain starts with the first Drive change.".into(),
             });
         }
         let mut keys: HashMap<String, VerifyingKey> = HashMap::new();
         let mut key_changes = Vec::new();
+        let mut cross_signed: Vec<u64> = Vec::new();
         let mut prev = GENESIS_PREV.to_string();
         let mut chained: Vec<(u64, String)> = Vec::new();
         let mut before = 0usize;
@@ -387,6 +429,7 @@ impl LocalStorageBackend {
             message: format!("Chain check failed at block #{block}: {reason}"),
             problem: Some(ChainProblem { block, reason }),
             key_changes,
+            cross_signed: Vec::new(),
         };
 
         for (index, line) in blocks.iter().enumerate() {
@@ -426,6 +469,16 @@ impl LocalStorageBackend {
                     let Some(key) = named_key else {
                         return Ok(fail(at, format!("block #{at} names no valid key"), key_changes, prev));
                     };
+                    if let Some(signature) = field(&record.text, "previous_signature") {
+                        let previous = field(&record.text, "previous_key").and_then(|id| keys.get(&id).copied());
+                        let signature = unhex(&signature).and_then(|bytes| Signature::from_slice(&bytes).ok());
+                        let message = switch_message(&hex(key.as_bytes()));
+                        let signed = matches!((previous, signature), (Some(previous), Some(signature)) if previous.verify(message.as_bytes(), &signature).is_ok());
+                        if !signed {
+                            return Ok(fail(at, format!("block #{at} says the previous key signed this key change, but the previous key did not sign it"), key_changes, prev));
+                        }
+                        cross_signed.push(at);
+                    }
                     keys.insert(key_id(&key), key);
                     key_changes.push(at);
                 }
@@ -478,6 +531,7 @@ impl LocalStorageBackend {
             head: prev,
             problem: None,
             key_changes,
+            cross_signed,
             message: format!("Chain verified: {count} blocks, every signature and link checked, the audit log matches."),
         })
     }
@@ -653,6 +707,42 @@ mod tests {
         assert!(report.ok, "{report:?}");
         assert_eq!(report.blocks, 6, "genesis, three events, a new device key, one event");
         assert_eq!(report.key_changes, vec![4]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_switch_to_the_recovery_phrase_key_is_signed_by_both_keys() {
+        let (root, backend) = vault("switch");
+        three_events(&backend);
+        let new_key = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        backend.switch_chain_key(&new_key).unwrap();
+        event(&backend, 9, "mutation=create_folder result=success parent=\"\" name=\"After\" path=\"After\"");
+        let report = backend.verify_chain_inner().unwrap();
+        assert!(report.ok, "{report:?}");
+        assert_eq!((report.key_changes.clone(), report.cross_signed.clone()), (vec![4], vec![4]));
+        let last: Block = serde_json::from_str(fs::read_to_string(blocks_file(&root)).unwrap().lines().last().unwrap()).unwrap();
+        assert_eq!(last.key, key_id(&new_key.verifying_key()), "later blocks are signed with the new key");
+        // Switching to the key already in use adds nothing.
+        backend.switch_chain_key(&new_key).unwrap();
+        assert_eq!(backend.verify_chain_inner().unwrap().blocks, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_key_switch_whose_old_signature_is_false_is_refused() {
+        let (root, backend) = vault("forged");
+        three_events(&backend);
+        let dir = root.join("metadata/chain");
+        let intruder = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+        let new_public = hex(intruder.verifying_key().as_bytes());
+        let old_id = serde_json::from_str::<Block>(fs::read_to_string(blocks_file(&root)).unwrap().lines().next().unwrap()).unwrap().key;
+        // Claims the old key signed it, with the intruder's own signature.
+        let false_signature = hex(&intruder.sign(switch_message(&new_public).as_bytes()).to_bytes());
+        let text = format!("{} device_key public_key={new_public} previous_key={old_id} previous_signature={false_signature}", now());
+        backend.add_block(&dir, &intruder, &text).unwrap();
+        let report = backend.verify_chain_inner().unwrap();
+        assert!(!report.ok);
+        assert!(report.problem.unwrap().reason.contains("previous key did not sign"), "{}", report.message);
         let _ = fs::remove_dir_all(&root);
     }
 

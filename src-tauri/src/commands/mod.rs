@@ -702,6 +702,8 @@ pub(crate) mod finder {
                 let (keyring, keys) = crate::storage::Keyring::create(&root, !passphrase.is_empty(), chrono::Utc::now().timestamp())?;
                 vault.store_data_keys(&keys)?;
                 vault.save_keyring(&keyring)?;
+                // L1-3: the audit chain continues with the phrase's key (cross-signed).
+                vault.switch_chain_key(&root.chain_signing_key())?;
                 // The ceremony is over: the phrase is dropped (and wiped) here.
                 pending.remove(&root_path);
                 Ok(keyring.status())
@@ -3314,6 +3316,11 @@ mod tests {
         let blocks = root.unwrap(&keyring.blocks).unwrap();
         assert_ne!(*private, *blocks, "independent random data keys");
         assert_eq!(*vault.data_keys().unwrap().private_vault, *private, "this Mac keeps the data keys in the keychain");
+        // L1-3: the audit chain now signs with the phrase's key, cross-signed.
+        let report = crate::storage::StorageBackend::verify_chain(&vault).unwrap();
+        assert!(report.ok && !report.cross_signed.is_empty() && report.cross_signed == report.key_changes, "{report:?}");
+        let last_key = fs::read_to_string(base.join("vault/metadata/chain/blocks.jsonl")).unwrap().lines().last().unwrap().to_string();
+        assert!(last_key.contains(&format!("\"key\":\"{}\"", &keyring.chain_public_key[..16])), "{last_key}");
 
         // Nowhere in the vault: not the phrase, not three words in a row.
         let three = words[5..8].join(" ");

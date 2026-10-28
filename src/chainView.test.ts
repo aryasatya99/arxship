@@ -19,13 +19,15 @@ assert(rows[2].event === "View group by (refused)", rows[2].event);
 assert(rows[3].event === "Chain started", rows[3].event);
 assert(mutationLabel("trash") === "Move to Trash" && mutationLabel("device_key") === "New device key", "labels");
 
-const ok: ChainReport = { ok: true, blocks: 4, head: "ab".repeat(32), problem: null, key_changes: [], message: "Chain verified: 4 blocks, every signature and link checked, the audit log matches." };
+const ok: ChainReport = { ok: true, blocks: 4, head: "ab".repeat(32), problem: null, key_changes: [], cross_signed: [], message: "Chain verified: 4 blocks, every signature and link checked, the audit log matches." };
 assert(verifyText(ok) === "✓ Chain verified: 4 blocks, every signature and link checked, the audit log matches. Head abababababab. Not yet anchored in Bitcoin.", verifyText(ok));
 const rotated: ChainReport = { ...ok, key_changes: [4, 9] };
 assert(verifyText(rotated).includes("The device key changed at block #4 and #9."), verifyText(rotated));
-const broken: ChainReport = { ok: false, blocks: 4, head: "", problem: { block: 2, reason: "block #2 was changed" }, key_changes: [], message: "Chain check failed at block #2: block #2 was changed" };
+const switched: ChainReport = { ...ok, key_changes: [4, 9], cross_signed: [9] };
+assert(verifyText(switched).includes("The device key changed at block #4 and #9 (#9 signed by the previous key)."), verifyText(switched));
+const broken: ChainReport = { ok: false, blocks: 4, head: "", problem: { block: 2, reason: "block #2 was changed" }, key_changes: [], cross_signed: [], message: "Chain check failed at block #2: block #2 was changed" };
 assert(verifyText(broken) === "✗ Chain check failed at block #2: block #2 was changed", verifyText(broken));
-const empty: ChainReport = { ok: true, blocks: 0, head: "", problem: null, key_changes: [], message: "No blocks yet: the chain starts with the first Drive change." };
+const empty: ChainReport = { ok: true, blocks: 0, head: "", problem: null, key_changes: [], cross_signed: [], message: "No blocks yet: the chain starts with the first Drive change." };
 assert(verifyText(empty) === "No blocks yet: the chain starts with the first Drive change.", verifyText(empty));
 
 console.log("chainView tests passed");

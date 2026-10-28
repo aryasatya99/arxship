@@ -16,6 +16,17 @@ The event texts, which name files, sit beside the blocks in `events.jsonl`.
 **Verify Chain** (More → Audit Chain…) checks numbering, links, hashes,
 signatures and events, and matches the audit log line for line.
 
+**Changes of key** are `device_key` blocks:
+- When the recovery phrase is set up (L1), the chain switches to the key
+  derived from the phrase. The block is signed by the new key and carries
+  the previous key's Ed25519 signature over
+  `arxship-chain-v1 key switch\n<new public key hex>`. Verify Chain checks
+  it and reports the block as "signed by the previous key".
+- A block that claims such a signature but does not have a valid one
+  fails.
+- A change after a lost key (no previous signature) is accepted and
+  reported.
+
 ## Anchoring in Bitcoin (stage 2)
 
 Settings → Audit Chain → **Anchor to Bitcoin (OpenTimestamps)**. It is

@@ -20,6 +20,8 @@ export type ChainReport = {
   head: string;
   problem: { block: number; reason: string } | null;
   key_changes: number[];
+  /** Key changes the previous key signed too (a deliberate switch). */
+  cross_signed: number[];
   message: string;
 };
 
@@ -65,8 +67,10 @@ export function chainRows(entries: ChainEntry[], formatTime: (iso: string) => st
 export function verifyText(report: ChainReport): string {
   if (!report.ok) return `✗ ${report.message}`;
   if (report.blocks === 0) return report.message;
+  const signed = report.key_changes.filter((n) => report.cross_signed.includes(n));
+  const signedNote = signed.length ? ` (${signed.map((n) => `#${n}`).join(" and ")} signed by the previous key)` : "";
   const keys = report.key_changes.length
-    ? ` The device key changed at block ${report.key_changes.map((n) => `#${n}`).join(" and ")}.`
+    ? ` The device key changed at block ${report.key_changes.map((n) => `#${n}`).join(" and ")}${signedNote}.`
     : "";
   return `✓ ${report.message} Head ${report.head.slice(0, 12)}.${keys} Not yet anchored in Bitcoin.`;
 }
